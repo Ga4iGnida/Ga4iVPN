@@ -1,0 +1,85 @@
+"""Build a clean win-x64 release from allowlisted files and SHA-256 pinned downloads."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from zipfile import ZipFile, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = Path(sys.argv[1]).resolve()
+LOCK = json.loads(Path(__file__).with_name("portable.lock.json").read_text())
+VERSION = json.loads((ROOT / "skathi/sk.config.json").read_text())["version"]
+NAME = f"Ga4iVPN-{VERSION}-win-x64"
+
+
+def fetch(name, spec):
+    path = CACHE / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        if "url" in spec:
+            urllib.request.urlretrieve(spec["url"], path)
+        else:
+            subprocess.run([sys.executable, "-m", "pip", "download", "--no-deps",
+                            "--platform", "win_amd64", "--python-version", "3.14",
+                            "--abi", "cp314", "--only-binary=:all:", "-d", str(path.parent),
+                            spec["package"]], check=True)
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != spec["sha256"]:
+            raise ValueError(f"Digest mismatch: {name}")
+
+
+def assemble(root):
+    runtime = root / "runtime"
+    deps = root / "deps"
+    gui = root / "skathi/dist/release"
+    gui.mkdir(parents=True)
+    deps.mkdir()
+    for name in ("Ga4iVPN.exe", "icu.skpk"):
+        shutil.copyfile(Path(sys.argv[2]) / name, gui / name)
+    for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md",
+                 "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
+                 "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
+                 "packaging/portable.lock.json", "web/voices/sources.json",
+                 "web/fonts/pressstart2p-OFL.txt", "web/fonts/russoone-OFL.txt"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, root / name)
+    runtime.mkdir()
+    for name in LOCK:
+        source = CACHE / name
+        if name == "py314.zip" or name.endswith(".whl"):
+            with ZipFile(source) as archive:
+                archive.extractall(runtime)
+        elif name == "WebView2Setup.exe":
+            shutil.copyfile(source, runtime / name)
+        elif name.endswith("-source.zip"):
+            shutil.copyfile(source, root / "packaging" / name)
+        else:
+            with ZipFile(source) as archive:
+                for item in archive.namelist():
+                    file = Path(item).name
+                    if file == "LICENSE":
+                        file += "-sing-box" if name.startswith("sing-box") else "-xray"
+                    if file in ("sing-box.exe", "libcronet.dll", "xray.exe", "wintun.dll",
+                                "geoip.dat", "geosite.dat", "LICENSE-sing-box", "LICENSE-xray", "LICENSE-Wintun"):
+                        (deps / file).write_bytes(archive.read(item))
+    (runtime / "python314._pth").write_text("python314.zip\n.\n..\n", encoding="ascii")
+
+
+for name, spec in LOCK.items():
+    fetch(name, spec)
+target = CACHE / (NAME + ".zip")
+with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+    root = Path(tmp) / NAME
+    assemble(root)
+    with ZipFile(target, "w", ZIP_DEFLATED, compresslevel=6) as out:
+        for file in sorted(root.rglob("*")):
+            if file.is_file():
+                out.write(file, file.relative_to(tmp))
+with target.open("rb") as stream:
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+target.with_suffix(".zip.sha256").write_text(f"{digest}  {target.name}\n", encoding="ascii")
+print(target, digest)

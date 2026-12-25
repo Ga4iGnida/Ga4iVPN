@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,21 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+_interface_lock = threading.Lock()
+_interface_until = 0.0
+_interface: dict[str, str] = {}
+
+
 def detect_physical_interface() -> dict[str, str]:
+    global _interface_until, _interface
+    with _interface_lock:
+        if time.monotonic() >= _interface_until:
+            _interface = _detect_interface()
+            _interface_until = time.monotonic() + (30 if _interface.get("ip") else 3)
+        return _interface.copy()
+
+
+def _detect_interface() -> dict[str, str]:
     """Detect real physical IPv4 interface alias & IP to bypass any active TUN."""
     fallback = {"alias": "", "ip": "", "gateway": ""}
     if os.name != "nt":
@@ -53,7 +68,8 @@ $out | ConvertTo-Json -Compress
 """
     try:
         raw = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", ps],
+            [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", ps],
             text=True,
             timeout=6,
             creationflags=CREATION_NO_WINDOW,

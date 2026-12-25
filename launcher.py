@@ -10,6 +10,8 @@ import time
 from tempfile import NamedTemporaryFile
 import urllib.request
 
+from core.rpc import DAEMON_URL, api_request
+
 ROOT = Path(__file__).resolve().parent
 LOGS = ROOT / "data" / "logs"
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -76,10 +78,11 @@ def start_services():
     if not health(17778):
         launch("probe_service", lambda pid: health(17778))
     if health(17777):
-        import app
-        boot = app.GuiApi().get_bootstrap()
-        if boot.get("ok") and boot.get("is_admin") is False and boot["status"].get("connected") is False:
-            if app._call("POST", "/api/shutdown", timeout=3).get("ok"):
+        boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
+        if not boot.get("ok"):
+            raise RuntimeError("Демон занят другой копией Ga4iVPN. Завершите её службы и повторите запуск.")
+        if boot.get("is_admin") is False and boot["status"].get("connected") is False:
+            if api_request(DAEMON_URL, "POST", "/api/shutdown", timeout=3).get("ok"):
                 for _ in range(40):
                     time.sleep(.15)
                     if not health(17777):
@@ -100,39 +103,59 @@ def request_services():
         return True
     # An existing elevated daemon already has the required TUN rights.
     if health(17777) and health(17778):
-        import app
-        status = app.GuiApi().get_status()
+        status = api_request(DAEMON_URL, "GET", "/api/status", timeout=4)
         if status.get("ok") and status.get("status", {}).get("is_admin"):
             logging.info("Reusing elevated daemon")
             return True
     logging.info("Requesting elevation")
     # Elevate the service launcher only. Keep WebView and imported links at user level.
-    import os
-    env = dict(os.environ, GA4I_PY=sys.executable, GA4I_ROOT=str(ROOT),
-               GA4I_ARGS=subprocess.list2cmdline([str(ROOT / "launcher.py"), "--services"]))
-    script = """
-    $ErrorActionPreference = 'Stop'
-    try {
-        $p = Start-Process -FilePath $env:GA4I_PY -WorkingDirectory $env:GA4I_ROOT -ArgumentList $env:GA4I_ARGS -WindowStyle Hidden -Verb RunAs -PassThru
-        $p.WaitForExit()
-        exit $p.ExitCode
-    } catch {
-        $e = $_.Exception
-        while ($e) {
-            if ($e.NativeErrorCode -eq 1223) { exit 1223 }
-            $e = $e.InnerException
-        }
-        throw
-    }
-    """
-    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=env, creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode == 1223:
-        return False
-    if result.returncode:
-        raise RuntimeError("Не удалось запустить службы с правами администратора. Проверьте запрос Windows и журналы в data/logs.")
+    class ExecuteInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD), ("fMask", wt.ULONG), ("hwnd", wt.HWND),
+            ("lpVerb", wt.LPCWSTR), ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR),
+            ("lpDirectory", wt.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wt.HINSTANCE),
+            ("lpIDList", wt.LPVOID), ("lpClass", wt.LPCWSTR), ("hkeyClass", wt.HKEY),
+            ("dwHotKey", wt.DWORD), ("hIcon", wt.HANDLE), ("hProcess", wt.HANDLE),
+        ]
+
+    info = ExecuteInfo(cbSize=ctypes.sizeof(ExecuteInfo), fMask=0x40, lpVerb="runas",
+                       lpFile=sys.executable, lpDirectory=str(ROOT), nShow=0,
+                       lpParameters=subprocess.list2cmdline([str(ROOT / "launcher.py"), "--services"]))
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    if not shell.ShellExecuteExW(ctypes.byref(info)):
+        error = ctypes.get_last_error()
+        if error == 1223:
+            return False
+        raise ctypes.WinError(error)
+    process = wt.HANDLE(info.hProcess)
+    try:
+        kernel = ctypes.windll.kernel32
+        if kernel.WaitForSingleObject(process, 120000) != 0:
+            raise RuntimeError("Службы не запустились за 120 секунд.")
+        code = wt.DWORD()
+        if not kernel.GetExitCodeProcess(process, ctypes.byref(code)) or code.value:
+            raise RuntimeError("Ошибка запуска служб. Проверьте data/logs/launcher.log.")
+    finally:
+        ctypes.windll.kernel32.CloseHandle(process)
     return True
+
+
+def ensure_webview():
+    import winreg
+    setup = ROOT / "runtime" / "WebView2Setup.exe"
+    if not setup.exists():
+        return
+    key = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_32KEY) as reg:
+                if winreg.QueryValueEx(reg, "pv")[0] not in ("", "0.0.0.0"):
+                    return
+        except OSError:
+            pass
+    if ui.MessageBoxW(None, "Для окна нужен Microsoft WebView2. Скачать и установить его сейчас?", title, 0x24) != 6:
+        raise SystemExit(0)
+    subprocess.run([str(setup), "/silent", "/install"], check=True)
 
 
 SKATHI_EXE = ROOT / "skathi" / "dist" / "release" / "Ga4iVPN.exe"
@@ -200,8 +223,12 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--services"]:
             start_services()
-        elif request_services():
-            show_gui()
+        else:
+            from core.store import verify_binaries
+            verify_binaries()
+            ensure_webview()
+            if request_services():
+                show_gui()
     except Exception as exc:
         logging.exception("Launch failed")
         ui.MessageBoxW(None, str(exc), "Ga4iVPN", 16)

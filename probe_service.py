@@ -71,6 +71,8 @@ class ProbeHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    from core.store import verify_binaries
+    verify_binaries()
     server = ThreadingHTTPServer((PROBE_HOST, PROBE_PORT), ProbeHandler)
     if sys.stdout:
         print(f"[ga4ivpn-probe] listening on http://{PROBE_HOST}:{PROBE_PORT}", flush=True)

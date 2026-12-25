@@ -1,0 +1,50 @@
+{
+  "sing-box-1.14.11-windows-amd64.zip": {
+    "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip",
+    "sha256": "8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405"
+  },
+  "Xray-windows-64.zip": {
+    "url": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip",
+    "sha256": "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
+  },
+  "py314.zip": {
+    "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
+    "sha256": "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
+  },
+  "WebView2Setup.exe": {
+    "url": "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+    "sha256": "63e5bf691a7ef836950a28ab98dca63a0572bdadabe15a69588e61cf7f1812a1"
+  },
+  "sing-source.zip": {
+    "url": "https://codeload.github.com/SagerNet/sing-box/zip/refs/tags/v1.14.11",
+    "sha256": "1c0a5828e9727efdd22adb72240f148fde748bebdd88e8ca0811da76cf030831"
+  },
+  "xray-source.zip": {
+    "url": "https://codeload.github.com/XTLS/Xray-core/zip/refs/tags/v26.12.22",
+    "sha256": "ed66ad438203b5a7b06e0b307b0edf273bef25c46e3e135c9459ce0accf81727"
+  },
+  "wheels/certifi-2026.11.20-py3-none-any.whl": {
+    "package": "certifi==2026.11.20",
+    "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+  },
+  "wheels/charset_normalizer-3.5.3-cp314-cp314-win_amd64.whl": {
+    "package": "charset_normalizer==3.5.3",
+    "sha256": "b66a0e045cf859d7418f26a554509b65f21ebb6d90a95152460781939e8264f4"
+  },
+  "wheels/idna-3.22-py3-none-any.whl": {
+    "package": "idna==3.22",
+    "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
+  },
+  "wheels/pyyaml-6.0.5-cp314-cp314-win_amd64.whl": {
+    "package": "pyyaml==6.0.5",
+    "sha256": "141dbb7ddd9207ca020721adc8e4ab8ace1e05303a9c92d0d22f1a40201d30e1"
+  },
+  "wheels/requests-2.34.2-py3-none-any.whl": {
+    "package": "requests==2.34.2",
+    "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"
+  },
+  "wheels/urllib3-2.8.1-py3-none-any.whl": {
+    "package": "urllib3==2.8.1",
+    "sha256": "12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435"
+  }
+}

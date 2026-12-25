@@ -13,7 +13,7 @@ import requests
 
 from .builders import build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import CREATION_NO_WINDOW, detect_physical_interface, probe_nodes
-from .store import DATA_DIR, LOGS_DIR, Store
+from .store import DATA_DIR, DEPS_DIR, LOGS_DIR, Store
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CORE_PID_FILE = DATA_DIR / "core.pid"
@@ -70,13 +70,22 @@ class Supervisor:
             return
         try:
             old_pid = int(CORE_PID_FILE.read_text(encoding="utf-8").strip())
-            if old_pid > 0:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(old_pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=CREATION_NO_WINDOW,
-                )
+            if os.name == "nt" and 0 < old_pid <= 0xffffffff:
+                # A recorded PID may now belong to an unrelated process.
+                # Check the image and act on the same handle to avoid PID reuse.
+                from ctypes import wintypes as wt
+                kernel = ctypes.WinDLL("kernel32")
+                kernel.OpenProcess.restype = wt.HANDLE
+                handle = wt.HANDLE(kernel.OpenProcess(0x1000 | 0x0001, False, wt.DWORD(old_pid)))
+                if handle:
+                    try:
+                        image = ctypes.create_unicode_buffer(32768)
+                        size = wt.DWORD(len(image))
+                        if kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+                            if Path(image.value) in (DEPS_DIR / "sing-box.exe", DEPS_DIR / "xray.exe"):
+                                kernel.TerminateProcess(handle, 1)
+                    finally:
+                        kernel.CloseHandle(handle)
         except Exception:
             pass
         try:

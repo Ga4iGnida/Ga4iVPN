@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -17,9 +18,31 @@ SUBS_FILE = DATA_DIR / "subscriptions.json"
 SPLIT_TUN_FILE = DATA_DIR / "split-tun.json"
 STATE_FILE = DATA_DIR / "state.json"
 
-DEFAULT_DEPS_CANDIDATES = [
-    ROOT_DIR / "deps",
-]
+DEPS_DIR = ROOT_DIR / "deps"
+CORE_FILES = {
+    "sing_box_path": "sing-box.exe",
+    "xray_path": "xray.exe",
+    "wintun_path": "wintun.dll",
+    "geoip_dat_path": "geoip.dat",
+    "geosite_dat_path": "geosite.dat",
+}
+BINARIES = {
+    "sing-box.exe": "221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6",
+    "libcronet.dll": "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2",
+    "xray.exe": "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb",
+    "wintun.dll": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+}
+
+
+def verify_binaries() -> None:
+    for name, digest in BINARIES.items():
+        path = DEPS_DIR / name
+        if path.resolve() != path or not path.is_file():
+            raise RuntimeError(f"Файл не найден или является ссылкой: {path}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise RuntimeError(f"Контрольная сумма {name} не совпадает. Распакуйте официальный архив заново.")
+
 
 DEFAULT_SERVICES: list[dict[str, str]] = [
     {"id": "gpt", "name": "GPT", "url": "https://chatgpt.com/cdn-cgi/trace", "check_url": "https://chatgpt.com/"},
@@ -38,21 +61,9 @@ COUNTRY_PRESETS = [
 ]
 
 
-def _find_dep(name: str) -> str:
-    for d in DEFAULT_DEPS_CANDIDATES:
-        p = d / name
-        if p.exists():
-            return str(p)
-    return str(DEFAULT_DEPS_CANDIDATES[0] / name)
-
-
 def default_settings() -> dict[str, Any]:
     return {
-        "sing_box_path": _find_dep("sing-box.exe"),
-        "xray_path": _find_dep("xray.exe"),
-        "wintun_path": _find_dep("wintun.dll"),
-        "geoip_dat_path": _find_dep("geoip.dat"),
-        "geosite_dat_path": _find_dep("geosite.dat"),
+        **{key: str(DEPS_DIR / name) for key, name in CORE_FILES.items()},
         "tun_interface": "ga4ivpn-tun",
         "tun_address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
         "tun_mtu": 9000,
@@ -127,7 +138,7 @@ class Store:
     def get_settings(self) -> dict[str, Any]:
         base = default_settings()
         cur = load_json(SETTINGS_FILE, base)
-        merged = {**base, **cur}
+        merged = {**base, **{k: v for k, v in cur.items() if k not in CORE_FILES}}
         if isinstance(cur.get("auto_switch"), dict):
             merged["auto_switch"] = {**base["auto_switch"], **cur["auto_switch"]}
         if not cur.get("services"):
@@ -137,6 +148,8 @@ class Store:
     def save_settings(self, data: dict[str, Any]) -> dict[str, Any]:
         cur = self.get_settings()
         for k, v in data.items():
+            if k in CORE_FILES:
+                continue
             if k == "auto_switch" and isinstance(v, dict):
                 cur["auto_switch"] = {**cur["auto_switch"], **v}
             else:

@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
+from core.subscriptions import sync_nodes
 from core.parsers import fetch_subscription, parse_text_or_config
 from core.rpc import DAEMON_HOST, DAEMON_PORT, PROBE_URL, api_request, get_or_create_token, is_service_up, sanitize_node
 from core.store import COUNTRY_PRESETS, Store
@@ -254,18 +255,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return self._send(400, {"ok": False, "error": "У этой группы нет привязанной URL-подписки"})
             try:
                 _, parsed = fetch_subscription(target["url"], group=gname)
+                nodes = STORE.get_nodes()
+                added = sync_nodes(nodes, target, parsed)
             except Exception as exc:
                 return self._send(400, {"ok": False, "error": f"Ошибка обновления: {exc}"})
-            nodes = STORE.get_nodes()
-            existing = {n["id"] for n in nodes}
-            added = 0
-            for n in parsed:
-                if n["id"] not in existing:
-                    existing.add(n["id"])
-                    nodes.append(n)
-                    added += 1
-            target["updated_at"] = int(time.time())
-            target["count"] = len(parsed)
             STORE.save_nodes(nodes)
             STORE.save_subs(subs)
             return self._send(200, {"ok": True, "added": added, "nodes": _sanitized_nodes(), "subs": subs})
@@ -297,19 +290,20 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return self._send(400, {"ok": False, "error": "Вставь ссылку, подписку или JSON"})
             try:
                 if raw_text.lower().startswith(("http://", "https://")) and "\n" not in raw_text:
-                    derived_group, parsed = fetch_subscription(raw_text, group=group_name or None)
-                    if not parsed:
-                        return self._send(400, {"ok": False, "error": "Не удалось распарсить ноды из подписки"})
                     subs = STORE.get_subs()
-                    if not any(s.get("url") == raw_text for s in subs):
-                        subs.append({"name": derived_group, "url": raw_text, "updated_at": int(time.time()), "count": len(parsed)})
-                    else:
-                        for s in subs:
-                            if s.get("url") == raw_text:
-                                s["updated_at"] = int(time.time())
-                                s["count"] = len(parsed)
+                    target = next((s for s in subs if s["url"] == raw_text), None)
+                    group_label, parsed = fetch_subscription(raw_text, group=target["name"] if target else group_name or None)
+                    if target is None:
+                        if any(s["name"] == group_label for s in subs):
+                            return self._send(400, {"ok": False, "error": "Выбери другое имя группы для этой подписки"})
+                        target = {"url": raw_text, "name": group_label}
+                        subs.append(target)
+                    nodes = STORE.get_nodes()
+                    added = sync_nodes(nodes, target, parsed)
+                    STORE.save_nodes(nodes)
                     STORE.save_subs(subs)
-                    group_label = derived_group
+                    return self._send(200, {"ok": True, "added": added, "total_parsed": len(parsed),
+                                            "group": group_label, "nodes": _sanitized_nodes(), "subs": subs})
                 else:
                     group_label = group_name or "Свои ссылки"
                     parsed = parse_text_or_config(raw_text, group=group_label)
@@ -324,7 +318,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
             for n in parsed:
                 if n["id"] not in existing:
                     existing.add(n["id"])
-                    nodes.append(n)
+                    nodes.append(dict(n, source_id="manual"))
                     added += 1
             STORE.save_nodes(nodes)
             return self._send(
@@ -344,19 +338,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
             if not subs:
                 return self._send(400, {"ok": False, "error": "Нет подписок для обновления"})
             nodes = STORE.get_nodes()
-            existing = {n["id"] for n in nodes}
             added = 0
             errors: list[str] = []
             for s in subs:
                 try:
                     _, parsed = fetch_subscription(s["url"], group=s.get("name"))
-                    s["updated_at"] = int(time.time())
-                    s["count"] = len(parsed)
-                    for n in parsed:
-                        if n["id"] not in existing:
-                            existing.add(n["id"])
-                            nodes.append(n)
-                            added += 1
+                    added += sync_nodes(nodes, s, parsed)
                 except Exception as exc:
                     errors.append(f"{s.get('name')}: {exc}")
             STORE.save_subs(subs)
@@ -383,6 +370,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    from core.store import verify_binaries
+    verify_binaries()
     if (STORE.get_settings().get("auto_switch") or {}).get("enabled"):
         SUP.start_background_balancer()
     server = ThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)
