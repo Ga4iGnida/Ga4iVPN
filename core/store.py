@@ -58,9 +58,11 @@ BINARIES = {
 
 
 def verify_binaries() -> None:
+    if DEPS_DIR.is_symlink() or (hasattr(DEPS_DIR, "is_junction") and DEPS_DIR.is_junction()):
+        raise RuntimeError(f"Каталог зависимостей является ссылкой: {DEPS_DIR}")
     for name, digest in BINARIES.items():
         path = DEPS_DIR / name
-        if path.resolve() != path or not path.is_file():
+        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()) or not path.is_file():
             raise RuntimeError(f"Файл не найден или является ссылкой: {path}")
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
