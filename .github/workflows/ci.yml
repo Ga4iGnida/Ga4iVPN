@@ -19,7 +19,7 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Compile Python modules
-        run: python -m py_compile cli.py daemon.py launcher.py probe_service.py packaging/portable.py core/*.py
+        run: python -m compileall -q cli.py daemon.py launcher.py probe_service.py packaging/portable.py core
 
       - name: Run Python unit tests
         run: python -m unittest discover -s tests -v
