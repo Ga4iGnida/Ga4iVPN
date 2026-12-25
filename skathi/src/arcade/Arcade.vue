@@ -230,7 +230,7 @@
         <button data-open="split">Split-TUN</button>
         <button data-open="auto">Автовыбор</button>
         <button data-open="logs">Журнал</button>
-      </nav><span id="statusCount">Серверов <b id="count"></b></span><span hidden id="tip">Enter • Подключить &nbsp; / &nbsp; ПКМ • Действия</span><button data-open="logs" id="liveState"></button><button id="resize" title="Изменить размер">◢</button></footer>
+      </nav><span id="statusCount">Серверов <b id="count"></b></span><span hidden id="tip">Enter • Подключить &nbsp; / &nbsp; ПКМ • Действия</span><button id="updateBadge" title="Проверить обновления">v—</button><button data-open="logs" id="liveState"></button><button id="resize" title="Изменить размер">◢</button></footer>
   </main>
       <!-- Toast -->
       <div role="status" id="toast" class="toast hidden"></div>
@@ -373,7 +373,10 @@ small{font-size:12px;color:#90959d}
 .ping-mid{color:var(--blue)}
 footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #count{color:#ffcb78;font-family:Consolas}
-#liveState{margin-left:auto;font-size:12px}
+#updateBadge{font:12px Consolas;color:var(--muted);padding:2px 6px;border-radius:3px}
+#updateBadge:hover{background:#ffffff14;color:var(--white)}
+#updateBadge.available{color:#231c16;background:var(--blue);font-weight:700}
+#liveState{margin-left:4px;font-size:12px}
 #liveState:before{width:6px;height:6px;background:#fdaa53}
 #tip{border-left:1px solid #66696d;padding-left:14px}
 .row{display:flex;align-items:center}
@@ -480,4 +483,5 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #balancerState{color:#99dca1}
 #resize{cursor:nwse-resize;color:#919498}
 @media(max-width:870px){footer{gap:6px}footer nav button{padding-inline:7px}footer #home{font-size:14px}#statusCount{display:none}}
+#updateBadge{margin-left:auto}
 </style>

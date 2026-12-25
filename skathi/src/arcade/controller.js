@@ -320,6 +320,9 @@ function renderHero() {
     balEl.title = bal.enabled ? `Фоновый балансер (${modeLabel}, perf=${bal.perf_check ? "ON" : "OFF"})` : "";
   }
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
+  if ($("updateBadge") && !updateChecked && !lastUpdateUrl) {
+    $("updateBadge").textContent = STATE.version ? "v" + STATE.version : "v—";
+  }
   $("daemonBadge").textContent = STATE.daemonUp ? "Ядро работает" : "Нет связи с ядром";
   $("probeBadge").textContent = STATE.probeUp ? "Служба замеров работает" : "Служба замеров не ответила вовремя";
   $("adminBadge").textContent = (st.is_admin ?? STATE.is_admin) ? "Есть права администратора" : "Для TUN нужны права администратора";
@@ -587,40 +590,73 @@ function renderAuto() {
 }
 
 let lastUpdateUrl = "";
+let updateChecked = false;
 async function checkUpdate(silent = false) {
   const btn = $("checkUpdateBtn");
+  const badge = $("updateBadge");
   const statusEl = $("updateStatus");
   const copyBtn = $("copyUpdateUrlBtn");
+  const curLabel = STATE.version ? "v" + STATE.version : "v—";
   if (btn) btn.disabled = true;
+  if (badge) {
+    badge.disabled = true;
+    badge.textContent = curLabel + " …";
+    badge.title = "Проверяю обновления на GitHub…";
+  }
   if (!silent && statusEl) statusEl.textContent = "Проверяю GitHub Releases…";
   try {
     const res = await host.check_update();
+    updateChecked = true;
     if (!res?.ok) {
+      if (badge) {
+        badge.classList.remove("available");
+        badge.textContent = curLabel;
+        badge.title = res?.error || "Не удалось проверить обновления · Нажмите, чтобы повторить";
+      }
       if (!silent) {
         if (statusEl) statusEl.textContent = res?.error || "Ошибка проверки";
         toast(res?.error || "Не удалось проверить обновления", true);
       }
       return;
     }
-    if (res.current && $("appVersion")) $("appVersion").textContent = res.current;
+    if (res.current) {
+      STATE.version = res.current;
+      if ($("appVersion")) $("appVersion").textContent = res.current;
+    }
     if (res.available) {
       lastUpdateUrl = res.url || "";
+      if (badge) {
+        badge.classList.add("available");
+        badge.textContent = `↑ v${res.latest}`;
+        badge.title = `Доступно обновление ${res.latest} · Нажмите, чтобы скопировать ссылку`;
+      }
       if (statusEl) statusEl.textContent = `Доступна ${res.latest} (проверьте SHA-256)`;
       if (copyBtn) copyBtn.classList.toggle("hidden", !lastUpdateUrl);
       toast(`Доступно обновление Ga4iVPN ${res.latest}`);
     } else {
       lastUpdateUrl = "";
+      if (badge) {
+        badge.classList.remove("available");
+        badge.textContent = `v${res.current}`;
+        badge.title = (res.message || `Актуальная версия ${res.current}`) + " · Нажмите для проверки";
+      }
       if (copyBtn) copyBtn.classList.add("hidden");
       if (statusEl) statusEl.textContent = res.message || `Актуальная (${res.current})`;
       if (!silent) toast(`Установлена актуальная версия ${res.current}`);
     }
   } catch {
+    if (badge) {
+      badge.classList.remove("available");
+      badge.textContent = curLabel;
+      badge.title = "Ошибка связи с ядром · Нажмите, чтобы повторить";
+    }
     if (!silent) {
       if (statusEl) statusEl.textContent = "Ошибка связи с ядром";
       toast("Не удалось проверить обновления", true);
     }
   } finally {
     if (btn) btn.disabled = false;
+    if (badge) badge.disabled = false;
   }
 }
 
@@ -659,6 +695,7 @@ async function pollStatus() {
         renderSplitTun();
         STATE.initialized = true;
       }
+      if (!updateChecked) void checkUpdate(true);
     }
     STATE.daemonUp = true;
     STATE.probeUp = !!res.probe_service_up;
@@ -1019,6 +1056,18 @@ async function init() {
   };
 
   if ($("checkUpdateBtn")) $("checkUpdateBtn").onclick = () => checkUpdate(false);
+  if ($("updateBadge")) $("updateBadge").onclick = async () => {
+    if (lastUpdateUrl) {
+      try {
+        await navigator.clipboard.writeText(lastUpdateUrl);
+        toast("Ссылка на обновление скопирована (проверьте SHA-256)");
+      } catch {
+        toast(lastUpdateUrl);
+      }
+      return;
+    }
+    await checkUpdate(false);
+  };
   if ($("copyUpdateUrlBtn")) $("copyUpdateUrlBtn").onclick = async () => {
     if (!lastUpdateUrl) return;
     try {
