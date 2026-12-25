@@ -22,7 +22,29 @@ const fighters = [
 let fighter = 0, soundOn = true, linked = true;
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
 let voiceQueue = Promise.resolve();
-const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const reduced = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
+
+function confirmAction(message) {
+  return typeof confirm === "function" ? confirm(message) : true;
+}
+
+async function copyText(text) {
+  if (typeof navigator?.clipboard?.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return false;
+}
+
+async function withBusy(btn, fn) {
+  if (btn?.disabled) return;
+  if (btn) btn.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
 
 function sendArcade(method, ...args) {
   // Preserve order even on rapid F2 / mute key presses while preferences are being saved.
@@ -174,6 +196,7 @@ let STATE = {
   globalSort: "none", // "none" | "asc" | "desc"
   groupSort: Object.create(null),      // { [groupName]: "none" | "asc" | "desc" }
   collapsedGroups: new Set(),
+  collapsedBeforeSearch: null,
   daemonUp: false,
   probeUp: false,
 };
@@ -525,10 +548,11 @@ function showNodeMenu(id, x, y) {
   };
   $("removeNode").onclick = async () => {
     closeGroupMenu();
-    if (!confirm("Удалить сервер «" + node.name + "»?")) return;
+    if (!confirmAction("Удалить сервер «" + node.name + "»?")) return;
     const res = await host.delete_node(id);
     if (!res.ok) return toast(res.error || "Не удалось удалить", true);
     STATE.nodes = res.nodes;
+    if (res.status) STATE.status = res.status;
     renderNodes();
     toast("Сервер удалён");
   };
@@ -699,7 +723,9 @@ async function pollStatus() {
     }
     STATE.daemonUp = true;
     STATE.probeUp = !!res.probe_service_up;
-    const changed = STATE.status?.node_id !== res.status?.node_id || STATE.status?.connected !== res.status?.connected;
+    const changed = STATE.status?.node_id !== res.status?.node_id ||
+      STATE.status?.connected !== res.status?.connected ||
+      STATE.status?.engine !== res.status?.engine;
     const prevChecked = STATE.status?.active_probe?.checked_at;
     const newChecked = res.status?.active_probe?.checked_at;
     if (revision !== connectionRevision) return;
@@ -781,6 +807,7 @@ function openGroupMenu(x, y, groupName) {
       closeGroupMenu();
 
       if (act === "ping") {
+        if (_probeTimer) return toast("Проверка уже выполняется", true);
         showProbeBar(`HTTP 204 по группе «${groupName}» (${ids.length} нод)…`);
         try {
           const res = await host.probe_group(ids, false);
@@ -821,17 +848,19 @@ function openGroupMenu(x, y, groupName) {
         if (!res.ok) return toast(res.error || "Ошибка обновления", true);
         STATE.nodes = res.nodes;
         STATE.subs = res.subs;
+        if (res.status) STATE.status = res.status;
         renderNodes();
         renderSubs();
         toast(`Обновлено (+${res.added} нод) ♂`);
       } else if (act === "rename") {
         openRenameModal(groupName);
       } else if (act === "delete") {
-        if (!confirm(`Удалить группу «${groupName}» и все ${groupNodes.length} сервер(ов) в ней?`)) return;
+        if (!confirmAction(`Удалить группу «${groupName}» и все ${groupNodes.length} сервер(ов) в ней?`)) return;
         const res = await host.delete_group(groupName);
         if (!res.ok) return toast(res.error || "Ошибка удаления", true);
         STATE.nodes = res.nodes;
         STATE.subs = res.subs;
+        if (res.status) STATE.status = res.status;
         STATE.collapsedGroups.delete(groupName);
         renderNodes();
         renderSubs();
@@ -872,8 +901,15 @@ async function init() {
   });
 
   document.getElementById("searchInput").oninput = (e) => {
-    STATE.search = e.target.value;
-    if (STATE.search) STATE.collapsedGroups.clear();
+    const val = e.target.value;
+    if (val && !STATE.search) {
+      STATE.collapsedBeforeSearch = new Set(STATE.collapsedGroups);
+      STATE.collapsedGroups.clear();
+    } else if (!val && STATE.collapsedBeforeSearch) {
+      STATE.collapsedGroups = STATE.collapsedBeforeSearch;
+      STATE.collapsedBeforeSearch = null;
+    }
+    STATE.search = val;
     renderNodes();
   };
 
@@ -950,31 +986,34 @@ async function init() {
     }
   };
 
-  document.getElementById("doImportBtn").onclick = async () => {
+  document.getElementById("doImportBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const txt = document.getElementById("importText").value;
     const grp = document.getElementById("importGroup").value;
     const res = await host.import_input(txt, grp);
     if (!res.ok) return toast(res.error, true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
+    if (res.status) STATE.status = res.status;
     document.getElementById("importText").value = "";
     renderNodes();
     renderSubs();
     if (res.added) {
       sharedCue("Welcome to the club, buddy!", "import");
       $("searchInput").value = STATE.search = "";
+      STATE.collapsedBeforeSearch = null;
       STATE.collapsedGroups.clear();
       renderNodes();
       switchPanel("nodes");
     }
     toast(`Добавлено ${res.added} из ${res.total_parsed} (${res.group}) ♂`);
-  };
+  });
 
-  document.getElementById("refreshSubsBtn").onclick = async () => {
+  document.getElementById("refreshSubsBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const res = await host.refresh_subs();
     if (!res.ok) return toast(res.error || "Ошибка обновления подписок", true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
+    if (res.status) STATE.status = res.status;
     renderNodes();
     renderSubs();
     if (res.errors?.length) {
@@ -982,7 +1021,7 @@ async function init() {
     } else {
       toast(`Подписки обновлены (+${res.added})`);
     }
-  };
+  });
 
   document.getElementById("pickExeBtn").onclick = async () => {
     const res = await host.pick_exe_file();
@@ -1000,7 +1039,7 @@ async function init() {
     }
   };
 
-  document.getElementById("saveSplitBtn").onclick = async () => {
+  document.getElementById("saveSplitBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const countries = [...document.querySelectorAll("#countryChips .chip.active")].map(c => c.dataset.cc);
     const payload = {
       enabled: document.getElementById("stEnabled").checked,
@@ -1021,9 +1060,9 @@ async function init() {
       STATE.split_tun = res.split_tun;
       toast(res.reloaded ? "Split-TUN сохранён и применён ♂" : "Split-TUN сохранён");
     }
-  };
+  });
 
-  document.getElementById("saveAutoBtn").onclick = async () => {
+  document.getElementById("saveAutoBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const clamp = (val, lo, hi, fallback) => {
       const n = Number(val);
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
@@ -1047,20 +1086,20 @@ async function init() {
     if (!res.ok) return toast(res.error || "Не удалось сохранить настройки", true);
     STATE.settings = res.settings;
     toast("Фоновый балансер сохранён ♂");
-  };
+  });
 
-  document.getElementById("runBalancerBtn").onclick = async () => {
+  document.getElementById("runBalancerBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const res = await host.run_balancer(true);
     if (!res.ok) return toast(res.error || "Не удалось запустить балансер", true);
     toast("Балансер запущен в фоне — можно спокойно сворачивать");
-  };
+  });
 
   if ($("checkUpdateBtn")) $("checkUpdateBtn").onclick = () => checkUpdate(false);
   if ($("updateBadge")) $("updateBadge").onclick = async () => {
     if (lastUpdateUrl) {
       try {
-        await navigator.clipboard.writeText(lastUpdateUrl);
-        toast("Ссылка на обновление скопирована (проверьте SHA-256)");
+        if (await copyText(lastUpdateUrl)) toast("Ссылка на обновление скопирована (проверьте SHA-256)");
+        else toast(lastUpdateUrl);
       } catch {
         toast(lastUpdateUrl);
       }
@@ -1071,25 +1110,40 @@ async function init() {
   if ($("copyUpdateUrlBtn")) $("copyUpdateUrlBtn").onclick = async () => {
     if (!lastUpdateUrl) return;
     try {
-      await navigator.clipboard.writeText(lastUpdateUrl);
-      toast("Ссылка на релиз скопирована");
+      if (await copyText(lastUpdateUrl)) toast("Ссылка на релиз скопирована");
+      else toast(lastUpdateUrl);
     } catch {
       toast(lastUpdateUrl);
     }
   };
 
-  document.getElementById("refreshLogsBtn").onclick = refreshLogs;
+  document.getElementById("refreshLogsBtn").onclick = (e) => withBusy(e.currentTarget, refreshLogs);
 
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#groupCtxMenu")) closeGroupMenu();
   });
   document.addEventListener("keydown", (e) => {
+    const menu = $("groupCtxMenu");
+    if (!menu.classList.contains("hidden") && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      const items = [...menu.querySelectorAll(".ctx-item")];
+      if (items.length) {
+        e.preventDefault();
+        const idx = items.indexOf(document.activeElement);
+        const next = e.key === "ArrowDown" ? (idx + 1) % items.length : (idx - 1 + items.length) % items.length;
+        items[next].focus();
+        return;
+      }
+    }
     if (e.key === "Escape") {
       if (!$("renameModal").classList.contains("hidden")) closeRenameModal();
-      else if (!$("groupCtxMenu").classList.contains("hidden")) closeGroupMenu();
+      else if (!menu.classList.contains("hidden")) closeGroupMenu();
       else if (openTab !== "nodes") switchPanel("nodes");
       else if (STATE.search) {
         $("searchInput").value = STATE.search = "";
+        if (STATE.collapsedBeforeSearch) {
+          STATE.collapsedGroups = STATE.collapsedBeforeSearch;
+          STATE.collapsedBeforeSearch = null;
+        }
         renderNodes();
       }
     }
@@ -1098,7 +1152,7 @@ async function init() {
   document.getElementById("renameModal").onclick = (e) => {
     if (e.target.id === "renameModal") closeRenameModal();
   };
-  document.getElementById("renameSaveBtn").onclick = async () => {
+  document.getElementById("renameSaveBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const newName = document.getElementById("renameInput").value.trim();
     if (!newName || !_renameTarget || newName === _renameTarget) {
       closeRenameModal();
@@ -1117,7 +1171,7 @@ async function init() {
     renderNodes();
     renderSubs();
     toast(`Группа «${oldName}» → «${newName}» ♂`);
-  };
+  });
   document.getElementById("renameInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") document.getElementById("renameSaveBtn").click();
   });

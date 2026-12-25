@@ -6,7 +6,7 @@ const shared = new Set(["wrong_door", "five", "import", "shift", "sorry"]);
 
 export async function playVoice(actor: string, cue: string): Promise<boolean> {
   const id = ++revision;
-  current?.stop();
+  try { current?.stop(); } catch {}
   current = undefined;
   if (cue === "stop") return true;
   if (!shared.has(cue) && (!["billy","van","ricardo"].includes(actor) ||
@@ -14,14 +14,18 @@ export async function playVoice(actor: string, cue: string): Promise<boolean> {
   const name = shared.has(cue) ? cue : actor + "-" + cue;
   const ctx = audio ??= new AudioContext();
   if (ctx.state === "suspended") await ctx.resume();
+  if (id !== revision || audio !== ctx) return true;
   let buffer = cache.get(name);
   if (!buffer) {
     const res = await fetch("web/voices/" + name + ".wav");
     if (!res.ok) return false;
-    buffer = await ctx.decodeAudioData(await res.arrayBuffer());
+    const raw = await res.arrayBuffer();
+    if (id !== revision || audio !== ctx) return true;
+    buffer = await ctx.decodeAudioData(raw);
+    if (id !== revision || audio !== ctx) return true;
     cache.set(name, buffer);
   }
-  if (id !== revision) return true;
+  if (id !== revision || audio !== ctx) return true;
   const source = ctx.createBufferSource();
   source.buffer = buffer;
   source.connect(ctx.destination);
@@ -33,7 +37,7 @@ export async function playVoice(actor: string, cue: string): Promise<boolean> {
 
 export function disposeVoice(): void {
   revision++;
-  current?.stop();
+  try { current?.stop(); } catch {}
   current = undefined;
   void audio?.close();
   audio = undefined;

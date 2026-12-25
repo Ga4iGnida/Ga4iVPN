@@ -4,8 +4,9 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import threading
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import requests
@@ -21,10 +22,28 @@ DAEMON_URL = f"http://{DAEMON_HOST}:{DAEMON_PORT}"
 PROBE_URL = f"http://{PROBE_HOST}:{PROBE_PORT}"
 TOKEN_FILE = DATA_DIR / "api_token.txt"
 
-_SESSION = requests.Session()
-_SESSION.trust_env = False
+_THREAD_LOCAL = threading.local()
 _TOKEN_LOCK = threading.Lock()
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+
+
+def get_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.trust_env = False
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
+class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def get_or_create_token() -> str:
@@ -101,21 +120,27 @@ def api_request(base_url: str, method: str, path: str, body: dict[str, Any] | No
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     url = f"{base_url}{path}"
     try:
-        resp = _SESSION.request(
+        with get_session().request(
             method.upper(),
             url,
             headers=headers,
             data=json.dumps(body).encode("utf-8") if body is not None else None,
             timeout=timeout,
-        )
-        return resp.json()
+        ) as resp:
+            try:
+                data = resp.json()
+            except ValueError:
+                return {"ok": False, "error": f"HTTP {resp.status_code} ({base_url})"}
+            if not isinstance(data, dict):
+                return {"ok": False, "error": f"Некорректный ответ HTTP {resp.status_code} ({base_url})"}
+            return data
     except Exception as exc:
         return {"ok": False, "error": f"Сервис недоступен ({base_url}): {exc}"}
 
 
 def is_service_up(base_url: str, timeout: float = 0.6) -> bool:
     try:
-        r = _SESSION.get(f"{base_url}/health", timeout=timeout)
-        return r.status_code == 200
+        with get_session().get(f"{base_url}/health", timeout=timeout) as r:
+            return r.status_code == 200
     except Exception:
         return False

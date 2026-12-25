@@ -35,14 +35,31 @@ def fetch(name, spec):
             raise ValueError(f"Digest mismatch: {name}")
 
 
+def _safe_extract(archive: ZipFile, dest: Path) -> None:
+    root = dest.resolve()
+    for member in archive.infolist():
+        target = (root / member.filename).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"Unsafe archive path: {member.filename}")
+    archive.extractall(root)
+
+
 def assemble(root):
+    release_dir = Path(sys.argv[2]).resolve()
+    for name in ("Ga4iVPN.exe", "icu.skpk"):
+        if not (release_dir / name).is_file():
+            raise SystemExit(f"Missing release file: {release_dir / name}")
+    src_latest = max((p.stat().st_mtime for p in (ROOT / "skathi/src").rglob("*") if p.is_file()), default=0)
+    exe_mtime = (release_dir / "Ga4iVPN.exe").stat().st_mtime
+    if exe_mtime + 2 < src_latest:
+        raise SystemExit("Ga4iVPN.exe is older than skathi/src; run `bun run publish` first.")
     runtime = root / "runtime"
     deps = root / "deps"
     gui = root / "skathi/dist/release"
     gui.mkdir(parents=True)
     deps.mkdir()
     for name in ("Ga4iVPN.exe", "icu.skpk"):
-        shutil.copyfile(Path(sys.argv[2]) / name, gui / name)
+        shutil.copyfile(release_dir / name, gui / name)
     for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md",
                  "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
                  "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
@@ -56,10 +73,11 @@ def assemble(root):
         source = CACHE / name
         if name == "py314.zip" or name.endswith(".whl"):
             with ZipFile(source) as archive:
-                archive.extractall(runtime)
+                _safe_extract(archive, runtime)
         elif name.endswith("-source.zip"):
             shutil.copyfile(source, root / "packaging" / name)
         else:
+            seen_files: set[str] = set()
             with ZipFile(source) as archive:
                 for item in archive.namelist():
                     file = Path(item).name
@@ -67,6 +85,9 @@ def assemble(root):
                         file += "-sing-box" if name.startswith("sing-box") else "-xray"
                     if file in ("sing-box.exe", "libcronet.dll", "xray.exe", "wintun.dll",
                                 "geoip.dat", "geosite.dat", "LICENSE-sing-box", "LICENSE-xray", "LICENSE-Wintun"):
+                        if file in seen_files:
+                            raise ValueError(f"Duplicate file {file} in {name}")
+                        seen_files.add(file)
                         (deps / file).write_bytes(archive.read(item))
     (runtime / "python314._pth").write_text("python314.zip\n.\n..\n", encoding="ascii")
 

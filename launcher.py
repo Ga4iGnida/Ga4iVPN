@@ -60,17 +60,20 @@ def launch(name, ready):
         )
     for _ in range(100):
         if ready(proc.pid):
-            return
+            return proc
         if proc.poll() is not None:
             break
         time.sleep(.15)
+    if proc.poll() is None:
+        proc.terminate()
     raise RuntimeError(f"Не удалось запустить {name}. Журнал: {log}")
 
 
-def health(port):
+def health(port, service=None):
     try:
         with http.open(f"http://127.0.0.1:{port}/health", timeout=4 if port == 17778 else 2) as response:
-            return json.load(response).get("ok")
+            data = json.load(response)
+            return bool(data.get("ok")) and (service is None or data.get("service") == service)
     except (OSError, ValueError):
         return False
 
@@ -78,9 +81,9 @@ def health(port):
 def start_services():
     if not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("Для запуска службы VPN нужны права администратора.")
-    if not health(17778):
-        launch("probe_service", lambda pid: health(17778))
-    if health(17777):
+    if not health(17778, "ga4ivpn-probe"):
+        launch("probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
+    if health(17777, "ga4ivpn-daemon"):
         boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
         if not boot.get("ok"):
             raise RuntimeError("Демон занят другой копией Ga4iVPN. Завершите её службы и повторите запуск.")
@@ -88,24 +91,25 @@ def start_services():
             if api_request(DAEMON_URL, "POST", "/api/shutdown", timeout=3).get("ok"):
                 for _ in range(40):
                     time.sleep(.15)
-                    if not health(17777):
+                    if not health(17777, "ga4ivpn-daemon"):
                         break
-    if not health(17777):
-        launch("daemon", lambda pid: health(17777))
+    if not health(17777, "ga4ivpn-daemon"):
+        launch("daemon", lambda pid: health(17777, "ga4ivpn-daemon"))
 
-    if not health(17777):
+    if not health(17777, "ga4ivpn-daemon"):
         raise RuntimeError("Служба VPN не отвечает.")
 
 
 def request_services():
     # Probe microservice never creates TUN, so keep it at user integrity level.
-    if not health(17778):
-        launch("probe_service", lambda pid: health(17778))
+    started_probe = None
+    if not health(17778, "ga4ivpn-probe"):
+        started_probe = launch("probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
     if ctypes.windll.shell32.IsUserAnAdmin():
         start_services()
         return True
     # An existing elevated daemon already has the required TUN rights.
-    if health(17777) and health(17778):
+    if health(17777, "ga4ivpn-daemon") and health(17778, "ga4ivpn-probe"):
         status = api_request(DAEMON_URL, "GET", "/api/status", timeout=4)
         if status.get("ok") and status.get("status", {}).get("is_admin"):
             logging.info("Reusing elevated daemon")
@@ -125,8 +129,17 @@ def request_services():
                        lpFile=sys.executable, lpDirectory=str(ROOT), nShow=0,
                        lpParameters=subprocess.list2cmdline([str(ROOT / "launcher.py"), "--services"]))
     shell = ctypes.WinDLL("shell32", use_last_error=True)
+    def cleanup_probe():
+        if started_probe and started_probe.poll() is None:
+            try:
+                started_probe.terminate()
+                started_probe.wait(timeout=3)
+            except Exception:
+                started_probe.kill()
+
     if not shell.ShellExecuteExW(ctypes.byref(info)):
         error = ctypes.get_last_error()
+        cleanup_probe()
         if error == 1223:
             return False
         raise ctypes.WinError(error)
@@ -134,9 +147,11 @@ def request_services():
     try:
         kernel = ctypes.windll.kernel32
         if kernel.WaitForSingleObject(process, 120000) != 0:
+            cleanup_probe()
             raise RuntimeError("Службы не запустились за 120 секунд.")
         code = wt.DWORD()
         if not kernel.GetExitCodeProcess(process, ctypes.byref(code)) or code.value:
+            cleanup_probe()
             raise RuntimeError("Ошибка запуска служб. Проверьте data/logs/launcher.log.")
     finally:
         ctypes.windll.kernel32.CloseHandle(process)
@@ -174,6 +189,8 @@ def show_gui():
                 break
             time.sleep(.15)
         if not handle:
+            if proc.poll() is None:
+                proc.terminate()
             raise RuntimeError("Окно Skathi Ga4iVPN не открылось.")
     else:
         raise RuntimeError("Отсутствует Ga4iVPN.exe. Распакуйте весь архив или соберите Skathi.")
@@ -188,6 +205,7 @@ def show_gui():
 
 if __name__ == "__main__":
     LOGS.mkdir(parents=True, exist_ok=True)
+    rotate_log(LOGS / "launcher.log", max_bytes=1_000_000, backups=2)
     logging.basicConfig(filename=LOGS / "launcher.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(process)d %(message)s")
     try:

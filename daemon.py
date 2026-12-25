@@ -8,16 +8,17 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from core.parsers import fetch_subscription, parse_text_or_config
-from core.platform import is_admin
+from core.platform import harden_data_dir, is_admin
 from core.rpc import (
     DAEMON_HOST,
     DAEMON_PORT,
     PROBE_URL,
+    ExclusiveThreadingHTTPServer,
     api_request,
     auth_ok,
     get_or_create_token,
@@ -26,7 +27,7 @@ from core.rpc import (
     sanitize_node,
     send_json,
 )
-from core.store import COUNTRY_PRESETS, Store
+from core.store import COUNTRY_PRESETS, DATA_DIR, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import check_for_update, get_current_version
@@ -39,8 +40,9 @@ _AUTO_PROBE_LOCK = threading.Lock()
 
 def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> None:
     with SUP.lock:
+        updated = dict(SUP.last_probe_map)
         for nid, res in results.items():
-            prev = SUP.last_probe_map.get(nid, {})
+            prev = updated.get(nid, {})
             merged = dict(res)
             if keep_services_on_quick and not res.get("services") and prev.get("services"):
                 merged["services"] = prev["services"]
@@ -48,7 +50,8 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
                 for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
                     if key in prev:
                         merged[key] = prev[key]
-            SUP.last_probe_map[nid] = merged
+            updated[nid] = merged
+        SUP.last_probe_map = updated
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
 
@@ -128,13 +131,15 @@ def _public_settings() -> dict[str, Any]:
 
 
 class DaemonHandler(BaseHTTPRequestHandler):
+    timeout = 30
+
     def log_message(self, format: str, *args: Any) -> None:
         return
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/health":
-            return send_json(self, 200, {"ok": True, "service": "ga4ivpn-daemon", "connected": SUP.is_running()})
+            return send_json(self, 200, {"ok": True, "service": "ga4ivpn-daemon"})
         if not auth_ok(self.headers.get("Authorization"), TOKEN):
             return send_json(self, 401, {"ok": False, "error": "unauthorized"})
 
@@ -228,6 +233,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 400, {"ok": False, "error": "Эта нода требует Xray (постквантовый REALITY)"})
                 target["engine"] = eng
                 STORE.save_nodes(nodes)
+                SUP.sb_tag_map = {}
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
 
         if path == "/api/node/delete":
@@ -235,11 +241,15 @@ class DaemonHandler(BaseHTTPRequestHandler):
             with SUP.lock:
                 nodes = [n for n in STORE.get_nodes() if n["id"] != nid]
                 STORE.save_nodes(nodes)
+                SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k != nid}
+                SUP.sb_tag_map = {}
                 if SUP.active_node_id == nid and SUP.is_running():
                     SUP.stop()
                 elif SUP.active_node_id == nid:
                     SUP.active_node_id = None
                     SUP._save_state(connected=False, node_id=None, engine=None)
+                else:
+                    SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes(), "status": SUP.get_status()})
 
         if path == "/api/group/rename":
@@ -283,10 +293,14 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_nodes(kept)
                 subs = [s for s in STORE.get_subs() if s.get("name") != gname]
                 STORE.save_subs(subs)
+                SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k not in removed_ids}
+                SUP.sb_tag_map = {}
                 if SUP.active_node_id in removed_ids:
                     SUP.stop()
                     SUP.active_node_id = None
                     SUP._save_state(connected=False, node_id=None, engine=None)
+                else:
+                    SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
                 return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
 
         if path == "/api/group/refresh":
@@ -295,14 +309,15 @@ class DaemonHandler(BaseHTTPRequestHandler):
             target = next((s for s in subs if s.get("name") == gname), None)
             if not target:
                 return send_json(self, 400, {"ok": False, "error": "У этой группы нет привязанной URL-подписки"})
+            target_url = target["url"]
             try:
-                _, parsed = fetch_subscription(target["url"], group=gname)
+                _, parsed = fetch_subscription(target_url, group=gname)
             except Exception as exc:
                 return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {exc}"})
             with SUP.lock:
                 nodes = STORE.get_nodes()
                 subs = STORE.get_subs()
-                cur_sub = next((s for s in subs if s.get("name") == gname), None)
+                cur_sub = next((s for s in subs if s.get("url") == target_url), None)
                 if not cur_sub:
                     return send_json(self, 404, {"ok": False, "error": "Подписка удалена во время обновления"})
                 try:
@@ -311,7 +326,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {exc}"})
                 STORE.save_nodes(nodes)
                 STORE.save_subs(subs)
-                return send_json(self, 200, {"ok": True, "added": added, "nodes": _sanitized_nodes(), "subs": subs})
+                SUP.sb_tag_map = {}
+                return send_json(self, 200, {"ok": True, "added": added, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
 
         if path == "/api/probe":
             node_ids = body.get("node_ids")
@@ -361,6 +377,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         added = sync_nodes(nodes, target, parsed)
                         STORE.save_nodes(nodes)
                         STORE.save_subs(subs)
+                        SUP.sb_tag_map = {}
                         return send_json(
                             self,
                             200,
@@ -371,6 +388,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                                 "group": group_label,
                                 "nodes": _sanitized_nodes(),
                                 "subs": subs,
+                                "status": SUP.get_status(),
                             },
                         )
                 group_label = group_name or "Свои ссылки"
@@ -412,7 +430,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
             for s in subs_snapshot:
                 try:
                     _, parsed = fetch_subscription(s["url"], group=s.get("name"))
-                    fetched.append((s.get("name", ""), parsed))
+                    fetched.append((s["url"], parsed))
                 except Exception as exc:
                     errors.append(f"{s.get('name')}: {exc}")
             with SUP.lock:
@@ -420,17 +438,19 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 nodes = STORE.get_nodes()
                 added = 0
                 succeeded = 0
-                for sname, parsed in fetched:
-                    target = next((s for s in subs if s.get("name") == sname), None)
+                for surl, parsed in fetched:
+                    target = next((s for s in subs if s.get("url") == surl), None)
                     if not target:
                         continue
                     try:
                         added += sync_nodes(nodes, target, parsed)
                         succeeded += 1
                     except Exception as exc:
-                        errors.append(f"{sname}: {exc}")
+                        errors.append(f"{target.get('name')}: {exc}")
                 STORE.save_subs(subs)
                 STORE.save_nodes(nodes)
+                if succeeded:
+                    SUP.sb_tag_map = {}
                 all_failed = succeeded == 0 and bool(errors)
                 payload = {
                     "ok": not all_failed,
@@ -438,20 +458,26 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "errors": errors,
                     "nodes": _sanitized_nodes(),
                     "subs": subs,
+                    "status": SUP.get_status(),
                 }
                 if all_failed:
                     payload["error"] = "; ".join(errors)
                 return send_json(self, 400 if all_failed else 200, payload)
 
         if path == "/api/split-tun":
-            try:
-                with SUP.lock:
+            with SUP.lock:
+                prev_split = STORE.get_split_tun()
+                try:
                     saved = STORE.save_split_tun(body)
-            except ValueError as exc:
-                return send_json(self, 400, {"ok": False, "error": str(exc)})
-            reloaded = False
-            if SUP.is_running():
-                reloaded = bool(SUP.reload_active().get("ok"))
+                except ValueError as exc:
+                    return send_json(self, 400, {"ok": False, "error": str(exc)})
+                reloaded = False
+                if SUP.is_running():
+                    res = SUP.reload_active()
+                    reloaded = bool(res.get("ok"))
+                    if not reloaded:
+                        STORE.save_split_tun(prev_split)
+                        return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить Split-TUN"})
             return send_json(self, 200, {"ok": True, "split_tun": saved, "reloaded": reloaded})
 
         if path == "/api/settings":
@@ -473,10 +499,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
 def main() -> None:
     from core.store import verify_binaries
     verify_binaries()
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    harden_data_dir(DATA_DIR)
     if (STORE.get_settings().get("auto_switch") or {}).get("enabled"):
         SUP.start_background_balancer()
-    server = ThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)
-    server.daemon_threads = True
+    server = ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)
     if sys.stdout:
         print(f"[ga4ivpn-daemon] listening on http://{DAEMON_HOST}:{DAEMON_PORT}", flush=True)
     try:

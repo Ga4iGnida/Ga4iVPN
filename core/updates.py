@@ -12,7 +12,8 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.2.1"
+FALLBACK_VERSION = "2.2.2"
+MAX_RELEASE_JSON_BYTES = 1024 * 1024
 
 GITHUB_REPO = "Ga4iGnida/Ga4iVPN"
 REPO_WEB_PREFIX = f"https://github.com/{GITHUB_REPO}/"
@@ -52,27 +53,37 @@ def check_for_update(current: str | None = None, timeout: float = 8.0, *, force:
             if age < (_FORCE_COOLDOWN_SEC if force else _CACHE_TTL_SEC):
                 return dict(_cache[2])
     try:
-        with requests.get(
-            RELEASE_API_URL,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "User-Agent": f"Ga4iVPN/{cur}",
-            },
-            timeout=timeout,
-        ) as resp:
-            if resp.status_code == 404:
-                return {
-                    "ok": True,
-                    "current": cur,
-                    "latest": cur,
-                    "available": False,
-                    "url": f"{REPO_WEB_PREFIX}releases",
-                    "message": "Релизы на GitHub ещё не опубликованы",
-                }
-            if resp.status_code == 403:
-                return {"ok": False, "current": cur, "error": "Превышен лимит запросов к GitHub API"}
-            resp.raise_for_status()
-            data = resp.json()
+        with requests.Session() as sess:
+            sess.trust_env = False
+            with sess.get(
+                RELEASE_API_URL,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"Ga4iVPN/{cur}",
+                },
+                timeout=timeout,
+                stream=True,
+            ) as resp:
+                if resp.status_code == 404:
+                    return {
+                        "ok": True,
+                        "current": cur,
+                        "latest": cur,
+                        "available": False,
+                        "url": f"{REPO_WEB_PREFIX}releases",
+                        "message": "Релизы на GitHub ещё не опубликованы",
+                    }
+                if resp.status_code == 403:
+                    return {"ok": False, "current": cur, "error": "Превышен лимит запросов к GitHub API"}
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=32768):
+                    total += len(chunk)
+                    if total > MAX_RELEASE_JSON_BYTES:
+                        raise ValueError("Ответ GitHub API превышает лимит 1 МБ")
+                    chunks.append(chunk)
+                data = json.loads(b"".join(chunks).decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "current": cur, "error": f"Не удалось проверить обновления: {exc}"}
 

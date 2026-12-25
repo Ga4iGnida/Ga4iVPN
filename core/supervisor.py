@@ -11,7 +11,7 @@ from typing import Any, Callable
 from .builders import build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import detect_physical_interface
 from .platform import CREATION_NO_WINDOW, is_admin, stop_orphan
-from .store import DATA_DIR, LOGS_DIR, Store, rotate_log
+from .store import DATA_DIR, LOGS_DIR, RUNTIME_DIR, Store, rotate_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CORE_PID_FILE = DATA_DIR / "core.pid"
@@ -109,7 +109,7 @@ class Supervisor:
             node = next((n for n in nodes if n["id"] == sel), None)
         if not node and nodes:
             node = nodes[0]
-        active_probe = self.last_probe_map.get(node["id"], {}) if node else {}
+        active_probe = dict(self.last_probe_map.get(node["id"], {})) if node else {}
         auto = self.store.get_settings().get("auto_switch") or {}
         return {
             "connected": self.is_running(),
@@ -148,24 +148,24 @@ class Supervisor:
             return False, str(exc)
 
     def _clash_switch(self, tag: str) -> bool:
-        from .rpc import _SESSION
+        from .rpc import get_session
         settings = self.store.get_settings()
         listen = settings.get("clash_api_listen", "127.0.0.1:9091")
         secret = settings.get("clash_api_secret", "")
         headers = {"Authorization": f"Bearer {secret}"} if secret else {}
         try:
-            r = _SESSION.put(
+            with get_session().put(
                 f"http://{listen}/proxies/Imported",
                 json={"name": tag},
                 headers=headers,
                 timeout=3,
-            )
-            return r.status_code in (200, 204)
+            ) as r:
+                return r.status_code in (200, 204)
         except Exception as exc:
             self._log(f"Clash API switch error: {exc}")
             return False
 
-    def start(self, node_id: str | None = None, *, tun_mode: bool = True) -> dict[str, Any]:
+    def start(self, node_id: str | None = None, *, tun_mode: bool = True, force_cold: bool = False) -> dict[str, Any]:
         with self.lock:
             nodes = self.store.get_nodes()
             if not nodes:
@@ -188,7 +188,7 @@ class Supervisor:
                 engine = "xray"
 
             # Fast path: already running sing-box and switching to another sing-box node!
-            if self.is_running() and self.active_engine == "sing-box" and engine == "sing-box" and node["id"] in self.sb_tag_map:
+            if not force_cold and self.is_running() and self.active_engine == "sing-box" and engine == "sing-box" and node["id"] in self.sb_tag_map:
                 tag = self.sb_tag_map[node["id"]]
                 if self._clash_switch(tag):
                     self.active_node_id = node["id"]
@@ -293,6 +293,12 @@ class Supervisor:
 
     def _spawn_core(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool) -> dict[str, Any]:
         try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            if self.core_log_file.exists():
+                try:
+                    os.replace(self.core_log_file, self.core_log_file.with_name(f"{self.core_log_file.name}.1"))
+                except OSError:
+                    pass
             self.core_log_file.write_text("", encoding="utf-8")
             with self.core_log_file.open("a", encoding="utf-8") as log_fh:
                 self.proc = subprocess.Popen(
@@ -338,16 +344,23 @@ class Supervisor:
         return {"ok": False, "error": f"{engine} завершился (код {code}): {tail}", "raw_err": raw_err}
 
     def _clash_ready(self) -> bool:
-        from .rpc import _SESSION
+        from .rpc import get_session
         settings = self.store.get_settings()
         listen = settings.get("clash_api_listen", "127.0.0.1:9091")
         secret = settings.get("clash_api_secret", "")
         headers = {"Authorization": f"Bearer {secret}"} if secret else {}
         try:
-            r = _SESSION.get(f"http://{listen}/version", headers=headers, timeout=0.4)
-            return r.status_code == 200
+            with get_session().get(f"http://{listen}/version", headers=headers, timeout=0.4) as r:
+                return r.status_code == 200
         except Exception:
             return False
+
+    def _cleanup_active_configs(self) -> None:
+        for fname in ("active_singbox.json", "active_xray.json"):
+            try:
+                (RUNTIME_DIR / fname).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def stop(self, *, silent: bool = False) -> dict[str, Any]:
         with self.lock:
@@ -367,6 +380,8 @@ class Supervisor:
                 CORE_PID_FILE.unlink(missing_ok=True)
             except Exception:
                 pass
+            if not silent:
+                self._cleanup_active_configs()
             self.active_engine = None
             self.sb_tag_map = {}
             self.last_status_msg = "RESTING IN LOCKER ROOM"
@@ -380,9 +395,7 @@ class Supervisor:
         with self.lock:
             if not self.is_running():
                 return {"ok": True, "reloaded": False}
-            nid = self.active_node_id
-            self.stop(silent=True)
-            return self.start(nid)
+            return self.start(self.active_node_id, force_cold=True)
 
     def _save_state(self, *, connected: bool, node_id: str | None, engine: str | None) -> None:
         st = self.store.get_state()
@@ -405,6 +418,7 @@ class Supervisor:
             self._stop_watchdog.set()
             self._balancer_wake.set()
             self.stop(silent=True)
+            self._cleanup_active_configs()
 
     def _ensure_watchdog(self) -> None:
         with self.lock:
@@ -448,18 +462,20 @@ class Supervisor:
             self._emit_status()
             return {"ok": True, "status": self.get_status(), "settings": self.store.get_settings()["auto_switch"]}
 
-    def _run_probe(self, node_ids: list[str] | None, *, full_services: bool, perf_check: bool) -> dict[str, dict[str, Any]]:
+    def _run_probe(self, node_ids: list[str] | None, *, full_services: bool, perf_check: bool) -> dict[str, dict[str, Any]] | None:
         if not self.external_probe_fn:
             return {}
         try:
             res = self.external_probe_fn(node_ids, full_services, perf_check)
         except TypeError:
             res = self.external_probe_fn(node_ids, full_services)
+        if not isinstance(res, dict) or res.get("ok") is False:
+            return None
         return res.get("results") or {}
 
     def _is_degraded(self, p: dict[str, Any], auto: dict[str, Any]) -> tuple[bool, str]:
         ms = p.get("http204_ms")
-        if not p.get("http204_ok", ms is not None) or not isinstance(ms, int) or ms < 0:
+        if not p.get("http204_ok", ms is not None) or isinstance(ms, bool) or not isinstance(ms, int) or ms < 0:
             return True, f"204 fail ({p.get('http204_reason') or 'timeout'})"
         max_ping = int(auto.get("max_avg_ping_ms", 450))
         if ms > max_ping:
@@ -559,7 +575,15 @@ class Supervisor:
         # Never hold the supervisor lock during network I/O.
         if nid and not force:
             # Recheck a failed deep sample on the next tick to respect fail_threshold.
-            current = self._run_probe([nid], full_services=deep, perf_check=deep and perf).get(nid, {})
+            current_map = self._run_probe([nid], full_services=deep, perf_check=deep and perf)
+            if current_map is None:
+                with self.lock:
+                    if generation == self._generation:
+                        self._balancer_state = "degraded"
+                        self._balancer_last_action = "Служба замеров недоступна"
+                        self._emit_status()
+                return
+            current = current_map.get(nid, {})
             policy = auto if deep else {**auto, "mode": "fastest"}
             bad, reason = self._is_degraded(current, policy)
             with self.lock:
@@ -583,6 +607,13 @@ class Supervisor:
         # Shortlist on cheap HTTP 204 samples. Measure additional batches only
         # when earlier candidates all fail the actual service/performance policy.
         results = self._run_probe([n["id"] for n in scan], full_services=False, perf_check=False)
+        if results is None:
+            with self.lock:
+                if generation == self._generation:
+                    self._balancer_state = "degraded"
+                    self._balancer_last_action = "Служба замеров недоступна"
+                    self._emit_status()
+            return
         light = {**auto, "mode": "fastest"}
         eligible = [n for n in scan if not self._is_degraded(results.get(n["id"], {}), light)[0]]
         eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
@@ -594,7 +625,15 @@ class Supervisor:
                     if generation != self._generation:
                         return
                 batch = [n["id"] for n in eligible[offset:offset + 3]]
-                measured.update(self._run_probe(batch, full_services=mode == "services", perf_check=perf))
+                batch_res = self._run_probe(batch, full_services=mode == "services", perf_check=perf)
+                if batch_res is None:
+                    with self.lock:
+                        if generation == self._generation:
+                            self._balancer_state = "degraded"
+                            self._balancer_last_action = "Служба замеров недоступна"
+                            self._emit_status()
+                    return
+                measured.update(batch_res)
                 good_ids = [key for key, p in measured.items() if not self._is_degraded(p, auto)[0]]
                 if len(good_ids) >= target_count and (mode == "rotate" or any(key != nid for key in good_ids)):
                     break

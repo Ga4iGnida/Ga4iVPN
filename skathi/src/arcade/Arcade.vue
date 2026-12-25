@@ -61,8 +61,8 @@
             (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>tuic://</code>, <code>hysteria2://</code>, <code>hy2://</code>, <code>ss://</code>),
             или конфигурацию <code>sing-box</code> JSON / Clash YAML.
           </p>
-          <input type="text" id="importGroup" class="input" placeholder="Название группы (необязательно)" />
-          <textarea id="importText" class="textarea" placeholder="vless://... или https://example.com/sub"></textarea>
+          <input type="text" id="importGroup" class="input" aria-label="Название группы" placeholder="Название группы (необязательно)" />
+          <textarea id="importText" class="textarea" aria-label="Ссылка на подписку, URI или конфиг" placeholder="vless://... или https://example.com/sub"></textarea>
           <div class="row">
             <button class="btn btn-gold" id="doImportBtn">Добавить серверы</button>
             <button class="btn" id="refreshSubsBtn">Обновить подписки</button>
@@ -86,8 +86,8 @@
           </div>
 
           <div class="row">
-            <label class="field-label">Режим:</label>
-            <select id="stMode" class="input select">
+            <label class="field-label" for="stMode">Режим:</label>
+            <select id="stMode" class="input select" aria-label="Режим раздельного туннелирования">
               <option value="blacklist">Исключить из VPN всё указанное</option>
               <option value="whitelist">Направить через VPN только указанное</option>
             </select>
@@ -100,34 +100,34 @@
 
           <div class="grid-2">
             <div class="field-block">
-              <div class="field-label">Свои Geosite (по одному в строку):</div>
+              <label class="field-label" for="stGeosites">Свои Geosite (по одному в строку):</label>
               <textarea id="stGeosites" class="textarea sm" placeholder="telegram&#10;steam"></textarea>
             </div>
             <div class="field-block">
-              <div class="field-label">Свои GeoIP:</div>
+              <label class="field-label" for="stGeoips">Свои GeoIP:</label>
               <textarea id="stGeoips" class="textarea sm" placeholder="ru&#10;ua&#10;kz"></textarea>
             </div>
             <div class="field-block">
-              <div class="field-label">Домены (напр. <code>example.ru</code>, <code>ru</code>):</div>
+              <label class="field-label" for="stDomains">Домены (напр. <code>example.ru</code>, <code>ru</code>):</label>
               <textarea id="stDomains" class="textarea md"></textarea>
             </div>
             <div class="field-block">
-              <div class="field-label">IP / CIDR:</div>
+              <label class="field-label" for="stIps">IP / CIDR:</label>
               <textarea id="stIps" class="textarea md"></textarea>
             </div>
             <div class="field-block">
-              <div class="field-label">Процессы (<code>BackOffice.exe</code>, <code>steam.exe</code>):</div>
+              <label class="field-label" for="stProcs">Процессы (<code>BackOffice.exe</code>, <code>steam.exe</code>):</label>
               <textarea id="stProcs" class="textarea md"></textarea>
             </div>
             <div class="field-block">
-              <div class="field-label">Пути к .exe:</div>
+              <label class="field-label" for="stProcPaths">Пути к .exe:</label>
               <textarea id="stProcPaths" class="textarea md"></textarea>
               <button class="btn sm" id="pickExeBtn">+ Выбрать .exe</button>
             </div>
           </div>
 
           <div class="field-block">
-            <div class="field-label">Всегда через VPN, независимо от исключений</div>
+            <label class="field-label" for="stOverride">Всегда через VPN, независимо от исключений</label>
             <textarea id="stOverride" class="textarea sm" placeholder="chatgpt.com"></textarea>
           </div>
 
@@ -253,7 +253,7 @@
   <div id="renameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Редактировать группу">
     <div class="modal-box">
       <h3>Редактировать группу</h3>
-      <input type="text" id="renameInput" class="input" placeholder="Новое название группы" />
+      <input type="text" id="renameInput" class="input" aria-label="Новое название группы" placeholder="Новое название группы" />
       <div class="row space-between">
         <button class="btn" id="renameCancelBtn">Отмена</button>
         <button class="btn btn-gold" id="renameSaveBtn">Сохранить</button>
@@ -278,7 +278,6 @@ button:disabled{opacity:.55;cursor:default}
 #hero{display:flex;flex-direction:column;height:100vh;overflow:hidden;padding:0 8px}
 footer,nav,.keys,.row,.toolbar,.panel-top,.systems,.group-header,.state,.meta,.row-title,.row-ping,.row-actions,.service{display:flex;align-items:center}
 #home{font:italic 17px Russo;letter-spacing:-.9px;padding-right:3px;white-space:nowrap;color:#f8f2de;text-shadow:2px 2px #15181b}
-#home span{color:var(--blue);font:bold 27px/1 Arial;vertical-align:-1px}
 .vents{flex:1;height:14px;background:repeating-linear-gradient(#181a1d 0 2px,#555960 2px 3px,transparent 3px 5px)}
 nav{gap:4px}
 nav button,.toolbar button,.keys button,.btn,.chip,#close{
@@ -373,7 +372,7 @@ small{font-size:12px;color:#90959d}
 .ping-mid{color:var(--blue)}
 footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #count{color:#ffcb78;font-family:Consolas}
-#updateBadge{font:12px Consolas;color:var(--muted);padding:2px 6px;border-radius:3px}
+#updateBadge{font:12px Consolas;color:var(--muted);padding:2px 6px;border-radius:3px;margin-left:auto}
 #updateBadge:hover{background:#ffffff14;color:var(--white)}
 #updateBadge.available{color:#231c16;background:var(--blue);font-weight:700}
 #liveState{margin-left:4px;font-size:12px}
@@ -483,5 +482,4 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #balancerState{color:#99dca1}
 #resize{cursor:nwse-resize;color:#919498}
 @media(max-width:870px){footer{gap:6px}footer nav button{padding-inline:7px}footer #home{font-size:14px}#statusCount{display:none}}
-#updateBadge{margin-left:auto}
 </style>

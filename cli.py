@@ -23,15 +23,32 @@ DAEMON_URL = "http://127.0.0.1:17777"
 
 
 def call(method: str, path: str, body: dict | None = None, timeout: float = 90.0) -> dict:
-    tok = TOKEN_FILE.read_text(encoding="utf-8").strip() if TOKEN_FILE.exists() else ""
-    r = requests.request(
-        method,
-        f"{DAEMON_URL}{path}",
-        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-        data=json.dumps(body).encode("utf-8") if body is not None else None,
-        timeout=timeout,
-    )
-    return r.json()
+    if not TOKEN_FILE.exists():
+        print(f"Ошибка: токен не найден ({TOKEN_FILE}). Сначала запустите start.bat.", file=sys.stderr)
+        sys.exit(1)
+    tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        with requests.Session() as sess:
+            sess.trust_env = False
+            with sess.request(
+                method,
+                f"{DAEMON_URL}{path}",
+                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                data=json.dumps(body).encode("utf-8") if body is not None else None,
+                timeout=timeout,
+            ) as r:
+                try:
+                    data = r.json()
+                except ValueError:
+                    print(f"Ошибка: HTTP {r.status_code} от {DAEMON_URL}{path}", file=sys.stderr)
+                    sys.exit(1)
+                if r.status_code >= 400 and isinstance(data, dict) and data.get("error"):
+                    print(f"Ошибка (HTTP {r.status_code}): {data['error']}", file=sys.stderr)
+                    sys.exit(1)
+                return data
+    except requests.RequestException as exc:
+        print(f"Ошибка связи с демоном ({DAEMON_URL}): {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def main() -> None:

@@ -158,8 +158,10 @@ def build_singbox_config(
     for n in sb_nodes:
         tag = _safe_tag(n["name"], used_tags)
         ob = json.loads(json.dumps(n["outbound_sb"]))
+        for forbidden in ("detour", "bind_interface", "routing_mark", "inet4_bind_address", "inet6_bind_address"):
+            ob.pop(forbidden, None)
         ob["tag"] = tag
-        if bind_interface and "bind_interface" not in ob:
+        if bind_interface:
             ob["bind_interface"] = bind_interface
         proxy_outbounds.append(ob)
         node_tag_map[n["id"]] = tag
@@ -278,10 +280,48 @@ def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
         rules.append({"type": "field", "process": split["process_name"], "outboundTag": target})
     if split.get("process_path"):
         rules.append({"type": "field", "process": split["process_path"], "outboundTag": target})
+    if split.get("process_path_regex"):
+        rules.append(
+            {
+                "type": "field",
+                "process": [p if p.startswith("regexp:") else f"regexp:{p}" for p in split["process_path_regex"]],
+                "outboundTag": target,
+            }
+        )
 
     if mode == "whitelist":
         rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
     return rules
+
+
+def _build_xray_dns(split: dict[str, Any]) -> dict[str, Any]:
+    if not split.get("enabled", True):
+        return {"servers": ["https://1.1.1.1/dns-query"]}
+    mode = (split.get("mode") or "blacklist").lower()
+    domains: list[str] = [f"domain:{d}" for d in (split.get("domain_suffix") or [])]
+    for cc in split.get("countries") or []:
+        preset = COUNTRY_MAP.get(cc.lower())
+        if preset and preset["geosite"]:
+            domains.append(f"geosite:{preset['geosite'].removeprefix('geosite-')}")
+    for gs in split.get("geosites") or []:
+        domains.append(f"geosite:{gs.removeprefix('geosite-')}")
+    servers: list[Any] = []
+    if split.get("proxy_override_domains"):
+        servers.append(
+            {
+                "address": "https://1.1.1.1/dns-query",
+                "domains": sorted({f"domain:{d}" for d in split["proxy_override_domains"]}),
+            }
+        )
+    if domains:
+        servers.append(
+            {
+                "address": "localhost" if mode == "blacklist" else "https://1.1.1.1/dns-query",
+                "domains": sorted(set(domains)),
+            }
+        )
+    servers.append("https://1.1.1.1/dns-query" if mode == "blacklist" else "localhost")
+    return {"servers": servers}
 
 
 def normalize_xray_outbound(ob: dict[str, Any]) -> dict[str, Any]:
@@ -314,6 +354,8 @@ def build_xray_config(
     bind_interface: str | None = None,
 ) -> dict[str, Any]:
     ob = normalize_xray_outbound(node["outbound_xr"])
+    ob.pop("sendThrough", None)
+    ob.pop("proxySettings", None)
     ob["tag"] = "proxy"
     if bind_ip:
         ob["sendThrough"] = bind_ip
@@ -334,7 +376,7 @@ def build_xray_config(
             "name": xr_tun,
             "MTU": min(9000, max(1280, int(settings.get("tun_mtu", 1500)))),
             "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"],
-            "dns": ["1.1.1.1", "77.88.8.8"],
+            "dns": ["1.1.1.1"],
             "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
         }
         if bind_interface:
@@ -373,7 +415,7 @@ def build_xray_config(
 
     return {
         "log": {"loglevel": "warning"},
-        "dns": {"servers": ["https://1.1.1.1/dns-query", "77.88.8.8"]},
+        "dns": _build_xray_dns(split) if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]},
         "inbounds": inbounds,
         "outbounds": [ob, direct_ob, {"tag": "block", "protocol": "blackhole"}],
         "routing": {

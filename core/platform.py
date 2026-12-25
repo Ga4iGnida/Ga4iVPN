@@ -9,7 +9,7 @@ from pathlib import Path
 from .store import DEPS_DIR
 
 IGNORE_IFACE_RE = re.compile(
-    r"loopback|singbox|ga4ivpn|wintun|tailscale|radmin|zerotier|hamachi|tun|tap|vethernet|wsl|docker",
+    r"loopback|sing-?box|ga4ivpn|wintun|tailscale|radmin|zerotier|hamachi|vethernet|wsl|docker|(?<![a-z0-9])(tun|tap)(?![a-z0-9])",
     re.I,
 )
 
@@ -46,10 +46,10 @@ def stop_orphan(old_pid: int) -> None:
                 kernel.CloseHandle(handle)
 
 
-def harden_data_dir(path: Path) -> None:
+def harden_data_dir(path: Path) -> bool:
     """Restrict Windows data/ ACL to SYSTEM, Administrators, and current user."""
     if os.name != "nt" or not path.exists():
-        return
+        return True
     try:
         raw = subprocess.check_output(
             ["whoami", "/user", "/fo", "csv", "/nh"],
@@ -59,9 +59,9 @@ def harden_data_dir(path: Path) -> None:
         ).strip()
         parts = [p.strip().strip('"') for p in raw.split(",")]
         if len(parts) < 2 or not parts[1].startswith("S-1-"):
-            return
+            return False
         sid = parts[1]
-        subprocess.run(
+        proc = subprocess.run(
             [
                 "icacls",
                 str(path),
@@ -75,8 +75,9 @@ def harden_data_dir(path: Path) -> None:
             timeout=6,
             creationflags=CREATION_NO_WINDOW,
         )
+        return proc.returncode == 0
     except Exception:
-        return
+        return False
 
 
 def detect_interface() -> dict[str, str]:
@@ -113,8 +114,6 @@ $out | ConvertTo-Json -Compress
             alias = str(row.get("alias", ""))
             if not IGNORE_IFACE_RE.search(alias):
                 return {"alias": alias, "ip": str(row.get("ip", "")), "gateway": str(row.get("gateway", ""))}
-        if data:
-            return {"alias": str(data[0].get("alias", "")), "ip": str(data[0].get("ip", "")), "gateway": str(data[0].get("gateway", ""))}
     except Exception:
         pass
     return fallback

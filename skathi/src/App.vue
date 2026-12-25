@@ -99,9 +99,10 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
   if (key === lastTrayKey) return;
   lastTrayKey = key;
   const icon = !up ? trayIcons.down : conn ? trayIcons.on : trayIcons.off;
+  const rawTip = `Ga4iVPN — ${conn ? "ON: " + nodeName : up ? "OFF" : "Ядро OFF"}`;
   appTray.set({
     ...(icon ? { icon } : {}),
-    tooltip: `Ga4iVPN — ${conn ? "ON: " + nodeName : up ? "OFF" : "Ядро OFF"}`,
+    tooltip: rawTip.length > 127 ? rawTip.slice(0, 126) + "…" : rawTip,
     onClick: () => showMainWindow(),
     menu: [
       { label: "Открыть GUI", default: true, onSelect: () => showMainWindow() },
@@ -109,14 +110,20 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
         label: conn ? "Отключить VPN" : "Включить VPN",
         disabled: !up,
         onSelect: () => {
-          void daemonCall("POST", "/api/toggle", {}, 20000);
+          void daemonCall("POST", "/api/toggle", {}, 20000).then((res) => {
+            if (!res.ok) showMainWindow();
+          });
         },
       },
       { type: "separator" },
       {
         label: "Выход (выключить VPN)",
         onSelect: () => {
-          void daemonCall("POST", "/api/shutdown", {}, 10000).finally(() => app.quit());
+          void daemonCall("POST", "/api/shutdown", {}, 10000)
+            .then((res) => {
+              if (!res.ok) console.error("shutdown failed:", res.error);
+            })
+            .finally(() => app.quit());
         },
       },
     ],
@@ -125,7 +132,10 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
 
 const host = {
   arcade_voice: playVoice,
-  arcade_preferences: async () => (await daemonCall("GET", "/api/prefs", undefined, 3000)).prefs ?? {},
+  arcade_preferences: async () => {
+    const prefs = (await daemonCall("GET", "/api/prefs", undefined, 3000)).prefs;
+    return isRecord(prefs) ? prefs : {};
+  },
   arcade_save: async (fighter: number, sound: boolean, linked: boolean) =>
     (await daemonCall("POST", "/api/prefs", { fighter, sound, linked }, 3000)).ok,
   window_action(action: string) {

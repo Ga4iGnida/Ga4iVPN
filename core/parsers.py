@@ -22,18 +22,29 @@ def _valid_port(val: Any) -> int:
     return port
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_SB_FORBIDDEN_FIELDS = {"bind_interface", "detour", "routing_mark", "inet4_bind_address", "inet6_bind_address"}
+_XR_FORBIDDEN_FIELDS = {"sendThrough", "proxySettings"}
+
+
+def _cred_tag(*parts: Any) -> str:
+    return hashlib.sha1("|".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()[:6]
+
+
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
 
 
-def _is_safe_sub_url(url: str) -> bool:
+def is_safe_remote_url(url: str, *, resolve_dns: bool = False) -> bool:
     u = urllib.parse.urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname:
         return False
     host = u.hostname.strip().lower().rstrip(".")
-    if not host or host in ("localhost", "localhost.localdomain"):
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
         return False
     # Handle standard IPv4/IPv6 literals (including IPv4-mapped IPv6).
     try:
@@ -46,7 +57,48 @@ def _is_safe_sub_url(url: str) -> bool:
         return not _is_blocked_ip(ipaddress.IPv4Address(packed))
     except OSError:
         pass
+    if resolve_dns:
+        port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        if not infos:
+            return False
+        for info in infos:
+            try:
+                ip = ipaddress.ip_address(info[4][0])
+            except ValueError:
+                return False
+            if _is_blocked_ip(ip):
+                return False
     return True
+
+
+_is_safe_sub_url = is_safe_remote_url
+
+
+def _sanitize_sb_outbound(ob: dict[str, Any]) -> dict[str, Any]:
+    clean = {k: v for k, v in json.loads(json.dumps(ob)).items() if k not in _SB_FORBIDDEN_FIELDS}
+    tls = clean.get("tls")
+    if isinstance(tls, dict):
+        tls.pop("certificate_path", None)
+        tls.pop("key_path", None)
+    return clean
+
+
+def _sanitize_xr_outbound(ob: dict[str, Any]) -> dict[str, Any]:
+    clean = {k: v for k, v in json.loads(json.dumps(ob)).items() if k not in _XR_FORBIDDEN_FIELDS}
+    stream = clean.get("streamSettings")
+    if isinstance(stream, dict):
+        sockopt = stream.get("sockopt")
+        if isinstance(sockopt, dict):
+            sockopt.pop("interface", None)
+            sockopt.pop("mark", None)
+        tls_s = stream.get("tlsSettings")
+        if isinstance(tls_s, dict):
+            tls_s.pop("certificates", None)
+    return clean
 
 
 def _b64_decode(s: str) -> str:
@@ -73,7 +125,9 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
     u = urllib.parse.urlparse(uri)
     uuid = urllib.parse.unquote(u.username or "")
     host = u.hostname or ""
-    port = u.port or 443
+    if not host:
+        raise ValueError("Пустой хост в VLESS URI")
+    port = _valid_port(u.port or 443)
     name = urllib.parse.unquote(u.fragment) if u.fragment else f"VLESS {host}:{port}"
     q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
 
@@ -84,7 +138,7 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
     alpn = [a.strip() for a in q.get("alpn", "").split(",") if a.strip()]
     flow = q.get("flow", "")
     insecure = _bool_param(q.get("allowInsecure") or q.get("allow_insecure") or q.get("insecure"))
-    has_pq = _bool_param(q.get("support-x25519mlkem768"))
+    has_pq = _bool_param(q.get("support-x25519mlkem768")) or bool(q.get("pqv"))
 
     # Sing-box outbound
     sb: dict[str, Any] = {
@@ -158,6 +212,11 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
         xr_stream["wsSettings"] = ws_s
     elif net_type == "grpc":
         xr_stream["grpcSettings"] = {"serviceName": q.get("serviceName") or q.get("service_name") or ""}
+    elif net_type == "httpupgrade":
+        hu_s: dict[str, Any] = {"path": q.get("path", "/")}
+        if q.get("host"):
+            hu_s["host"] = q["host"]
+        xr_stream["httpupgradeSettings"] = hu_s
 
     xr: dict[str, Any] = {
         "tag": "proxy",
@@ -167,7 +226,7 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
     }
 
     engine = "xray" if has_pq else "sing-box"
-    extra = f"{net_type}|{security}|{q.get('path','')}|{q.get('sid','')}|{q.get('spx','')}"
+    extra = f"{net_type}|{security}|{q.get('path','')}|{q.get('sid','')}|{q.get('spx','')}|{_cred_tag(uuid, sni, flow, q.get('pbk',''), q.get('pqv',''))}"
     return {
         "id": make_node_id(group, name, host, port, "vless", extra),
         "name": name,
@@ -189,8 +248,12 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
 def _parse_vmess(uri: str, group: str) -> dict[str, Any]:
     raw = uri[len("vmess://"):]
     data = json.loads(_b64_decode(raw))
-    host = str(data.get("add", ""))
-    port = int(data.get("port", 443))
+    if not isinstance(data, dict):
+        raise ValueError("Некорректный формат VMess JSON")
+    host = str(data.get("add", "")).strip()
+    if not host:
+        raise ValueError("Пустой хост в VMess URI")
+    port = _valid_port(data.get("port", 443))
     uuid = str(data.get("id", ""))
     aid = int(data.get("aid", 0) or 0)
     scy = str(data.get("scy") or "auto")
@@ -234,6 +297,7 @@ def _parse_vmess(uri: str, group: str) -> dict[str, Any]:
     if net == "ws":
         ws_s: dict[str, Any] = {"path": path}
         if ws_host:
+            ws_s["host"] = ws_host
             ws_s["headers"] = {"Host": ws_host}
         xr_stream["wsSettings"] = ws_s
     elif net == "grpc":
@@ -246,7 +310,7 @@ def _parse_vmess(uri: str, group: str) -> dict[str, Any]:
         "streamSettings": xr_stream,
     }
     return {
-        "id": make_node_id(group, name, host, port, "vmess", f"{net}|{path}"),
+        "id": make_node_id(group, name, host, port, "vmess", f"{net}|{path}|{_cred_tag(uuid, sni, scy)}"),
         "name": name,
         "group": group,
         "protocol": "vmess",
@@ -267,7 +331,9 @@ def _parse_trojan(uri: str, group: str) -> dict[str, Any]:
     u = urllib.parse.urlparse(uri)
     password = urllib.parse.unquote(u.username or "")
     host = u.hostname or ""
-    port = u.port or 443
+    if not host:
+        raise ValueError("Пустой хост в Trojan URI")
+    port = _valid_port(u.port or 443)
     name = urllib.parse.unquote(u.fragment) if u.fragment else f"Trojan {host}:{port}"
     q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
     net = q.get("type", "tcp").lower()
@@ -302,6 +368,7 @@ def _parse_trojan(uri: str, group: str) -> dict[str, Any]:
     if net == "ws":
         ws_s: dict[str, Any] = {"path": q.get("path", "/")}
         if q.get("host"):
+            ws_s["host"] = q["host"]
             ws_s["headers"] = {"Host": q["host"]}
         xr_stream["wsSettings"] = ws_s
     elif net == "grpc":
@@ -314,7 +381,7 @@ def _parse_trojan(uri: str, group: str) -> dict[str, Any]:
         "streamSettings": xr_stream,
     }
     return {
-        "id": make_node_id(group, name, host, port, "trojan", f"{net}|{q.get('serviceName','')}"),
+        "id": make_node_id(group, name, host, port, "trojan", f"{net}|{q.get('serviceName','')}|{_cred_tag(password, sni)}"),
         "name": name,
         "group": group,
         "protocol": "trojan",
@@ -336,7 +403,9 @@ def _parse_tuic(uri: str, group: str) -> dict[str, Any]:
     uuid = urllib.parse.unquote(u.username or "")
     password = urllib.parse.unquote(u.password or "")
     host = u.hostname or ""
-    port = u.port or 443
+    if not host:
+        raise ValueError("Пустой хост в TUIC URI")
+    port = _valid_port(u.port or 443)
     name = urllib.parse.unquote(u.fragment) if u.fragment else f"TUIC {host}:{port}"
     q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
     sni = q.get("sni") or host
@@ -358,7 +427,7 @@ def _parse_tuic(uri: str, group: str) -> dict[str, Any]:
         sb["tls"]["insecure"] = True
 
     return {
-        "id": make_node_id(group, name, host, port, "tuic", f"{sni}"),
+        "id": make_node_id(group, name, host, port, "tuic", f"{sni}|{_cred_tag(uuid, password)}"),
         "name": name,
         "group": group,
         "protocol": "tuic",
@@ -381,7 +450,9 @@ def _parse_hysteria2(uri: str, group: str) -> dict[str, Any]:
     if u.password:
         password = f"{password}:{urllib.parse.unquote(u.password)}"
     host = u.hostname or ""
-    port = u.port or 443
+    if not host:
+        raise ValueError("Пустой хост в Hysteria2 URI")
+    port = _valid_port(u.port or 443)
     name = urllib.parse.unquote(u.fragment) if u.fragment else f"Hy2 {host}:{port}"
     q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
     sni = q.get("sni") or host
@@ -401,7 +472,7 @@ def _parse_hysteria2(uri: str, group: str) -> dict[str, Any]:
         sb["obfs"] = {"type": q["obfs"], "password": q.get("obfs-password", "")}
 
     return {
-        "id": make_node_id(group, name, host, port, "hysteria2", sni),
+        "id": make_node_id(group, name, host, port, "hysteria2", f"{sni}|{_cred_tag(password, q.get('obfs-password',''))}"),
         "name": name,
         "group": group,
         "protocol": "hysteria2",
@@ -426,14 +497,16 @@ def _parse_ss(uri: str, group: str) -> dict[str, Any]:
         if ":" not in user_info:
             user_info = _b64_decode(user_info)
         method, _, password = user_info.partition(":")
-        host, port = u.hostname, u.port
+        host, port = u.hostname, _valid_port(u.port)
     else:
         body = uri[len("ss://"):].split("#", 1)[0]
         decoded = _b64_decode(body)
         creds, _, addr = decoded.rpartition("@")
         method, _, password = creds.partition(":")
         host, _, port_s = addr.rpartition(":")
-        port = int(port_s)
+        if not host:
+            raise ValueError("Пустой хост в SS URI")
+        port = _valid_port(port_s)
     if name == "SS":
         name = f"SS {host}:{port}"
 
@@ -444,7 +517,7 @@ def _parse_ss(uri: str, group: str) -> dict[str, Any]:
         "settings": {"address": host, "port": port, "method": method, "password": password},
     }
     return {
-        "id": make_node_id(group, name, host, port, "shadowsocks", method),
+        "id": make_node_id(group, name, host, port, "shadowsocks", f"{method}|{_cred_tag(password)}"),
         "name": name,
         "group": group,
         "protocol": "shadowsocks",
@@ -486,13 +559,15 @@ def _node_from_sb_outbound(ob: dict[str, Any], group: str) -> dict[str, Any] | N
     if otype in ("direct", "block", "dns", "selector", "urltest", ""):
         return None
     name = str(ob.get("tag") or f"{otype} {ob.get('server', '')}")
-    server = str(ob.get("server") or "")
-    port = int(ob.get("server_port") or 443)
+    server = str(ob.get("server") or "").strip()
+    if not server:
+        return None
+    port = _valid_port(ob.get("server_port") or 443)
     tr = ob.get("transport") or {}
     net = tr.get("type") or ("quic" if otype in ("tuic", "hysteria2") else "tcp")
     tls = ob.get("tls") or {}
     sec = "reality" if (tls.get("reality") or {}).get("enabled") else ("tls" if tls.get("enabled") else "none")
-    copy_ob = json.loads(json.dumps(ob))
+    copy_ob = _sanitize_sb_outbound(ob)
     supports_xr = otype in ("vless", "vmess", "trojan", "shadowsocks")
     return {
         "id": make_node_id(group, name, server, port, otype, f"{net}|{sec}"),
@@ -585,8 +660,10 @@ def _nodes_from_clash_yaml(text: str, group: str) -> list[dict[str, Any]]:
             continue
         ptype = str(p.get("type", "")).lower()
         name = str(p.get("name", ptype))
-        server = str(p.get("server", ""))
-        port = int(p.get("port", 443))
+        server = str(p.get("server", "")).strip()
+        if not server:
+            continue
+        port = _valid_port(p.get("port", 443))
         if ptype == "vless":
             ob: dict[str, Any] = {"type": "vless", "tag": name, "server": server, "server_port": port, "uuid": p.get("uuid", "")}
             if p.get("flow"):
@@ -740,7 +817,7 @@ def _node_from_xr_outbound(ob: dict[str, Any], group: str) -> dict[str, Any] | N
         "supports_singbox": False,
         "source_uri": "",
         "outbound_sb": None,
-        "outbound_xr": json.loads(json.dumps(ob)),
+        "outbound_xr": _sanitize_xr_outbound(ob),
     }
 
 
@@ -807,40 +884,44 @@ def parse_text_or_config(text: str, group: str = "Imported", _depth: int = 0) ->
 
 
 def fetch_subscription(url: str, group: str | None = None, timeout: int = 12) -> tuple[str, list[dict[str, Any]]]:
-    if not _is_safe_sub_url(url):
+    if not is_safe_remote_url(url, resolve_dns=True):
         raise ValueError("Недопустимый URL подписки")
     cur_url = url
-    for _ in range(6):
-        with requests.get(
-            cur_url,
-            timeout=timeout,
-            stream=True,
-            allow_redirects=False,
-            headers={"User-Agent": "Ga4iVPN/2.2 (sing-box; xray)"},
-        ) as resp:
-            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-                nxt = urllib.parse.urljoin(cur_url, resp.headers["Location"])
-                if not _is_safe_sub_url(nxt):
-                    raise ValueError("Редирект на недопустимый адрес")
-                cur_url = nxt
-                continue
-            resp.raise_for_status()
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                total += len(chunk)
-                if total > MAX_SUBSCRIPTION_BYTES:
-                    raise ValueError("Ответ подписки превышает 5 МБ")
-                chunks.append(chunk)
-            text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
-            derived_group = group or urllib.parse.urlparse(cur_url).hostname or "Subscription"
-            if not group:
-                pt = resp.headers.get("profile-title") or resp.headers.get("Profile-Title")
-                if pt:
-                    pt = pt.strip()
-                    if pt.lower().startswith("base64:"):
-                        pt = _b64_decode(pt[7:]).strip() or derived_group
-                    derived_group = pt[:64]
-            nodes = parse_text_or_config(text, group=derived_group)
-            return derived_group, nodes
+    with requests.Session() as sess:
+        sess.trust_env = False
+        for _ in range(6):
+            with sess.get(
+                cur_url,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+                headers={"User-Agent": "Ga4iVPN/2.2 (sing-box; xray)"},
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                    nxt = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                    if not is_safe_remote_url(nxt, resolve_dns=True):
+                        raise ValueError("Редирект на недопустимый адрес")
+                    cur_url = nxt
+                    continue
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    total += len(chunk)
+                    if total > MAX_SUBSCRIPTION_BYTES:
+                        raise ValueError("Ответ подписки превышает 5 МБ")
+                    chunks.append(chunk)
+                ctype = resp.headers.get("content-type", "").lower()
+                enc = resp.encoding if "charset=" in ctype and resp.encoding else "utf-8-sig"
+                text = b"".join(chunks).decode(enc, errors="replace")
+                derived_group = group or urllib.parse.urlparse(cur_url).hostname or "Subscription"
+                if not group:
+                    pt = resp.headers.get("profile-title") or resp.headers.get("Profile-Title")
+                    if pt:
+                        pt = pt.strip()
+                        if pt.lower().startswith("base64:"):
+                            pt = _b64_decode(pt[7:]).strip() or derived_group
+                        derived_group = pt[:64]
+                nodes = parse_text_or_config(text, group=derived_group)
+                return derived_group, nodes
     raise ValueError("Слишком много редиректов")

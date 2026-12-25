@@ -7,6 +7,7 @@ import socket
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -136,7 +137,7 @@ def _http_204_test(proxy_url: str, timeout: float) -> dict[str, Any]:
                     except Exception:
                         pass
                     return {"ok": True, "ms": warm_ms, "cold_ms": cold_ms, "jitter_ms": jitter_ms, "status": r2.status_code, "url": url, "reason": "204 OK"}
-                return {"ok": True, "ms": cold_ms, "cold_ms": cold_ms, "jitter_ms": 0, "status": r1.status_code, "url": url, "reason": "204 OK"}
+                last_reason = f"HTTP {r2.status_code}"
             except requests.exceptions.Timeout:
                 last_reason = "таймаут"
             except requests.exceptions.SSLError:
@@ -275,7 +276,8 @@ def summarize_services(results: list[dict[str, Any]]) -> tuple[int | None, str]:
     if avg is None:
         return None, "Все сервисы мертвы ♂"
     if not failed:
-        return avg, f"Пинг {avg} мс · Все 5 живы"
+        label = f"Все {len(results)} живы" if results else "Нет проверенных сервисов"
+        return avg, f"Пинг {avg} мс · {label}"
     dead_txt = ", ".join(f"{r['name']} не работает ({r['reason']})" for r in failed)
     return avg, f"Пинг {avg} мс · {dead_txt}"
 
@@ -315,7 +317,7 @@ def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> t
 
     cfg: dict[str, Any] = {
         "log": {"level": "error"},
-        "dns": {"servers": [{"type": "udp", "tag": "local", "server": "77.88.8.8"}], "strategy": "prefer_ipv4"},
+        "dns": {"servers": [{"type": "udp", "tag": "local", "server": "1.1.1.1", "detour": "direct"}], "strategy": "prefer_ipv4"},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"},
@@ -338,13 +340,10 @@ def _probe_on_http_port(
         # Run service checks before the bandwidth burst so they do not contend.
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(services) or 1) as ex:
             svcs = [f.result() for f in [ex.submit(_check_single_service, svc, proxy_url, timeout) for svc in services]]
-    elif full_services:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(services) or 1) as ex:
-            svcs = [f.result() for f in [ex.submit(_check_single_service, svc, proxy_url, timeout) for svc in services]]
     if t204["ok"] and perf_check:
         perf = _perf_test(proxy_url, timeout)
 
-    if full_services:
+    if full_services and t204["ok"]:
         avg, summary = summarize_services(svcs)
     else:
         avg = t204["ms"]
@@ -444,7 +443,7 @@ def probe_nodes(
 
     if sb_nodes:
         cfg, port_map = _build_temp_sb_probe(sb_nodes, phys)
-        cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{find_free_port()}.json", cfg)
+        cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{uuid.uuid4().hex[:8]}.json", cfg)
         proc = None
         try:
             proc = subprocess.Popen(
@@ -499,14 +498,20 @@ def probe_nodes(
             except Exception:
                 pass
 
-    for n in xr_only_nodes:
-        xr_res = _probe_xray_node(n, settings, phys, services, full_services, perf_check=perf_check)
-        results[n["id"]] = {
-            **xr_res,
-            "phys_iface": phys.get("alias", ""),
-            "phys_ip": phys.get("ip", ""),
-            "phys_missing": phys_missing,
-            "checked_at": now,
-        }
+    if xr_only_nodes:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(xr_only_nodes))) as ex:
+            futs = {
+                ex.submit(_probe_xray_node, n, settings, phys, services, full_services, perf_check): n["id"]
+                for n in xr_only_nodes
+            }
+            for f, nid in futs.items():
+                xr_res = f.result()
+                results[nid] = {
+                    **xr_res,
+                    "phys_iface": phys.get("alias", ""),
+                    "phys_ip": phys.get("ip", ""),
+                    "phys_missing": phys_missing,
+                    "checked_at": now,
+                }
 
     return results

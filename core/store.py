@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -35,6 +37,8 @@ BINARIES = {
     "libcronet.dll": "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2",
     "xray.exe": "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb",
     "wintun.dll": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    "geoip.dat": "0e5380f9386523be10408024796895cf020c723f5983beb16776ea6db697ed6a",
+    "geosite.dat": "4abb2103fb786456108124e82271ea99ca6f9dd109937f33e7181da614f295ba",
 }
 
 
@@ -49,11 +53,11 @@ def verify_binaries() -> None:
 
 
 DEFAULT_SERVICES: list[dict[str, str]] = [
-    {"id": "gpt", "name": "GPT", "url": "https://chatgpt.com/cdn-cgi/trace", "check_url": "https://chatgpt.com/"},
-    {"id": "gemini", "name": "Gemini", "url": "https://gemini.google.com/", "check_url": "https://gemini.google.com/"},
-    {"id": "deepseek", "name": "DeepSeek", "url": "https://chat.deepseek.com/", "check_url": "https://chat.deepseek.com/"},
-    {"id": "youtube", "name": "YouTube", "url": "https://www.youtube.com/generate_204", "check_url": "https://www.youtube.com/generate_204"},
-    {"id": "steam", "name": "Steam", "url": "https://store.steampowered.com/favicon.ico", "check_url": "https://store.steampowered.com/"},
+    {"id": "gpt", "name": "GPT", "check_url": "https://chatgpt.com/"},
+    {"id": "gemini", "name": "Gemini", "check_url": "https://gemini.google.com/"},
+    {"id": "deepseek", "name": "DeepSeek", "check_url": "https://chat.deepseek.com/"},
+    {"id": "youtube", "name": "YouTube", "check_url": "https://www.youtube.com/generate_204"},
+    {"id": "steam", "name": "Steam", "check_url": "https://store.steampowered.com/"},
 ]
 
 COUNTRY_PRESETS = [
@@ -140,10 +144,16 @@ def load_json(path: Path, default: Any) -> Any:
             return json.loads(json.dumps(default))
         try:
             return json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
+        except Exception as exc:
+            backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
             try:
-                backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
                 os.replace(path, backup)
+            except OSError:
+                backup = path
+            try:
+                log_path = LOGS_DIR / "ga4ivpn.log"
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Corrupt JSON {path.name} ({exc}); backed up to {backup.name}\n")
             except OSError:
                 pass
             return json.loads(json.dumps(default))
@@ -159,7 +169,14 @@ def save_json(path: Path, data: Any) -> None:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, path)
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
@@ -203,11 +220,15 @@ def _clamp_float(value: Any, lo: float, hi: float, label: str) -> float:
 
 
 def _validate_https_url(value: Any, label: str) -> str:
+    from .parsers import is_safe_remote_url
     s = str(value).strip()
     parsed = urlparse(s)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError(f"{label} должен быть корректным HTTPS URL")
+    if parsed.scheme != "https" or not parsed.netloc or not is_safe_remote_url(s):
+        raise ValueError(f"{label} должен быть безопасным HTTPS URL")
     return s
+
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9._-]+$", re.I)
 
 
 def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
@@ -265,6 +286,12 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
             if len(s) < 8:
                 raise ValueError("clash_api_secret слишком короткий")
             cur[k] = s
+    socks_port = int(cur.get("local_socks_port", 10808))
+    mixed_port = int(cur.get("local_mixed_port", 10809))
+    clash_port = int(str(cur.get("clash_api_listen", "127.0.0.1:9091")).rpartition(":")[2])
+    reserved = {17777, 17778}
+    if socks_port == mixed_port or socks_port in reserved or mixed_port in reserved or clash_port in reserved or clash_port in (socks_port, mixed_port):
+        raise ValueError("Конфликт портов (local_socks_port, local_mixed_port, clash_api_listen, 17777/17778)")
     return cur
 
 
@@ -319,8 +346,16 @@ class Store:
         return {**base, **cur}
 
     def save_split_tun(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ValueError("Split-TUN должен быть JSON-объектом")
         cur = {**default_split_tun(), **data}
-        # Normalize lists
+        if not isinstance(cur.get("enabled"), bool):
+            raise ValueError("enabled должен быть bool")
+        mode = str(cur.get("mode") or "").lower()
+        if mode not in ("blacklist", "whitelist"):
+            raise ValueError("mode должен быть blacklist или whitelist")
+        cur["mode"] = mode
+        # Validate and normalize lists
         for key in (
             "countries",
             "geosites",
@@ -332,20 +367,36 @@ class Store:
             "process_path_regex",
             "proxy_override_domains",
         ):
-            vals = cur.get(key) or []
+            vals = cur.get(key)
+            if vals is None:
+                vals = []
+            if not isinstance(vals, list) or not all(isinstance(item, str) for item in vals):
+                raise ValueError(f"{key} должен быть списком строк")
             cleaned: list[str] = []
             seen: set[str] = set()
             for item in vals:
-                s = str(item).strip()
+                s = item.strip()
                 if not s:
                     continue
-                if key == "domain_suffix" or key == "proxy_override_domains":
+                if key in ("domain_suffix", "proxy_override_domains"):
                     if s.startswith("*."):
                         s = s[2:]
                     s = s.lower()
-                if key == "ip_cidr" and "/" not in s and ":" not in s:
-                    s = f"{s}/32"
-                if key in ("countries", "geosites", "geoips"):
+                    if not _DOMAIN_RE.match(s):
+                        raise ValueError(f"Некорректный домен: {s}")
+                elif key == "ip_cidr":
+                    if "/" not in s:
+                        s = f"{s}/128" if ":" in s else f"{s}/32"
+                    try:
+                        s = str(ipaddress.ip_network(s, strict=False))
+                    except ValueError as exc:
+                        raise ValueError(f"Некорректный IP/CIDR: {s}") from exc
+                elif key == "process_path_regex":
+                    try:
+                        re.compile(s)
+                    except re.error as exc:
+                        raise ValueError(f"Некорректный regex ({s}): {exc}") from exc
+                elif key in ("countries", "geosites", "geoips"):
                     s = s.lower()
                 if s not in seen:
                     seen.add(s)
