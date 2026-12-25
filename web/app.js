@@ -419,7 +419,9 @@ async function pollStatus() {
   try {
     const res = await window.pywebview.api.get_status();
     if (revision !== connectionRevision) return;
-    if (res.ok && STATE.daemonUp && STATE.initialized && STATE.status?.connected !== res.status?.connected) {
+    const switched = STATE.status?.connected && res.status?.connected &&
+      STATE.status.node_id !== res.status.node_id;
+    if (res.ok && STATE.daemonUp && STATE.initialized && (switched || STATE.status?.connected !== res.status?.connected)) {
       connectionCue(STATE.status?.connected, res.status);
     }
     if (!res.ok) {

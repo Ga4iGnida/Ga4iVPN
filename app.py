@@ -21,7 +21,7 @@ import winsound
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 WEB_DIR = ROOT / "web"
-PREFS_FILE = DATA / "arcade.json"
+PREFS_FILE = Path.home() / ".ga4ivpn" / "arcade.json"
 CAST = ("billy", "van", "ricardo")
 SHARED_CUES = ("wrong_door", "boss", "five", "import", "shift", "sorry")
 TOKEN_FILE = DATA / "api_token.txt"
@@ -65,7 +65,8 @@ class GuiApi:
 
     def arcade_preferences(self) -> dict[str, Any]:
         try:
-            prefs = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+            source = PREFS_FILE if PREFS_FILE.exists() else DATA / "arcade.json"
+            prefs = json.loads(source.read_text(encoding="utf-8"))
             if isinstance(prefs, dict):
                 return prefs
         except (OSError, ValueError):
@@ -76,6 +77,7 @@ class GuiApi:
         if fighter not in range(len(CAST)):
             return False
         prefs = {"fighter": fighter, "sound": bool(sound), "linked": bool(linked)}
+        PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
         temp = PREFS_FILE.with_suffix(".tmp")
         temp.write_text(json.dumps(prefs), encoding="utf-8")
         temp.replace(PREFS_FILE)

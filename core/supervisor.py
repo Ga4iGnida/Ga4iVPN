@@ -44,6 +44,7 @@ class Supervisor:
         self._cleanup_orphan_core()
 
         # Background balancer / watchdog state
+        self._generation = 0
         self._stop_watchdog = threading.Event()
         self._balancer_wake = threading.Event()
         self._balancer_force = False
@@ -184,9 +185,14 @@ class Supervisor:
             if not nodes:
                 return {"ok": False, "error": "Нет ни одной ноды. Сначала импортируй ссылку."}
 
+            if self._stop_watchdog.is_set():
+                return {"ok": False, "error": "Демон завершает работу"}
             if not node_id:
-                node_id = self.store.get_state().get("selected_node_id") or nodes[0]["id"]
-            node = next((n for n in nodes if n["id"] == node_id), nodes[0])
+                selected = self.store.get_state().get("selected_node_id")
+                node_id = selected if any(n["id"] == selected for n in nodes) else nodes[0]["id"]
+            node = next((n for n in nodes if n["id"] == node_id), None)
+            if not node:
+                return {"ok": False, "error": "Сервер больше не доступен"}
 
             # Pick engine honestly
             engine = node.get("engine") or "sing-box"
@@ -200,7 +206,8 @@ class Supervisor:
                 tag = self.sb_tag_map[node["id"]]
                 if self._clash_switch(tag):
                     self.active_node_id = node["id"]
-                    self._consecutive_fails = 0
+                    self._cancel_scan()
+                    self._last_switch_ts = time.monotonic()
                     self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
                     self._save_state(connected=True, node_id=node["id"], engine="sing-box")
                     self._log(f"Switched (hot) sing-box -> {node['name']}")
@@ -265,15 +272,15 @@ class Supervisor:
                 cmd = [settings["xray_path"], "run", "-c", str(cfg_path)]
 
             self.core_log_file.write_text("", encoding="utf-8")
-            log_fh = self.core_log_file.open("a", encoding="utf-8")
             try:
-                self.proc = subprocess.Popen(
-                    cmd,
-                    stdout=log_fh,
-                    stderr=log_fh,
-                    env=env,
-                    creationflags=CREATION_NO_WINDOW,
-                )
+                with self.core_log_file.open("a", encoding="utf-8") as log_fh:
+                    self.proc = subprocess.Popen(
+                        cmd,
+                        stdout=log_fh,
+                        stderr=log_fh,
+                        env=env,
+                        creationflags=CREATION_NO_WINDOW,
+                    )
                 try:
                     CORE_PID_FILE.write_text(str(self.proc.pid), encoding="utf-8")
                 except Exception:
@@ -304,7 +311,7 @@ class Supervisor:
 
             self.active_engine = engine
             self.active_node_id = node["id"]
-            self._consecutive_fails = 0
+            self._last_switch_ts = time.monotonic()
             self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
             self._save_state(connected=True, node_id=node["id"], engine=engine)
             self._log(f"Started {engine} -> {node['name']} (mode={'TUN' if tun_mode else 'SOCKS'})")
@@ -316,7 +323,8 @@ class Supervisor:
 
     def stop(self, *, silent: bool = False) -> dict[str, Any]:
         with self.lock:
-            self._stop_watchdog.set()
+            self._cancel_scan()
+            self._balancer_last_action = ""
             if self.proc:
                 try:
                     self.proc.terminate()
@@ -378,23 +386,47 @@ class Supervisor:
         st["last_probe"] = self.last_probe_map
         self.store.save_state(st)
 
+    def _cancel_scan(self) -> None:
+        # Called under self.lock. In-flight probes may finish, but cannot switch.
+        self._generation += 1
+        self._balancer_force = False
+        self._balancer_connect_if_idle = False
+        self._consecutive_fails = 0
+        self._balancer_state = "idle"
+
+    def shutdown(self) -> None:
+        with self.lock:
+            self._stop_watchdog.set()
+            self._balancer_wake.set()
+            self.stop(silent=True)
+
     def _ensure_watchdog(self) -> None:
-        if self._watchdog_thread and self._watchdog_thread.is_alive():
-            return
-        self._stop_watchdog.clear()
-        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True)
-        self._watchdog_thread.start()
+        with self.lock:
+            if self._stop_watchdog.is_set() or (self._watchdog_thread and self._watchdog_thread.is_alive()):
+                return
+            self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True)
+            self._watchdog_thread.start()
 
     def start_background_balancer(self) -> None:
         self._ensure_watchdog()
 
+    def save_settings(self, patch: dict[str, Any]) -> None:
+        with self.lock:
+            self.store.save_settings(patch)
+            if "auto_switch" in patch:
+                self._cancel_scan()
+                if self.store.get_settings()["auto_switch"].get("enabled"):
+                    self._ensure_watchdog()
+                self._balancer_wake.set()
+
     def trigger_balancer(self, *, connect_if_idle: bool = False) -> dict[str, Any]:
-        self._balancer_force = True
-        if connect_if_idle:
-            self._balancer_connect_if_idle = True
-        self._ensure_watchdog()
-        self._balancer_wake.set()
-        return {"ok": True, "started": True, "status": self.get_status()}
+        with self.lock:
+            self._cancel_scan()
+            self._balancer_force = True
+            self._balancer_connect_if_idle = connect_if_idle
+            self._ensure_watchdog()
+            self._balancer_wake.set()
+            return {"ok": True, "started": True, "status": self.get_status()}
 
     def set_balancer_mode(self, mode: str, *, enabled: bool | None = None, trigger: bool = False) -> dict[str, Any]:
         if mode not in ("fastest", "services", "rotate"):
@@ -402,14 +434,13 @@ class Supervisor:
         patch: dict[str, Any] = {"mode": mode}
         if enabled is not None:
             patch["enabled"] = bool(enabled)
-        self.store.save_settings({"auto_switch": patch})
-        self._balancer_last_action = f"Режим: {mode}"
-        self._ensure_watchdog()
-        if trigger:
-            self._balancer_force = True
-            self._balancer_wake.set()
-        self._emit_status()
-        return {"ok": True, "status": self.get_status(), "settings": self.store.get_settings().get("auto_switch", {})}
+        with self.lock:
+            self.save_settings({"auto_switch": patch})
+            self._balancer_last_action = f"Режим: {mode}"
+            if trigger:
+                self.trigger_balancer(connect_if_idle=True)
+            self._emit_status()
+            return {"ok": True, "status": self.get_status(), "settings": self.store.get_settings()["auto_switch"]}
 
     def _run_probe(self, node_ids: list[str] | None, *, full_services: bool, perf_check: bool) -> dict[str, dict[str, Any]]:
         if self.external_probe_fn:
@@ -428,16 +459,16 @@ class Supervisor:
 
     def _is_degraded(self, p: dict[str, Any], auto: dict[str, Any]) -> tuple[bool, str]:
         ms = p.get("http204_ms")
-        if not p.get("http204_ok", ms is not None) or ms is None:
+        if not p.get("http204_ok", ms is not None) or not isinstance(ms, int) or ms < 0:
             return True, f"204 fail ({p.get('http204_reason') or 'timeout'})"
         max_ping = int(auto.get("max_avg_ping_ms", 450))
         if ms > max_ping:
             return True, f"ping {ms}>{max_ping}ms"
-        req_svcs = set(auto.get("require_services") or [])
-        if req_svcs and p.get("services"):
-            bad = [s["name"] for s in p["services"] if s["id"] in req_svcs and not s["ok"]]
-            if bad:
-                return True, f"services down: {', '.join(bad)}"
+        if auto.get("mode") == "services":
+            required = set(auto.get("require_services") or ["gpt", "gemini", "deepseek", "youtube", "steam"])
+            missing = required - {svc["id"] for svc in p.get("services") or [] if svc.get("ok")}
+            if missing:
+                return True, f"services down: {', '.join(sorted(missing))}"
         if auto.get("perf_check", True):
             min_spd = float(auto.get("min_speed_mbps", 0.5))
             spd = p.get("speed_mbps")
@@ -457,33 +488,15 @@ class Supervisor:
         current_id: str | None,
     ) -> dict[str, Any] | None:
         mode = auto.get("mode", "fastest")
-        req_svcs = set(auto.get("require_services") or ["gpt", "gemini", "deepseek", "youtube", "steam"])
-        max_ping = int(auto.get("max_avg_ping_ms", 450))
-        min_spd = float(auto.get("min_speed_mbps", 0.5))
-        healthy = []
-        for n in nodes:
-            p = probes.get(n["id"]) or {}
-            ms = p.get("http204_ms")
-            if not p.get("http204_ok", ms is not None) or not isinstance(ms, int):
-                continue
-            spd = p.get("speed_mbps")
-            if auto.get("perf_check", True) and isinstance(spd, (int, float)) and spd < min_spd:
-                continue
-            healthy.append((n, p))
+        healthy = [(n, probes[n["id"]]) for n in nodes
+                   if n["id"] in probes and not self._is_degraded(probes[n["id"]], auto)[0]]
         if not healthy:
             return None
-        if mode == "services":
-            matched = [
-                (n, p) for n, p in healthy
-                if req_svcs.issubset({s["id"] for s in (p.get("services") or []) if s.get("ok")})
-            ]
-            pool = matched or healthy
-            pool.sort(key=lambda pair: (-(pair[1].get("perf_score") or 0), pair[1]["http204_ms"]))
-            return pool[0][0]
-        if mode == "rotate":
-            pool = [pair for pair in healthy if pair[1]["http204_ms"] <= max_ping] or healthy
-            pool.sort(key=lambda pair: (-(pair[1].get("perf_score") or 0), pair[1]["http204_ms"]))
-            top = [pair[0] for pair in pool[:3]]
+        if mode in ("services", "rotate"):
+            healthy.sort(key=lambda pair: (-(pair[1].get("perf_score") or 0), pair[1]["http204_ms"]))
+            if mode == "services":
+                return healthy[0][0]
+            top = [pair[0] for pair in healthy[:3]]
             order = {n["id"]: idx for idx, n in enumerate(nodes)}
             top.sort(key=lambda n: order.get(n["id"], 0))
             if current_id and any(n["id"] == current_id for n in top):
@@ -496,108 +509,98 @@ class Supervisor:
 
     def _watchdog_loop(self) -> None:
         while not self._stop_watchdog.is_set():
-            settings = self.store.get_settings()
-            auto = settings.get("auto_switch") or {}
-            interval = max(15, int(auto.get("interval_sec", 45)))
+            auto = self.store.get_settings().get("auto_switch") or {}
+            try:
+                interval = min(threading.TIMEOUT_MAX, max(15, int(auto.get("interval_sec", 45))))
+            except (TypeError, ValueError, OverflowError):
+                interval = 45
             woke = self._balancer_wake.wait(interval)
-            self._balancer_wake.clear()
-            if self._stop_watchdog.is_set():
-                break
+            with self.lock:
+                self._balancer_wake.clear()
+                if self._stop_watchdog.is_set():
+                    return
+                force = self._balancer_force
+                connect_if_idle = self._balancer_connect_if_idle
+                self._balancer_force = self._balancer_connect_if_idle = False
+                if woke and not force:  # Settings changed. Restart the timer only.
+                    continue
+                generation = self._generation
+            try:
+                self._balance_once(generation, force, connect_if_idle)
+            except Exception as exc:
+                with self.lock:
+                    if generation == self._generation:
+                        self._balancer_state = "degraded"
+                        self._balancer_last_action = "Ошибка цикла"
+                        self._log(f"Balancer error: {exc}")
+                        self._emit_status()
 
-            force = self._balancer_force
-            connect_if_idle = self._balancer_connect_if_idle
-            self._balancer_force = False
-            self._balancer_connect_if_idle = False
-
-            if not force and (not auto.get("enabled", False) or not self.is_running()):
-                continue
-
-            nodes = self.store.get_nodes()
-            if not nodes:
+    def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
+        with self.lock:
+            auto = self.store.get_settings().get("auto_switch") or {}
+            if generation != self._generation or (not force and not auto.get("enabled")):
+                return
+            nid = self.active_node_id if self.is_running() else None
+            if not nid and not connect_if_idle:
+                return
+            mode = auto.get("mode", "fastest")
+            perf = bool(auto.get("perf_check", True))
+            scan = [n for n in self.store.get_nodes()
+                    if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]
+            if not scan:
                 self._balancer_state = "idle"
                 self._balancer_last_action = "Нет серверов"
-                continue
-
-            mode = auto.get("mode", "fastest")
-            perf_on = bool(auto.get("perf_check", True))
-            full_svcs = mode == "services"
-            nid = self.active_node_id if self.is_running() else None
+                self._emit_status()
+                return
             self._balancer_state = "checking"
             self._emit_status()
 
-            try:
-                if not force and nid:
-                    cur = next((n for n in nodes if n["id"] == nid), None)
-                    if not cur:
-                        self._balancer_state = "idle"
-                        continue
-                    p = self._run_probe([nid], full_services=True, perf_check=perf_on).get(nid, {})
-                    bad, reason = self._is_degraded(p, auto)
-                    self._balancer_last_run = int(time.time())
-                    if not bad:
-                        self._consecutive_fails = 0
-                        self._balancer_state = "ok"
-                        spd = p.get("speed_mbps")
-                        self._balancer_last_action = f"{p.get('http204_ms')} мс" + (f" · {spd} Mbps" if isinstance(spd, (int, float)) else "")
-                        self._emit_status()
-                        continue
-                    self._consecutive_fails += 1
-                    self._balancer_state = "degraded"
-                    self._balancer_last_action = f"Сбой ({reason})"
-                    self._log(f"Balancer fail {self._consecutive_fails}/{auto.get('fail_threshold', 2)} on {cur['name']}: {reason}")
-                    if self._consecutive_fails < int(auto.get("fail_threshold", 2)):
-                        self._emit_status()
-                        continue
-                    if time.time() - self._last_switch_ts < int(auto.get("cooldown_sec", 150)):
-                        self._log("Balancer cooldown active, skipping switch.")
-                        self._emit_status()
-                        continue
-
-                if not self.is_running() and not connect_if_idle:
-                    self._balancer_state = "idle"
-                    continue
-
-                allow_cross = bool(auto.get("allow_cross_engine", True))
-                scan = [
-                    n for n in nodes
-                    if (not self.is_running() or allow_cross or n.get("engine") == self.active_engine)
-                ]
-                if not scan:
-                    self._balancer_state = "idle"
-                    continue
-
-                self._log(f"Background balancer ({mode}, perf={perf_on}) scanning {len(scan)} outbound(s)...")
-                cand_res = self._run_probe([n["id"] for n in scan], full_services=full_svcs, perf_check=perf_on)
+        # Never hold the supervisor lock during network I/O.
+        if nid and not force:
+            current = self._run_probe([nid], full_services=True, perf_check=perf).get(nid, {})
+            bad, reason = self._is_degraded(current, auto)
+            with self.lock:
+                if generation != self._generation:
+                    return
                 self._balancer_last_run = int(time.time())
-                best = self._pick_candidate(scan, cand_res, auto, nid)
-                if not best:
-                    self._balancer_state = "degraded"
-                    self._balancer_last_action = "Нет живых нод"
-                    self._log("Balancer found no healthy candidates.")
+                ready = time.monotonic() - self._last_switch_ts >= int(auto.get("cooldown_sec", 150))
+                self._consecutive_fails = self._consecutive_fails + 1 if bad else 0
+                if bad:
+                    due = self._consecutive_fails >= int(auto.get("fail_threshold", 2))
+                else:
+                    due = mode == "rotate"
+                if not ready or not due:
+                    self._balancer_state = "degraded" if bad else "ok"
+                    self._balancer_last_action = f"Сбой ({reason})" if bad else self._metric(current)
                     self._emit_status()
-                    continue
+                    return
 
-                bp = cand_res.get(best["id"], {})
-                spd = bp.get("speed_mbps")
-                metric = f"{bp.get('http204_ms')} мс" + (f" · {spd} Mbps" if isinstance(spd, (int, float)) else "")
-                if self.is_running() and best["id"] == nid:
-                    self._balancer_state = "ok"
-                    self._balancer_last_action = f"Лучший: {metric}"
-                    self._emit_status()
-                    continue
-
-                self._balancer_state = "switching"
-                self._last_switch_ts = time.time()
+        results = self._run_probe([n["id"] for n in scan], full_services=mode == "services", perf_check=perf)
+        best = self._pick_candidate(scan, results, auto, nid)
+        with self.lock:
+            if generation != self._generation:
+                return
+            self._balancer_last_run = int(time.time())
+            if not best:
+                self._balancer_state = "degraded"
+                self._balancer_last_action = "Нет серверов, прошедших проверку"
+            elif nid == best["id"] and self.is_running():
                 self._consecutive_fails = 0
-                self._balancer_last_action = f"→ {best['name']} ({metric})"
+                self._balancer_state = "ok"
+                self._balancer_last_action = f"Лучший: {self._metric(results[nid])}"
+            elif self.is_running() or connect_if_idle:
+                self._balancer_state = "switching"
+                metric = self._metric(results[best["id"]])
                 self._log(f"Balancer switching ({mode}) -> {best['name']} ({metric})")
                 res = self.start(best["id"])
                 self._balancer_state = "ok" if res.get("ok") else "degraded"
-                if not res.get("ok"):
-                    self._balancer_last_action = f"Ошибка: {res.get('error', '')[:40]}"
-                self._emit_status()
-            except Exception as exc:
-                self._balancer_state = "degraded"
-                self._balancer_last_action = "Ошибка цикла"
-                self._log(f"Balancer error: {exc}")
-                self._emit_status()
+                self._balancer_last_action = (f"→ {best['name']} ({metric})" if res.get("ok")
+                                              else f"Ошибка: {res.get('error', '')[:40]}")
+            else:
+                self._balancer_state = "idle"
+            self._emit_status()
+
+    @staticmethod
+    def _metric(p: dict[str, Any]) -> str:
+        spd = p.get("speed_mbps")
+        return f"{p.get('http204_ms')} мс" + (f" · {spd} Mbps" if isinstance(spd, (int, float)) else "")

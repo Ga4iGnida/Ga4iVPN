@@ -140,63 +140,23 @@ async function initArcade() {
   };
 }
 
-function rankCandidates(nodes, mode, settings, currentId) {
-  const auto = settings.auto_switch || {};
-  const maxAge = 600;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const measured = nodes.filter(n => Number.isFinite(n.probe?.http204_ms) &&
-    n.probe.http204_ms >= 0 && n.probe.http204_ok !== false &&
-    (!n.probe.checked_at || (nowSec - n.probe.checked_at) <= maxAge))
-    .sort((a,b) => a.probe.http204_ms - b.probe.http204_ms);
-  if (mode === 1) {
-    const required = auto.require_services?.length ? auto.require_services :
-      ["gpt", "gemini", "deepseek", "youtube", "steam"];
-    const ok = measured.filter(n => required.every(id => n.probe.services?.some(s => s.id === id && s.ok)));
-    ok.sort((a,b) => (b.probe.perf_score || 0) - (a.probe.perf_score || 0) || a.probe.http204_ms - b.probe.http204_ms);
-    return ok[0];
-  }
-  if (mode === 2) {
-    const pool = measured.filter(n => n.probe.http204_ms <= (auto.max_avg_ping_ms || 450))
-      .sort((a,b) => (b.probe.perf_score || 0) - (a.probe.perf_score || 0) || a.probe.http204_ms - b.probe.http204_ms)
-      .slice(0,3);
-    if (!pool.length) return null;
-    // Rotate in list order, so a minor change in ping doesn't reverse direction.
-    pool.sort((a,b) => nodes.indexOf(a) - nodes.indexOf(b));
-    return pool[(pool.findIndex(n => n.id === currentId) + 1) % pool.length];
-  }
-  return measured[0];
-}
-
 async function connectByProfile() {
   if (pending || !STATE.daemonUp) return;
   const modeIdx = linked ? fighter : 0;
   const mode = BALANCER_MODES[modeIdx];
-  const online = !!STATE.status?.connected;
-  const before = STATE.status?.node_id;
-
-  // Enable background balancer in selected mode & let daemon scan quietly with NO blocking UI!
+  pending = "Подключение…";
   try {
-    await window.pywebview.api.set_balancer_mode(mode, true, true);
-    if (STATE.settings?.auto_switch) {
-      STATE.settings.auto_switch.enabled = true;
-      STATE.settings.auto_switch.mode = mode;
-    }
+    // Only the daemon sees the fresh probe results.
+    const res = await window.pywebview.api.set_balancer_mode(mode, true, true);
+    if (!res?.ok) return toast(res?.error || "Ошибка балансера", true);
+    if (STATE.settings) STATE.settings.auto_switch = res.settings;
     const asEl = $("asEnabled");
     if (asEl) asEl.checked = true;
-  } catch {}
-
-  const best = rankCandidates(STATE.nodes, modeIdx, STATE.settings, online ? before : null);
-  if (best && (!online || best.id !== before)) {
-    toast(`Режим «${fighters[modeIdx].label}» · фоновый балансер включён`);
-    await changeConnection(best.id);
-    return;
+    toast("Балансер «" + fighters[modeIdx].label + "» запущен в фоне");
+    speak("probe");
+  } catch {
+    toast("Ошибка связи с ядром", true);
+  } finally {
+    pending = "";
   }
-  if (online && best && best.id === before) {
-    sharedCue("I'll show you who's boss of this gym!", "boss");
-    toast("Фоновый балансер проверяет скорость и сервисы в фоне");
-    return;
-  }
-  await window.pywebview.api.run_balancer(true).catch(() => {});
-  toast(`Балансер «${fighters[modeIdx].label}» запущен в фоне`);
-  speak("probe");
 }

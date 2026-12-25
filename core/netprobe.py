@@ -203,6 +203,7 @@ def compute_perf_score(
     jitter_ms: int | None,
     speed_mbps: float | None,
     services: list[dict[str, Any]],
+    ttfb_ms: int | None = None,
 ) -> int:
     if not http204_ok or http204_ms is None:
         return 0
@@ -213,6 +214,9 @@ def compute_perf_score(
         base = 0.40 * lat_score + 0.40 * spd_score + 0.20 * jit_score
     else:
         base = 0.72 * lat_score + 0.28 * jit_score
+    if ttfb_ms is not None:
+        first_byte = max(0.0, 100.0 - max(0, ttfb_ms) / 10)
+        base = 0.85 * base + 0.15 * first_byte
     if services:
         ratio = sum(1 for s in services if s.get("ok")) / len(services)
         base *= (0.4 + 0.6 * ratio)
@@ -361,6 +365,7 @@ def _probe_on_http_port(
         jitter_ms=t204.get("jitter_ms"),
         speed_mbps=perf.get("speed_mbps"),
         services=svcs,
+        ttfb_ms=perf.get("ttfb_ms"),
     )
     return {
         "http204_ms": t204["ms"],

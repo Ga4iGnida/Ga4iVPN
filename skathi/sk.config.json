@@ -2,7 +2,7 @@
   "$schema": "./node_modules/@skathi-native/runtime/sk.config.schema.json",
   "name": "ga4ivpn",
   "productName": "Ga4iVPN",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "id": "ga4ivpn.desktop",
   "platforms": [
     "windows"
@@ -26,10 +26,10 @@
   "permissions": {
     "fs": {
       "read": [
-        { "windows": "C:\\Ga4iVPN\\data" }
+        { "windows": "$HOME/.ga4ivpn" }
       ],
       "write": [
-        { "windows": "C:\\Ga4iVPN\\data" }
+        { "windows": "$HOME/.ga4ivpn/arcade.json" }
       ]
     }
   },

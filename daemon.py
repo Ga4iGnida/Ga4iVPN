@@ -24,15 +24,15 @@ SUP = Supervisor(STORE)
 
 
 def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> None:
-    for nid, res in results.items():
-        prev = SUP.last_probe_map.get(nid, {})
-        if keep_services_on_quick and not res.get("services") and prev.get("services"):
-            merged = {**prev, **res, "services": prev["services"]}
-            # Keep previous summary if quick probe succeeded and we still want service status visible
-            SUP.last_probe_map[nid] = merged
-        else:
-            SUP.last_probe_map[nid] = res
-    SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
+    with SUP.lock:
+        for nid, res in results.items():
+            prev = SUP.last_probe_map.get(nid, {})
+            if keep_services_on_quick and not res.get("services") and prev.get("services"):
+                merged = {**prev, **res, "services": prev["services"]}
+                SUP.last_probe_map[nid] = merged
+            else:
+                SUP.last_probe_map[nid] = res
+        SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
 
 def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False) -> dict[str, Any]:
@@ -371,13 +371,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "split_tun": saved, "reloaded": reloaded})
 
         if path == "/api/settings":
-            STORE.save_settings(body)
-            if (STORE.get_settings().get("auto_switch") or {}).get("enabled"):
-                SUP.start_background_balancer()
+            SUP.save_settings(body)
             return self._send(200, {"ok": True, "settings": _public_settings()})
 
         if path == "/api/shutdown":
-            SUP.stop(silent=True)
+            SUP.shutdown()
             threading.Thread(target=lambda: (time.sleep(0.2), self.server.shutdown()), daemon=True).start()
             return self._send(200, {"ok": True})
 
@@ -395,7 +393,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        SUP.stop(silent=True)
+        SUP.shutdown()
         server.server_close()
 
 

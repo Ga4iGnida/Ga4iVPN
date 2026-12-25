@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { app, appTray, appWindow } from "skathi:app";
-import { fs } from "skathi:fs";
+import { dirs, fs } from "skathi:fs";
 
 const DAEMON_URL = "http://127.0.0.1:17777";
-const TOKEN_PATH = "C:\\Ga4iVPN\\data\\api_token.txt";
-const PREFS_PATH = "C:\\Ga4iVPN\\data\\arcade.json";
+const clientDir = dirs.home + "/.ga4ivpn/";
+const TOKEN_PATH = clientDir + "api_token.txt";
+const PREFS_PATH = clientDir + "arcade.json";
 
 const frame = ref<HTMLIFrameElement | null>(null);
 const webViewAvailable = skFeatures.iframe;

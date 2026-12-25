@@ -7,15 +7,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from tempfile import NamedTemporaryFile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 LOGS = ROOT / "data" / "logs"
-LOGS.mkdir(parents=True, exist_ok=True)
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ui = ctypes.WinDLL("user32")
-logging.basicConfig(filename=LOGS / "launcher.log", encoding="utf-8", level=logging.INFO,
-                    format="%(asctime)s %(process)d %(message)s")
 title = "Ga4iVPN ♂ Dungeon Arcade"
 enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
@@ -140,6 +138,21 @@ def request_services():
 SKATHI_EXE = ROOT / "skathi" / "dist" / "release" / "Ga4iVPN.exe"
 
 
+def prepare_skathi(data: Path, client_dir: Path) -> None:
+    """Expose only the GUI files to Skathi, independent of the install path."""
+    client_dir.mkdir(parents=True, exist_ok=True)
+    prefs = client_dir / "arcade.json"
+    legacy = data / "arcade.json"
+    if legacy.exists() and not prefs.exists():
+        prefs.write_bytes(legacy.read_bytes())
+    token = (data / "api_token.txt").read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError("Пустой токен API")
+    with NamedTemporaryFile(dir=client_dir, delete=False) as tmp:
+        tmp.write(token.encode("utf-8"))
+    Path(tmp.name).replace(client_dir / "api_token.txt")
+
+
 def show_gui():
     existing = find_gui()
     if existing:
@@ -149,6 +162,7 @@ def show_gui():
         ui.ShowWindowAsync(wt.HWND(handle), 9)
         ui.ShowWindowAsync(wt.HWND(handle), 5)
     elif SKATHI_EXE.exists():
+        prepare_skathi(ROOT / "data", Path.home() / ".ga4ivpn")
         logging.info("Starting Skathi client: %s", SKATHI_EXE)
         proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent)
         pid = proc.pid
@@ -180,6 +194,9 @@ def show_gui():
 
 
 if __name__ == "__main__":
+    LOGS.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=LOGS / "launcher.log", encoding="utf-8", level=logging.INFO,
+                        format="%(asctime)s %(process)d %(message)s")
     try:
         if sys.argv[1:] == ["--services"]:
             start_services()
