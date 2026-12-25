@@ -199,6 +199,12 @@
 
         <div class="card">
           <h3>Микросервисы и ядра</h3>
+          <div class="kv"><span>версия:</span><code id="appVersion">—</code></div>
+          <div class="kv"><span>обновления:</span><code id="updateStatus">Не проверялось</code></div>
+          <div class="row">
+            <button class="btn" id="checkUpdateBtn">Проверить обновления</button>
+            <button class="btn hidden" id="copyUpdateUrlBtn">Скопировать ссылку</button>
+          </div>
           <div class="kv"><span>daemon API:</span><code>http://127.0.0.1:17777</code></div>
           <div class="kv"><span>probe API:</span><code>http://127.0.0.1:17778</code></div>
           <div class="kv"><span>sing-box:</span><code id="pathSb"></code></div>
@@ -241,10 +247,10 @@
       </div>
 
   <!-- Group Context Menu (RMB) -->
-  <div id="groupCtxMenu" class="ctx-menu hidden"></div>
+  <div id="groupCtxMenu" class="ctx-menu hidden" role="menu"></div>
 
   <!-- Rename Group Modal -->
-  <div id="renameModal" class="modal-backdrop hidden">
+  <div id="renameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Редактировать группу">
     <div class="modal-box">
       <h3>Редактировать группу</h3>
       <input type="text" id="renameInput" class="input" placeholder="Новое название группы" />

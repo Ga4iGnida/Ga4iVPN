@@ -4,8 +4,12 @@ import hashlib
 import json
 import os
 import secrets
+import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
@@ -113,27 +117,162 @@ def ensure_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
-def load_json(path: Path, default: Any) -> Any:
-    ensure_dirs()
-    if not path.exists():
-        save_json(path, default)
-        return json.loads(json.dumps(default))
+def rotate_log(path: Path, max_bytes: int = 1_000_000, backups: int = 2) -> None:
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return json.loads(json.dumps(default))
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+        for i in range(backups, 0, -1):
+            src = path if i == 1 else path.with_name(f"{path.name}.{i - 1}")
+            dst = path.with_name(f"{path.name}.{i}")
+            if src.exists():
+                os.replace(src, dst)
+    except OSError:
+        return
+
+
+_STORE_LOCK = threading.RLock()
+
+
+def load_json(path: Path, default: Any) -> Any:
+    with _STORE_LOCK:
+        ensure_dirs()
+        if not path.exists():
+            save_json(path, default)
+            return json.loads(json.dumps(default))
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            try:
+                backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+                os.replace(path, backup)
+            except OSError:
+                pass
+            return json.loads(json.dumps(default))
 
 
 def save_json(path: Path, data: Any) -> None:
-    ensure_dirs()
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    with _STORE_LOCK:
+        ensure_dirs()
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+
+def _validate_loopback_listen(value: Any, label: str) -> str:
+    s = str(value).strip()
+    if ":" not in s:
+        raise ValueError(f"Неверный адрес {label}")
+    host, _, port_s = s.rpartition(":")
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError(f"{label} должен слушать только на 127.0.0.1")
+    port = int(port_s)
+    if not (1024 <= port <= 65535):
+        raise ValueError(f"Порт {label} должен быть в диапазоне 1024..65535")
+    return f"{host}:{port}"
+
+
+def _clamp_int(value: Any, lo: int, hi: int, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Неверное число для {label}")
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Неверное число для {label}") from exc
+    if not (lo <= n <= hi):
+        raise ValueError(f"{label}: допустимо {lo}..{hi}")
+    return n
+
+
+def _clamp_float(value: Any, lo: float, hi: float, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"Неверное число для {label}")
+    try:
+        n = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Неверное число для {label}") from exc
+    if not (lo <= n <= hi):
+        raise ValueError(f"{label}: допустимо {lo}..{hi}")
+    return n
+
+
+def _validate_https_url(value: Any, label: str) -> str:
+    s = str(value).strip()
+    parsed = urlparse(s)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"{label} должен быть корректным HTTPS URL")
+    return s
+
+
+def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    allowed_service_ids = {s["id"] for s in DEFAULT_SERVICES}
+    for k, v in data.items():
+        if k in CORE_FILES:
+            continue
+        if k == "auto_switch":
+            if not isinstance(v, dict):
+                raise ValueError("auto_switch должен быть объектом")
+            nxt = dict(cur["auto_switch"])
+            for ak, av in v.items():
+                if ak in ("enabled", "perf_check", "allow_cross_engine"):
+                    if not isinstance(av, bool):
+                        raise ValueError(f"auto_switch.{ak} должен быть bool")
+                    nxt[ak] = av
+                elif ak == "mode":
+                    if av not in ("fastest", "services", "rotate"):
+                        raise ValueError("Неверный режим балансера")
+                    nxt[ak] = av
+                elif ak == "interval_sec":
+                    nxt[ak] = _clamp_int(av, 15, 600, "interval_sec")
+                elif ak == "max_avg_ping_ms":
+                    nxt[ak] = _clamp_int(av, 80, 5000, "max_avg_ping_ms")
+                elif ak == "max_jitter_ms":
+                    nxt[ak] = _clamp_int(av, 20, 2000, "max_jitter_ms")
+                elif ak == "fail_threshold":
+                    nxt[ak] = _clamp_int(av, 1, 10, "fail_threshold")
+                elif ak == "cooldown_sec":
+                    nxt[ak] = _clamp_int(av, 0, 1800, "cooldown_sec")
+                elif ak == "min_speed_mbps":
+                    nxt[ak] = _clamp_float(av, 0.0, 1000.0, "min_speed_mbps")
+                elif ak == "require_services":
+                    if not isinstance(av, list):
+                        raise ValueError("require_services должен быть списком")
+                    nxt[ak] = [s for s in av if isinstance(s, str) and s in allowed_service_ids]
+            cur["auto_switch"] = nxt
+        elif k in ("clash_api_listen", "xray_api_listen"):
+            cur[k] = _validate_loopback_listen(v, k)
+        elif k in ("local_socks_port", "local_mixed_port"):
+            cur[k] = _clamp_int(v, 1024, 65535, k)
+        elif k == "tun_mtu":
+            cur[k] = _clamp_int(v, 1280, 9000, k)
+        elif k == "ping_timeout_sec":
+            cur[k] = _clamp_float(v, 1.0, 30.0, k)
+        elif k in ("srs_base_url", "geoip_srs_base_url"):
+            cur[k] = _validate_https_url(v, k)
+        elif k == "tun_interface":
+            s = str(v).strip()
+            if not s or len(s) > 32:
+                raise ValueError("Неверное имя tun_interface")
+            cur[k] = s
+        elif k == "clash_api_secret":
+            s = str(v).strip()
+            if len(s) < 8:
+                raise ValueError("clash_api_secret слишком короткий")
+            cur[k] = s
+    return cur
 
 
 class Store:
     def __init__(self) -> None:
         ensure_dirs()
+        self.lock = _STORE_LOCK
 
     def get_prefs(self) -> dict[str, Any]:
         return load_json(DATA_DIR / "arcade.json", {"fighter": 0, "linked": True, "sound": True})
@@ -157,16 +296,11 @@ class Store:
         return merged
 
     def save_settings(self, data: dict[str, Any]) -> dict[str, Any]:
-        cur = self.get_settings()
-        for k, v in data.items():
-            if k in CORE_FILES:
-                continue
-            if k == "auto_switch" and isinstance(v, dict):
-                cur["auto_switch"] = {**cur["auto_switch"], **v}
-            else:
-                cur[k] = v
-        save_json(SETTINGS_FILE, cur)
-        return cur
+        with self.lock:
+            cur = self.get_settings()
+            cur = _validate_settings_patch(cur, data)
+            save_json(SETTINGS_FILE, cur)
+            return cur
 
     def get_nodes(self) -> list[dict[str, Any]]:
         return load_json(NODES_FILE, [])

@@ -76,7 +76,7 @@ def _collect_rule_sets(split: dict[str, Any], settings: dict[str, Any]) -> tuple
                 "tag": t,
                 "format": "binary",
                 "url": url,
-                "download_detour": "direct",
+                "http_client": {"detour": "direct"},
                 "update_interval": "7d",
             }
         )
@@ -113,6 +113,30 @@ def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: 
         rules.append({"rule_set": rs_tags, "outbound": target_outbound})
 
     return rules, final_outbound
+
+
+def _build_sb_dns(split: dict[str, Any], rs_tags: list[str]) -> dict[str, Any]:
+    rules: list[dict[str, Any]] = []
+    if split.get("enabled", True):
+        mode = (split.get("mode") or "blacklist").lower()
+        target_dns = "local" if mode == "blacklist" else "remote"
+        if split.get("proxy_override_domains"):
+            rules.append({"domain_suffix": split["proxy_override_domains"], "server": "remote"})
+        if split.get("domain_suffix"):
+            rules.append({"domain_suffix": split["domain_suffix"], "server": target_dns})
+        gs_tags = [t for t in rs_tags if t.startswith("geosite-")]
+        if gs_tags:
+            rules.append({"rule_set": gs_tags, "server": target_dns})
+    final_dns = "remote" if (not split.get("enabled", True) or (split.get("mode") or "blacklist").lower() == "blacklist") else "local"
+    return {
+        "servers": [
+            {"type": "local", "tag": "local"},
+            {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "Imported"},
+        ],
+        "rules": rules,
+        "final": final_dns,
+        "strategy": "prefer_ipv4",
+    }
 
 
 def build_singbox_config(
@@ -171,7 +195,7 @@ def build_singbox_config(
                 "tag": "tun-in",
                 "interface_name": sb_tun,
                 "address": settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
-                "mtu": int(settings.get("tun_mtu", 1500)),
+                "mtu": min(9000, max(1280, int(settings.get("tun_mtu", 1500)))),
                 "auto_route": True,
                 "strict_route": True,
                 "route_exclude_address": ROUTE_EXCLUDE_PRIVATE,
@@ -191,25 +215,26 @@ def build_singbox_config(
     if rs_defs:
         route["rule_set"] = rs_defs
 
+    experimental: dict[str, Any] = {
+        "clash_api": {
+            "external_controller": settings.get("clash_api_listen", "127.0.0.1:9091"),
+            "secret": settings.get("clash_api_secret", ""),
+        }
+    }
+    if use_remote_rulesets and rs_defs:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        experimental["cache_file"] = {
+            "enabled": True,
+            "path": str(RUNTIME_DIR / "singbox_cache.db"),
+        }
+
     cfg: dict[str, Any] = {
         "log": {"level": "info", "timestamp": True},
-        "dns": {
-            "servers": [
-                {"type": "udp", "tag": "local", "server": "77.88.8.8"},
-                {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "Imported"},
-            ],
-            "final": "remote",
-            "strategy": "prefer_ipv4",
-        },
+        "dns": _build_sb_dns(split, rs_tags),
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route,
-        "experimental": {
-            "clash_api": {
-                "external_controller": settings.get("clash_api_listen", "127.0.0.1:9091"),
-                "secret": settings.get("clash_api_secret", ""),
-            }
-        },
+        "experimental": experimental,
     }
     return cfg, node_tag_map
 
@@ -259,6 +284,25 @@ def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
     return rules
 
 
+def normalize_xray_outbound(ob: dict[str, Any]) -> dict[str, Any]:
+    """Flatten legacy Xray vnext/servers outbound settings for Xray 26.12+."""
+    out = json.loads(json.dumps(ob))
+    settings = out.get("settings")
+    if not isinstance(settings, dict):
+        return out
+    if isinstance(settings.get("vnext"), list) and settings["vnext"]:
+        vn = settings["vnext"][0]
+        user = (vn.get("users") or [{}])[0]
+        flat: dict[str, Any] = {"address": vn.get("address", ""), "port": vn.get("port", 443)}
+        for k, v in user.items():
+            flat[k] = v
+        out["settings"] = flat
+    elif isinstance(settings.get("servers"), list) and settings["servers"]:
+        srv = settings["servers"][0]
+        out["settings"] = dict(srv)
+    return out
+
+
 def build_xray_config(
     node: dict[str, Any],
     split: dict[str, Any],
@@ -269,7 +313,7 @@ def build_xray_config(
     bind_ip: str | None = None,
     bind_interface: str | None = None,
 ) -> dict[str, Any]:
-    ob = json.loads(json.dumps(node["outbound_xr"]))
+    ob = normalize_xray_outbound(node["outbound_xr"])
     ob["tag"] = "proxy"
     if bind_ip:
         ob["sendThrough"] = bind_ip
@@ -288,10 +332,10 @@ def build_xray_config(
         xr_tun = f"{base_tun}-xr" if not base_tun.endswith("-xr") else base_tun
         tun_settings: dict[str, Any] = {
             "name": xr_tun,
-            "MTU": int(settings.get("tun_mtu", 1500)) if int(settings.get("tun_mtu", 1500)) <= 9000 else 1500,
-            "gateway": ["172.19.0.5/30"],
+            "MTU": min(9000, max(1280, int(settings.get("tun_mtu", 1500)))),
+            "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"],
             "dns": ["1.1.1.1", "77.88.8.8"],
-            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1"],
+            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
         }
         if bind_interface:
             tun_settings["autoOutboundsInterface"] = bind_interface

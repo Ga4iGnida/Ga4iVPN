@@ -13,6 +13,7 @@ export async function playVoice(actor: string, cue: string): Promise<boolean> {
       !["select","connect","disconnect","probe"].includes(cue))) return false;
   const name = shared.has(cue) ? cue : actor + "-" + cue;
   const ctx = audio ??= new AudioContext();
+  if (ctx.state === "suspended") await ctx.resume();
   let buffer = cache.get(name);
   if (!buffer) {
     const res = await fetch("web/voices/" + name + ".wav");
@@ -28,4 +29,13 @@ export async function playVoice(actor: string, cue: string): Promise<boolean> {
   current = source;
   source.start();
   return true;
+}
+
+export function disposeVoice(): void {
+  revision++;
+  current?.stop();
+  current = undefined;
+  void audio?.close();
+  audio = undefined;
+  cache.clear();
 }

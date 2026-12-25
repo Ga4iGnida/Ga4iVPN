@@ -10,7 +10,9 @@ import time
 import os
 import urllib.request
 
+from core.platform import harden_data_dir
 from core.rpc import DAEMON_URL, api_request
+from core.store import DATA_DIR, rotate_log
 
 ROOT = Path(__file__).resolve().parent
 LOGS = ROOT / "data" / "logs"
@@ -32,7 +34,7 @@ def find_gui(pid=None, visible=False):
         if buf.value != title:
             return True
         ui.GetClassNameW(hwnd, buf, len(buf))
-        if buf.value != "Zed::Window":
+        if buf.value != "Zed::Window" and not pid:
             return True
         owner = wt.DWORD()
         ui.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
@@ -49,6 +51,7 @@ def find_gui(pid=None, visible=False):
 
 def launch(name, ready):
     log = LOGS / (name + "-startup.log")
+    rotate_log(log, max_bytes=512_000, backups=1)
     with log.open("ab") as out:
         proc = subprocess.Popen(
             [sys.executable, "-u", str(ROOT / (name + ".py"))],
@@ -81,7 +84,7 @@ def start_services():
         boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
         if not boot.get("ok"):
             raise RuntimeError("Демон занят другой копией Ga4iVPN. Завершите её службы и повторите запуск.")
-        if boot.get("is_admin") is False and boot["status"].get("connected") is False:
+        if boot.get("is_admin") is False and (boot.get("status") or {}).get("connected") is False:
             if api_request(DAEMON_URL, "POST", "/api/shutdown", timeout=3).get("ok"):
                 for _ in range(40):
                     time.sleep(.15)
@@ -155,7 +158,6 @@ def show_gui():
     if existing:
         handle, pid = existing
         logging.info("Restoring PID %s", pid)
-        (ROOT / "data" / "show_gui.flag").write_text("1")
         ui.ShowWindowAsync(wt.HWND(handle), 9)
         ui.ShowWindowAsync(wt.HWND(handle), 5)
     elif SKATHI_EXE.exists():
@@ -194,6 +196,8 @@ if __name__ == "__main__":
         else:
             from core.store import verify_binaries
             verify_binaries()
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            harden_data_dir(DATA_DIR)
             if request_services():
                 show_gui()
     except Exception as exc:

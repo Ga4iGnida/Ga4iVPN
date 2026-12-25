@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from .builders import write_runtime_json
+from .builders import normalize_xray_outbound, write_runtime_json
 from .platform import CREATION_NO_WINDOW, detect_interface as _detect_interface
 
 HTTP_204_URLS = [
@@ -40,6 +40,23 @@ def detect_physical_interface() -> dict[str, str]:
             _interface = _detect_interface()
             _interface_until = time.monotonic() + (30 if _interface.get("ip") else 3)
         return _interface.copy()
+
+
+def get_cached_physical_interface() -> dict[str, str]:
+    """Non-blocking snapshot for /health so slow PowerShell calls never stall healthchecks."""
+    with _interface_lock:
+        return _interface.copy()
+
+
+def cleanup_stale_probe_configs() -> None:
+    from .store import RUNTIME_DIR
+    if not RUNTIME_DIR.exists():
+        return
+    for path in RUNTIME_DIR.glob("_probe_*.json"):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _wait_port(port: int, timeout: float = 4.0) -> bool:
@@ -73,6 +90,7 @@ def _http_204_test(proxy_url: str, timeout: float) -> dict[str, Any]:
     proxies = {"http": proxy_url, "https": proxy_url}
     last_reason = "таймаут"
     session = requests.Session()
+    session.trust_env = False
     try:
         for url in HTTP_204_URLS:
             try:
@@ -137,8 +155,10 @@ def _perf_test(proxy_url: str, timeout: float) -> dict[str, Any]:
     deadline = t0 + max(timeout, 4.0)
     ttfb_ms: int | None = None
     total = 0
+    session = requests.Session()
+    session.trust_env = False
     try:
-        with requests.get(
+        with session.get(
             PERF_DOWNLOAD_URL,
             proxies=proxies,
             timeout=(timeout, max(timeout, 4.0)),
@@ -162,6 +182,8 @@ def _perf_test(proxy_url: str, timeout: float) -> dict[str, Any]:
         return {"perf_ok": False, "ttfb_ms": ttfb_ms, "speed_mbps": None, "bytes": total, "perf_reason": "таймаут"}
     except Exception:
         return {"perf_ok": False, "ttfb_ms": ttfb_ms, "speed_mbps": None, "bytes": total, "perf_reason": "ошибка"}
+    finally:
+        session.close()
 
 
 def compute_perf_score(
@@ -194,15 +216,17 @@ def compute_perf_score(
 def _check_single_service(svc: dict[str, str], proxy_url: str | None, timeout: float) -> dict[str, Any]:
     url = svc.get("check_url") or svc["url"]
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    session = requests.Session()
+    session.trust_env = False
     t0 = time.perf_counter()
     try:
-        r = requests.get(
+        r = session.get(
             url,
             proxies=proxies,
             timeout=timeout,
             allow_redirects=True,
             stream=True,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0"},
         )
         ms = max(1, int((time.perf_counter() - t0) * 1000))
         code = r.status_code
@@ -240,6 +264,8 @@ def _check_single_service(svc: dict[str, str], proxy_url: str | None, timeout: f
     except Exception as exc:
         short = "таймаут" if "timed out" in str(exc).lower() else "нет связи"
         return {"id": svc["id"], "name": svc["name"], "ok": False, "ms": None, "status": 0, "reason": short}
+    finally:
+        session.close()
 
 
 def summarize_services(results: list[dict[str, Any]]) -> tuple[int | None, str]:
@@ -308,17 +334,15 @@ def _probe_on_http_port(
     t204 = _http_204_test(proxy_url, timeout)
     svcs: list[dict[str, Any]] = []
     perf: dict[str, Any] = {"perf_ok": None, "ttfb_ms": None, "speed_mbps": None, "bytes": 0, "perf_reason": ""}
-    if t204["ok"] and (full_services or perf_check):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=(len(services) if full_services else 1) + (1 if perf_check else 0)) as ex:
-            svc_futs = [ex.submit(_check_single_service, svc, proxy_url, timeout) for svc in services] if full_services else []
-            perf_fut = ex.submit(_perf_test, proxy_url, timeout) if perf_check else None
-            if full_services:
-                svcs = [f.result() for f in svc_futs]
-            if perf_fut is not None:
-                perf = perf_fut.result()
+    if t204["ok"] and full_services:
+        # Run service checks before the bandwidth burst so they do not contend.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(services) or 1) as ex:
+            svcs = [f.result() for f in [ex.submit(_check_single_service, svc, proxy_url, timeout) for svc in services]]
     elif full_services:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(services) or 1) as ex:
             svcs = [f.result() for f in [ex.submit(_check_single_service, svc, proxy_url, timeout) for svc in services]]
+    if t204["ok"] and perf_check:
+        perf = _perf_test(proxy_url, timeout)
 
     if full_services:
         avg, summary = summarize_services(svcs)
@@ -360,7 +384,7 @@ def _probe_xray_node(
     perf_check: bool = False,
 ) -> dict[str, Any]:
     http_port = find_free_port()
-    ob = json.loads(json.dumps(node["outbound_xr"]))
+    ob = normalize_xray_outbound(node["outbound_xr"])
     ob["tag"] = "proxy"
     if phys.get("ip"):
         ob["sendThrough"] = phys["ip"]
@@ -409,12 +433,18 @@ def probe_nodes(
     now = int(time.time())
     results: dict[str, dict[str, Any]] = {}
 
-    sb_nodes = [n for n in nodes if n.get("supports_singbox", True) and n.get("outbound_sb")]
-    xr_only_nodes = [n for n in nodes if n not in sb_nodes and n.get("outbound_xr")]
+    sb_nodes: list[dict[str, Any]] = []
+    xr_only_nodes: list[dict[str, Any]] = []
+    for n in nodes:
+        if n.get("supports_singbox", True) and n.get("outbound_sb"):
+            sb_nodes.append(n)
+        elif n.get("outbound_xr"):
+            xr_only_nodes.append(n)
+    phys_missing = not bool(phys.get("ip"))
 
     if sb_nodes:
         cfg, port_map = _build_temp_sb_probe(sb_nodes, phys)
-        cfg_path = write_runtime_json(f"_probe_sb_{find_free_port()}.json", cfg)
+        cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{find_free_port()}.json", cfg)
         proc = None
         try:
             proc = subprocess.Popen(
@@ -423,9 +453,12 @@ def probe_nodes(
                 stderr=subprocess.DEVNULL,
                 creationflags=CREATION_NO_WINDOW,
             )
-            first_port = next(iter(port_map.values()), None)
-            if first_port and _wait_port(first_port, 5.0):
-                time.sleep(0.25)
+            deadline = time.monotonic() + 5.0
+            ports_ready = bool(port_map) and all(
+                _wait_port(p, max(0.2, deadline - time.monotonic())) for p in port_map.values()
+            )
+            if ports_ready:
+                time.sleep(0.2)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
                     futs = {
                         ex.submit(_probe_on_http_port, port, services, timeout, full_services, perf_check): nid
@@ -437,6 +470,7 @@ def probe_nodes(
                             **r,
                             "phys_iface": phys.get("alias", ""),
                             "phys_ip": phys.get("ip", ""),
+                            "phys_missing": phys_missing,
                             "checked_at": now,
                         }
             else:
@@ -455,6 +489,7 @@ def probe_nodes(
                         "summary": "sing-box probe не стартовал",
                         "phys_iface": phys.get("alias", ""),
                         "phys_ip": phys.get("ip", ""),
+                        "phys_missing": phys_missing,
                         "checked_at": now,
                     }
         finally:
@@ -470,6 +505,7 @@ def probe_nodes(
             **xr_res,
             "phys_iface": phys.get("alias", ""),
             "phys_ip": phys.get("ip", ""),
+            "phys_missing": phys_missing,
             "checked_at": now,
         }
 

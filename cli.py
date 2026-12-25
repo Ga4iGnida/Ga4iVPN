@@ -6,6 +6,7 @@ Usage:
   python cli.py stop
   python cli.py probe [node_id]
   python cli.py services <node_id>
+  python cli.py update
   python cli.py shutdown
 """
 from __future__ import annotations
@@ -56,6 +57,8 @@ def main() -> None:
             print("Usage: python cli.py services <node_id>")
             sys.exit(1)
         print(json.dumps(call("POST", "/api/probe", {"node_ids": [arg], "full_services": True}), ensure_ascii=False, indent=2))
+    elif cmd == "update":
+        print(json.dumps(call("GET", "/api/update", timeout=15.0), ensure_ascii=False, indent=2))
     elif cmd == "shutdown":
         print(json.dumps(call("POST", "/api/shutdown", {}), ensure_ascii=False, indent=2))
     else:

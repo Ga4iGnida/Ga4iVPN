@@ -2,12 +2,39 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import urllib.parse
 from typing import Any
 
 import requests
 import yaml
+
+MAX_SUBSCRIPTION_BYTES = 5 * 1024 * 1024
+MAX_PARSE_DEPTH = 3
+
+
+def _valid_port(val: Any) -> int:
+    port = int(val)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Некорректный порт: {port}")
+    return port
+
+
+def _is_safe_sub_url(url: str) -> bool:
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    host = u.hostname.strip().lower()
+    if host in ("localhost",):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_link_local:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 def _b64_decode(s: str) -> str:
@@ -123,7 +150,7 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
     xr: dict[str, Any] = {
         "tag": "proxy",
         "protocol": "vless",
-        "settings": {"vnext": [{"address": host, "port": port, "users": [user_obj]}]},
+        "settings": {"address": host, "port": port, **user_obj},
         "streamSettings": xr_stream,
     }
 
@@ -203,7 +230,7 @@ def _parse_vmess(uri: str, group: str) -> dict[str, Any]:
     xr: dict[str, Any] = {
         "tag": "proxy",
         "protocol": "vmess",
-        "settings": {"vnext": [{"address": host, "port": port, "users": [{"id": uuid, "alterId": aid, "security": scy}]}]},
+        "settings": {"address": host, "port": port, "id": uuid, "alterId": aid, "security": scy},
         "streamSettings": xr_stream,
     }
     return {
@@ -271,7 +298,7 @@ def _parse_trojan(uri: str, group: str) -> dict[str, Any]:
     xr: dict[str, Any] = {
         "tag": "proxy",
         "protocol": "trojan",
-        "settings": {"servers": [{"address": host, "port": port, "password": password}]},
+        "settings": {"address": host, "port": port, "password": password},
         "streamSettings": xr_stream,
     }
     return {
@@ -402,7 +429,7 @@ def _parse_ss(uri: str, group: str) -> dict[str, Any]:
     xr = {
         "tag": "proxy",
         "protocol": "shadowsocks",
-        "settings": {"servers": [{"address": host, "port": port, "method": method, "password": password}]},
+        "settings": {"address": host, "port": port, "method": method, "password": password},
     }
     return {
         "id": make_node_id(group, name, host, port, "shadowsocks", method),
@@ -511,23 +538,28 @@ def _sb_to_xray_outbound(ob: dict[str, Any]) -> dict[str, Any] | None:
         stream["wsSettings"] = ws_s
     elif net == "grpc":
         stream["grpcSettings"] = {"serviceName": tr.get("service_name", "")}
+    elif net == "httpupgrade":
+        hu: dict[str, Any] = {"path": tr.get("path", "/")}
+        if tr.get("host"):
+            hu["host"] = tr["host"]
+        stream["httpupgradeSettings"] = hu
 
     if otype == "vless":
-        u: dict[str, Any] = {"id": ob.get("uuid", ""), "encryption": "none"}
+        u: dict[str, Any] = {"address": server, "port": port, "id": ob.get("uuid", ""), "encryption": "none"}
         if ob.get("flow"):
             u["flow"] = ob["flow"]
-        return {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": server, "port": port, "users": [u]}]}, "streamSettings": stream}
+        return {"tag": "proxy", "protocol": "vless", "settings": u, "streamSettings": stream}
     if otype == "vmess":
         return {
             "tag": "proxy",
             "protocol": "vmess",
-            "settings": {"vnext": [{"address": server, "port": port, "users": [{"id": ob.get("uuid", ""), "alterId": int(ob.get("alter_id", 0)), "security": ob.get("security", "auto")}]}]},
+            "settings": {"address": server, "port": port, "id": ob.get("uuid", ""), "alterId": int(ob.get("alter_id", 0)), "security": ob.get("security", "auto")},
             "streamSettings": stream,
         }
     if otype == "trojan":
-        return {"tag": "proxy", "protocol": "trojan", "settings": {"servers": [{"address": server, "port": port, "password": ob.get("password", "")}]}, "streamSettings": stream}
+        return {"tag": "proxy", "protocol": "trojan", "settings": {"address": server, "port": port, "password": ob.get("password", "")}, "streamSettings": stream}
     if otype == "shadowsocks":
-        return {"tag": "proxy", "protocol": "shadowsocks", "settings": {"servers": [{"address": server, "port": port, "method": ob.get("method", ""), "password": ob.get("password", "")}]}}
+        return {"tag": "proxy", "protocol": "shadowsocks", "settings": {"address": server, "port": port, "method": ob.get("method", ""), "password": ob.get("password", "")}}
     return None
 
 
@@ -570,15 +602,56 @@ def _nodes_from_clash_yaml(text: str, group: str) -> list[dict[str, Any]]:
             n = _node_from_sb_outbound(ob, group)
             if n:
                 out.append(n)
+        elif ptype == "vmess":
+            ob = {
+                "type": "vmess",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "uuid": p.get("uuid", ""),
+                "alter_id": int(p.get("alterId", 0) or 0),
+                "security": p.get("cipher") or "auto",
+            }
+            if p.get("tls"):
+                tls = {"enabled": True, "server_name": p.get("servername") or p.get("sni") or server}
+                if p.get("skip-cert-verify"):
+                    tls["insecure"] = True
+                if p.get("alpn"):
+                    tls["alpn"] = p["alpn"]
+                if p.get("client-fingerprint"):
+                    tls["utls"] = {"enabled": True, "fingerprint": p["client-fingerprint"]}
+                ob["tls"] = tls
+            net = p.get("network", "tcp")
+            if net == "ws" and isinstance(p.get("ws-opts"), dict):
+                ob["transport"] = {"type": "ws", "path": p["ws-opts"].get("path", "/"), **({"headers": p["ws-opts"]["headers"]} if p["ws-opts"].get("headers") else {})}
+            elif net == "grpc" and isinstance(p.get("grpc-opts"), dict):
+                ob["transport"] = {"type": "grpc", "service_name": p["grpc-opts"].get("grpc-service-name", "")}
+            n = _node_from_sb_outbound(ob, group)
+            if n:
+                out.append(n)
         elif ptype == "trojan":
+            tls = {
+                "enabled": True,
+                "server_name": p.get("sni") or server,
+                "insecure": bool(p.get("skip-cert-verify", False)),
+            }
+            if p.get("alpn"):
+                tls["alpn"] = p["alpn"]
+            if p.get("client-fingerprint"):
+                tls["utls"] = {"enabled": True, "fingerprint": p["client-fingerprint"]}
             ob = {
                 "type": "trojan",
                 "tag": name,
                 "server": server,
                 "server_port": port,
                 "password": p.get("password", ""),
-                "tls": {"enabled": True, "server_name": p.get("sni") or server, "insecure": bool(p.get("skip-cert-verify", False))},
+                "tls": tls,
             }
+            net = p.get("network", "tcp")
+            if net == "ws" and isinstance(p.get("ws-opts"), dict):
+                ob["transport"] = {"type": "ws", "path": p["ws-opts"].get("path", "/"), **({"headers": p["ws-opts"]["headers"]} if p["ws-opts"].get("headers") else {})}
+            elif net == "grpc" and isinstance(p.get("grpc-opts"), dict):
+                ob["transport"] = {"type": "grpc", "service_name": p["grpc-opts"].get("grpc-service-name", "")}
             n = _node_from_sb_outbound(ob, group)
             if n:
                 out.append(n)
@@ -619,7 +692,49 @@ def _nodes_from_clash_yaml(text: str, group: str) -> list[dict[str, Any]]:
     return out
 
 
-def parse_text_or_config(text: str, group: str = "Imported") -> list[dict[str, Any]]:
+def _node_from_xr_outbound(ob: dict[str, Any], group: str) -> dict[str, Any] | None:
+    proto = str(ob.get("protocol", "")).lower()
+    if proto in ("freedom", "blackhole", "dns", ""):
+        return None
+    settings = ob.get("settings") or {}
+    server = ""
+    port = 443
+    if isinstance(settings.get("address"), str) and settings["address"]:
+        server = settings["address"]
+        port = _valid_port(settings.get("port") or 443)
+    elif proto in ("vless", "vmess") and isinstance(settings.get("vnext"), list) and settings["vnext"]:
+        server = str(settings["vnext"][0].get("address") or "")
+        port = _valid_port(settings["vnext"][0].get("port") or 443)
+    elif proto in ("trojan", "shadowsocks") and isinstance(settings.get("servers"), list) and settings["servers"]:
+        server = str(settings["servers"][0].get("address") or "")
+        port = _valid_port(settings["servers"][0].get("port") or 443)
+    if not server:
+        return None
+    stream = ob.get("streamSettings") or {}
+    net = str(stream.get("network") or "tcp").lower()
+    sec = str(stream.get("security") or "none").lower()
+    name = str(ob.get("tag") or f"{proto} {server}:{port}")
+    return {
+        "id": make_node_id(group, name, server, port, proto, f"{net}|{sec}"),
+        "name": name,
+        "group": group,
+        "protocol": proto,
+        "transport": net,
+        "security": sec,
+        "server": server,
+        "server_port": port,
+        "engine": "xray",
+        "supports_xray": True,
+        "supports_singbox": False,
+        "source_uri": "",
+        "outbound_sb": None,
+        "outbound_xr": json.loads(json.dumps(ob)),
+    }
+
+
+def parse_text_or_config(text: str, group: str = "Imported", _depth: int = 0) -> list[dict[str, Any]]:
+    if _depth > MAX_PARSE_DEPTH:
+        return []
     s = text.strip()
     if not s:
         return []
@@ -637,10 +752,17 @@ def parse_text_or_config(text: str, group: str = "Imported") -> list[dict[str, A
                         n = _node_from_sb_outbound(ob, group)
                         if n:
                             nodes.append(n)
+                    elif "protocol" in ob:
+                        n = _node_from_xr_outbound(ob, group)
+                        if n:
+                            nodes.append(n)
                 if nodes:
                     return nodes
             if isinstance(data, dict) and "type" in data:
                 n = _node_from_sb_outbound(data, group)
+                return [n] if n else []
+            if isinstance(data, dict) and "protocol" in data:
+                n = _node_from_xr_outbound(data, group)
                 return [n] if n else []
         except Exception:
             pass
@@ -666,27 +788,47 @@ def parse_text_or_config(text: str, group: str = "Imported") -> list[dict[str, A
 
     # 4. Try base64-encoded subscription
     decoded = _b64_decode(s)
-    if decoded and any(p in decoded for p in ("://", "proxies:", '"outbounds"')):
-        return parse_text_or_config(decoded, group)
+    if decoded and decoded != s and any(p in decoded for p in ("://", "proxies:", '"outbounds"')):
+        return parse_text_or_config(decoded, group, _depth=_depth + 1)
 
     return []
 
 
 def fetch_subscription(url: str, group: str | None = None, timeout: int = 12) -> tuple[str, list[dict[str, Any]]]:
-    resp = requests.get(
-        url,
-        timeout=timeout,
-        headers={"User-Agent": "Ga4iVPN/1.0 (sing-box; xray)"},
-    )
-    resp.raise_for_status()
-    derived_group = group or urllib.parse.urlparse(url).hostname or "Subscription"
-    # Check Content-Disposition / Profile-Title header
-    if not group:
-        pt = resp.headers.get("profile-title") or resp.headers.get("Profile-Title")
-        if pt:
-            pt = pt.strip()
-            if pt.lower().startswith("base64:"):
-                pt = _b64_decode(pt[7:]).strip() or derived_group
-            derived_group = pt
-    nodes = parse_text_or_config(resp.text, group=derived_group)
-    return derived_group, nodes
+    if not _is_safe_sub_url(url):
+        raise ValueError("Недопустимый URL подписки")
+    cur_url = url
+    for _ in range(6):
+        with requests.get(
+            cur_url,
+            timeout=timeout,
+            stream=True,
+            allow_redirects=False,
+            headers={"User-Agent": "Ga4iVPN/2.2 (sing-box; xray)"},
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                nxt = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                if not _is_safe_sub_url(nxt):
+                    raise ValueError("Редирект на недопустимый адрес")
+                cur_url = nxt
+                continue
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                total += len(chunk)
+                if total > MAX_SUBSCRIPTION_BYTES:
+                    raise ValueError("Ответ подписки превышает 5 МБ")
+                chunks.append(chunk)
+            text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+            derived_group = group or urllib.parse.urlparse(cur_url).hostname or "Subscription"
+            if not group:
+                pt = resp.headers.get("profile-title") or resp.headers.get("Profile-Title")
+                if pt:
+                    pt = pt.strip()
+                    if pt.lower().startswith("base64:"):
+                        pt = _b64_decode(pt[7:]).strip() or derived_group
+                    derived_group = pt[:64]
+            nodes = parse_text_or_config(text, group=derived_group)
+            return derived_group, nodes
+    raise ValueError("Слишком много редиректов")

@@ -9,6 +9,8 @@ import tempfile
 import urllib.request
 from zipfile import ZipFile, ZIP_DEFLATED
 
+if len(sys.argv) != 3:
+    raise SystemExit("Usage: python packaging/portable.py <cache_dir> <skathi_release_dir>")
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = Path(sys.argv[1]).resolve()
 LOCK = json.loads(Path(__file__).with_name("portable.lock.json").read_text())
@@ -21,7 +23,8 @@ def fetch(name, spec):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         if "url" in spec:
-            urllib.request.urlretrieve(spec["url"], path)
+            with urllib.request.urlopen(spec["url"], timeout=60) as resp, path.open("wb") as out:
+                shutil.copyfileobj(resp, out)
         else:
             subprocess.run([sys.executable, "-m", "pip", "download", "--no-deps",
                             "--platform", "win_amd64", "--python-version", "3.14",
@@ -43,6 +46,7 @@ def assemble(root):
     for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md",
                  "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
                  "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
+                 "core/updates.py", "skathi/sk.config.json",
                  "packaging/portable.lock.json", "web/voices/sources.json",
                  "web/fonts/pressstart2p-OFL.txt", "web/fonts/russoone-OFL.txt"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)

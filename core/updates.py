@@ -1,0 +1,107 @@
+"""Check GitHub Releases for newer Ga4iVPN versions (read-only, never auto-executes)."""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import requests
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
+FALLBACK_VERSION = "2.2.0"
+
+GITHUB_REPO = "Ga4iGnida/Ga4iVPN"
+REPO_WEB_PREFIX = f"https://github.com/{GITHUB_REPO}/"
+DOWNLOAD_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"
+RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+
+def get_current_version() -> str:
+    try:
+        if SK_CONFIG.is_file():
+            ver = str(json.loads(SK_CONFIG.read_text(encoding="utf-8")).get("version") or "").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return FALLBACK_VERSION
+
+
+def parse_version(tag: str) -> tuple[int, ...]:
+    cleaned = tag.strip().lstrip("vV")
+    nums = re.findall(r"\d+", cleaned.split("-", 1)[0])
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def check_for_update(current: str | None = None, timeout: float = 8.0) -> dict[str, Any]:
+    cur = (current or get_current_version()).strip()
+    try:
+        with requests.get(
+            RELEASE_API_URL,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"Ga4iVPN/{cur}",
+            },
+            timeout=timeout,
+        ) as resp:
+            if resp.status_code == 404:
+                return {
+                    "ok": True,
+                    "current": cur,
+                    "latest": cur,
+                    "available": False,
+                    "url": f"{REPO_WEB_PREFIX}releases",
+                    "message": "Релизы на GitHub ещё не опубликованы",
+                }
+            if resp.status_code == 403:
+                return {"ok": False, "current": cur, "error": "Превышен лимит запросов к GitHub API"}
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        return {"ok": False, "current": cur, "error": f"Не удалось проверить обновления: {exc}"}
+
+    if not isinstance(data, dict):
+        return {"ok": False, "current": cur, "error": "Некорректный ответ GitHub API"}
+
+    tag = str(data.get("tag_name") or "").strip()
+    latest = tag.lstrip("vV") or cur
+    available = parse_version(tag) > parse_version(cur)
+    html_url = str(data.get("html_url") or "").strip()
+    if not html_url.startswith(REPO_WEB_PREFIX):
+        html_url = f"{REPO_WEB_PREFIX}releases"
+
+    asset_name = ""
+    asset_url = ""
+    asset_size = 0
+    sha256_url = ""
+    for asset in data.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        if not url.startswith(DOWNLOAD_PREFIX):
+            continue
+        low = name.lower()
+        if low.endswith(".sha256"):
+            sha256_url = url
+        elif low.endswith("win-x64.zip") or (not asset_url and low.endswith(".zip")):
+            asset_name = name
+            asset_url = url
+            asset_size = int(asset.get("size") or 0)
+
+    body = str(data.get("body") or "").strip()
+    return {
+        "ok": True,
+        "current": cur,
+        "latest": latest,
+        "available": available,
+        "url": html_url,
+        "asset_name": asset_name,
+        "asset_url": asset_url,
+        "asset_size": asset_size,
+        "sha256_url": sha256_url,
+        "published_at": str(data.get("published_at") or ""),
+        "notes": body[:400],
+    }

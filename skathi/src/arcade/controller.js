@@ -145,6 +145,7 @@ async function connectByProfile() {
   const modeIdx = linked ? fighter : 0;
   const mode = BALANCER_MODES[modeIdx];
   pending = "Подключение…";
+  if ($("hero")) renderHero();
   try {
     // Only the daemon sees the fresh probe results.
     const res = await host.set_balancer_mode(mode, true, true);
@@ -158,6 +159,7 @@ async function connectByProfile() {
     toast("Ошибка связи с ядром", true);
   } finally {
     pending = "";
+    if ($("hero")) renderHero();
   }
 }
 
@@ -178,6 +180,15 @@ let STATE = {
 
 let _probeTimer = null;
 let _probeStart = 0;
+let _toastTimer = null;
+
+function setProbeButtonsDisabled(disabled) {
+  ["quick", "checkFiveBtn", "probeAllBtn"].forEach(id => {
+    const el = $(id);
+    if (el) el.disabled = disabled;
+  });
+  document.querySelectorAll?.('button[data-act="probe"]')?.forEach(b => { b.disabled = disabled; });
+}
 
 function showProbeBar(label) {
   const bar = document.getElementById("probeProgress");
@@ -186,7 +197,7 @@ function showProbeBar(label) {
   bar.classList.remove("hidden");
   _probeStart = Date.now();
   clearInterval(_probeTimer);
-  $("quick").disabled = $("checkFiveBtn").disabled = true;
+  setProbeButtonsDisabled(true);
   _probeTimer = setInterval(() => {
     const sec = ((Date.now() - _probeStart) / 1000).toFixed(1);
     document.getElementById("probeProgressTime").textContent = `${sec} с`;
@@ -196,6 +207,7 @@ function showProbeBar(label) {
 function hideProbeBar() {
   clearInterval(_probeTimer);
   _probeTimer = null;
+  setProbeButtonsDisabled(false);
   renderHero();
   document.getElementById("probeProgress").classList.add("hidden");
 }
@@ -205,8 +217,8 @@ function toast(msg, isErr = false) {
   el.textContent = msg;
   el.classList.toggle("err", isErr);
   el.classList.remove("hidden");
-  clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
 }
 
 function linesToArr(txt) {
@@ -441,6 +453,7 @@ function renderNodes() {
 
   wrap.querySelectorAll(".happ-row").forEach(row => {
     row.tabIndex = 0;
+    row.setAttribute("role", "button");
     row.title = row.querySelector(".row-name").textContent + " · Подключиться";
     row.onkeydown = ev => { if (ev.target === row && ev.key === "Enter") row.click(); };
     row.oncontextmenu = ev => {
@@ -496,8 +509,8 @@ function showNodeMenu(id, x, y) {
   const engine = node.engine === "xray" ? "sing-box" : "xray";
   const menu = $("groupCtxMenu");
   menu.replaceChildren(element("div","ctx-title",node.name),
-    element("button","ctx-item","Сменить ядро на " + engine,{id:"changeEngine"}),
-    element("button","ctx-item danger","Удалить сервер",{id:"removeNode"}));
+    element("button","ctx-item","Сменить ядро на " + engine,{id:"changeEngine",role:"menuitem"}),
+    element("button","ctx-item danger","Удалить сервер",{id:"removeNode",role:"menuitem"}));
   positionMenu(menu, x, y);
   $("changeEngine").onclick = async () => {
     closeGroupMenu();
@@ -570,6 +583,45 @@ function renderAuto() {
   document.getElementById("pathSb").textContent = STATE.settings.sing_box_path || "";
   document.getElementById("pathXr").textContent = STATE.settings.xray_path || "";
   document.getElementById("pathTun").textContent = STATE.settings.tun_interface || "";
+  if ($("appVersion")) $("appVersion").textContent = STATE.version || "—";
+}
+
+let lastUpdateUrl = "";
+async function checkUpdate(silent = false) {
+  const btn = $("checkUpdateBtn");
+  const statusEl = $("updateStatus");
+  const copyBtn = $("copyUpdateUrlBtn");
+  if (btn) btn.disabled = true;
+  if (!silent && statusEl) statusEl.textContent = "Проверяю GitHub Releases…";
+  try {
+    const res = await host.check_update();
+    if (!res?.ok) {
+      if (!silent) {
+        if (statusEl) statusEl.textContent = res?.error || "Ошибка проверки";
+        toast(res?.error || "Не удалось проверить обновления", true);
+      }
+      return;
+    }
+    if (res.current && $("appVersion")) $("appVersion").textContent = res.current;
+    if (res.available) {
+      lastUpdateUrl = res.url || "";
+      if (statusEl) statusEl.textContent = `Доступна ${res.latest} (проверьте SHA-256)`;
+      if (copyBtn) copyBtn.classList.toggle("hidden", !lastUpdateUrl);
+      toast(`Доступно обновление Ga4iVPN ${res.latest}`);
+    } else {
+      lastUpdateUrl = "";
+      if (copyBtn) copyBtn.classList.add("hidden");
+      if (statusEl) statusEl.textContent = res.message || `Актуальная (${res.current})`;
+      if (!silent) toast(`Установлена актуальная версия ${res.current}`);
+    }
+  } catch {
+    if (!silent) {
+      if (statusEl) statusEl.textContent = "Ошибка связи с ядром";
+      toast("Не удалось проверить обновления", true);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function renderLogs(lines) {
@@ -677,7 +729,7 @@ function openGroupMenu(x, y, groupName) {
     : (curSort === "desc" ? "✕ Сбросить сортировку" : "↑ Сортировать по пингу");
 
   const item = (action, text) => element("button", "ctx-item" + (action === "delete" ? " danger" : ""),
-    text, {"data-gact":action});
+    text, {"data-gact":action,role:"menuitem"});
   menu.replaceChildren(element("div","ctx-title",groupName + " (" + groupNodes.length + ")"),
     item("ping","Замерить пинг группы"), item("fastest","Подключить самый быстрый"),
     item("sort",sortLabel), item("toggle",isCollapsed ? "▸ Развернуть группу" : "▾ Свернуть группу"),
@@ -768,7 +820,9 @@ async function init() {
   $("quick").onclick = connectByProfile;
   document.addEventListener("keydown", e => {
     if (!$("renameModal").classList.contains("hidden")) return;
-    if (e.key === "F2" || e.key === "F3") {
+    const tag = document.activeElement?.tagName;
+    const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (!inField && (e.key === "F2" || e.key === "F3")) {
       e.preventDefault();
       if (!e.repeat) $(e.key === "F2" ? "fighter" : "sound").click();
       return;
@@ -881,22 +935,30 @@ async function init() {
 
   document.getElementById("refreshSubsBtn").onclick = async () => {
     const res = await host.refresh_subs();
-    if (!res.ok) return toast(res.error, true);
+    if (!res.ok) return toast(res.error || "Ошибка обновления подписок", true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
     renderNodes();
     renderSubs();
-    toast(`Подписки обновлены (+${res.added})`);
+    if (res.errors?.length) {
+      toast(`Обновлено (+${res.added}), с ошибками: ${res.errors.length} (${res.errors[0]})`, true);
+    } else {
+      toast(`Подписки обновлены (+${res.added})`);
+    }
   };
 
   document.getElementById("pickExeBtn").onclick = async () => {
     const res = await host.pick_exe_file();
     if (res.ok && res.path) {
       const box = document.getElementById("stProcPaths");
-      box.value = (box.value.trim() ? box.value.trim() + "\n" : "") + res.path;
+      const paths = linesToArr(box.value);
+      if (!paths.some(p => p.toLowerCase() === res.path.toLowerCase())) {
+        box.value = [...paths, res.path].join("\n");
+      }
       const pbox = document.getElementById("stProcs");
-      if (res.name && !pbox.value.includes(res.name)) {
-        pbox.value = (pbox.value.trim() ? pbox.value.trim() + "\n" : "") + res.name;
+      const procs = linesToArr(pbox.value);
+      if (res.name && !procs.some(p => p.toLowerCase() === res.name.toLowerCase())) {
+        pbox.value = [...procs, res.name].join("\n");
       }
     }
   };
@@ -925,18 +987,22 @@ async function init() {
   };
 
   document.getElementById("saveAutoBtn").onclick = async () => {
+    const clamp = (val, lo, hi, fallback) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+    };
     const req = [...document.querySelectorAll("#reqSvcChips .chip.active")].map(c => c.dataset.sid);
     const res = await host.save_settings({
       auto_switch: {
         enabled: document.getElementById("asEnabled").checked,
         mode: BALANCER_MODES[linked ? fighter : 0],
         perf_check: document.getElementById("asPerfCheck").checked,
-        min_speed_mbps: Math.max(0, Number(document.getElementById("asMinSpeed").value) || 0),
-        max_jitter_ms: Number(document.getElementById("asMaxJitter").value) || 250,
-        interval_sec: Number(document.getElementById("asInterval").value) || 45,
-        max_avg_ping_ms: Number(document.getElementById("asMaxPing").value) || 450,
-        fail_threshold: Number(document.getElementById("asFailCount").value) || 2,
-        cooldown_sec: Number(document.getElementById("asCooldown").value) || 150,
+        min_speed_mbps: clamp(document.getElementById("asMinSpeed").value, 0, 1000, 0.5),
+        max_jitter_ms: Math.round(clamp(document.getElementById("asMaxJitter").value, 20, 2000, 250)),
+        interval_sec: Math.round(clamp(document.getElementById("asInterval").value, 15, 600, 45)),
+        max_avg_ping_ms: Math.round(clamp(document.getElementById("asMaxPing").value, 80, 5000, 450)),
+        fail_threshold: Math.round(clamp(document.getElementById("asFailCount").value, 1, 10, 2)),
+        cooldown_sec: Math.round(clamp(document.getElementById("asCooldown").value, 0, 1800, 150)),
         allow_cross_engine: document.getElementById("asCrossEngine").checked,
         require_services: req,
       },
@@ -950,6 +1016,17 @@ async function init() {
     const res = await host.run_balancer(true);
     if (!res.ok) return toast(res.error || "Не удалось запустить балансер", true);
     toast("Балансер запущен в фоне — можно спокойно сворачивать");
+  };
+
+  if ($("checkUpdateBtn")) $("checkUpdateBtn").onclick = () => checkUpdate(false);
+  if ($("copyUpdateUrlBtn")) $("copyUpdateUrlBtn").onclick = async () => {
+    if (!lastUpdateUrl) return;
+    try {
+      await navigator.clipboard.writeText(lastUpdateUrl);
+      toast("Ссылка на релиз скопирована");
+    } catch {
+      toast(lastUpdateUrl);
+    }
   };
 
   document.getElementById("refreshLogsBtn").onclick = refreshLogs;
@@ -1009,6 +1086,7 @@ async function init() {
     renderSubs();
     renderAuto();
     renderLogs(boot.logs);
+    void checkUpdate(true);
   }
 
   return setInterval(pollStatus, 3000);

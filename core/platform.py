@@ -30,7 +30,7 @@ def stop_orphan(old_pid: int) -> None:
         # A recorded PID may now belong to an unrelated process.
         # Check the image and act on the same handle to avoid PID reuse.
         from ctypes import wintypes as wt
-        kernel = ctypes.WinDLL("kernel32")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.restype = wt.HANDLE
         handle = wt.HANDLE(kernel.OpenProcess(0x1000 | 0x0001, False, wt.DWORD(old_pid)))
         if handle:
@@ -38,10 +38,45 @@ def stop_orphan(old_pid: int) -> None:
                 image = ctypes.create_unicode_buffer(32768)
                 size = wt.DWORD(len(image))
                 if kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
-                    if Path(image.value) in (DEPS_DIR / "sing-box.exe", DEPS_DIR / "xray.exe"):
+                    actual = Path(image.value).resolve()
+                    allowed = {(DEPS_DIR / "sing-box.exe").resolve(), (DEPS_DIR / "xray.exe").resolve()}
+                    if actual in allowed:
                         kernel.TerminateProcess(handle, 1)
             finally:
                 kernel.CloseHandle(handle)
+
+
+def harden_data_dir(path: Path) -> None:
+    """Restrict Windows data/ ACL to SYSTEM, Administrators, and current user."""
+    if os.name != "nt" or not path.exists():
+        return
+    try:
+        raw = subprocess.check_output(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            text=True,
+            timeout=4,
+            creationflags=CREATION_NO_WINDOW,
+        ).strip()
+        parts = [p.strip().strip('"') for p in raw.split(",")]
+        if len(parts) < 2 or not parts[1].startswith("S-1-"):
+            return
+        sid = parts[1]
+        subprocess.run(
+            [
+                "icacls",
+                str(path),
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                f"*{sid}:(OI)(CI)F",
+            ],
+            capture_output=True,
+            timeout=6,
+            creationflags=CREATION_NO_WINDOW,
+        )
+    except Exception:
+        return
 
 
 def detect_interface() -> dict[str, str]:
@@ -50,13 +85,13 @@ def detect_interface() -> dict[str, str]:
     if os.name != "nt":
         return fallback
     ps = r"""
-$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric
+$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object { $_.RouteMetric + $_.InterfaceMetric }
 $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
 $out = @()
 foreach ($r in $routes) {
   $ip = ($ips | Where-Object { $_.InterfaceIndex -eq $r.InterfaceIndex } | Select-Object -First 1).IPAddress
   if ($ip) {
-    $out += [PSCustomObject]@{ alias=$r.InterfaceAlias; ip=$ip; gateway=$r.NextHop; metric=$r.RouteMetric }
+    $out += [PSCustomObject]@{ alias=$r.InterfaceAlias; ip=$ip; gateway=$r.NextHop; metric=($r.RouteMetric + $r.InterfaceMetric) }
   }
 }
 $out | ConvertTo-Json -Compress

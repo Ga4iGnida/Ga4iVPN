@@ -4,7 +4,7 @@ import { app, appFiles, appTray, appWindow } from "skathi:app";
 import { dlopen } from "skathi:ffi";
 import Arcade from "./arcade/Arcade.vue";
 import { mount } from "./arcade/controller.js";
-import { playVoice } from "./voice";
+import { disposeVoice, playVoice } from "./voice";
 
 const DAEMON_URL = "http://127.0.0.1:17777";
 const kernel = dlopen("kernel", {
@@ -24,6 +24,7 @@ let trayIcons: { on?: string; off?: string; down?: string } = {};
 let lastTrayKey = "";
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let unsubClose: (() => void) | null = null;
+let unmounted = false;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -156,6 +157,7 @@ const host = {
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
   save_split_tun: (data: Record<string,unknown>) => daemonCall("POST", "/api/split-tun", data, 20000),
   save_settings: (data: Record<string,unknown>) => daemonCall("POST", "/api/settings", data, 5000),
+  check_update: () => daemonCall("GET", "/api/update", undefined, 12000),
   async get_logs() {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];
@@ -183,13 +185,18 @@ onMounted(async () => {
   appWindow.addEventListener("close-requested", onCloseRequested);
   unsubClose = () => appWindow.removeEventListener("close-requested", onCloseRequested);
   await loadTrayIcons();
+  if (unmounted) return;
   renderTray(false, false, "");
-  pollTimer = await mount(host);
+  const timer = await mount(host);
+  if (unmounted) clearInterval(timer);
+  else pollTimer = timer;
 });
 
 onUnmounted(() => {
+  unmounted = true;
   unsubClose?.();
   if (pollTimer) clearInterval(pollTimer);
+  disposeVoice();
 });
 </script>
 

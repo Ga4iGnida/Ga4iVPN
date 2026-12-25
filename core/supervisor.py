@@ -8,12 +8,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-import requests
-
 from .builders import build_singbox_config, build_xray_config, write_runtime_json
-from .netprobe import detect_physical_interface, probe_nodes
+from .netprobe import detect_physical_interface
 from .platform import CREATION_NO_WINDOW, is_admin, stop_orphan
-from .store import DATA_DIR, LOGS_DIR, Store
+from .store import DATA_DIR, LOGS_DIR, Store, rotate_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CORE_PID_FILE = DATA_DIR / "core.pid"
@@ -74,6 +72,7 @@ class Supervisor:
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            rotate_log(self.log_file, max_bytes=1_000_000, backups=2)
             with self.log_file.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except Exception:
@@ -149,12 +148,13 @@ class Supervisor:
             return False, str(exc)
 
     def _clash_switch(self, tag: str) -> bool:
+        from .rpc import _SESSION
         settings = self.store.get_settings()
         listen = settings.get("clash_api_listen", "127.0.0.1:9091")
         secret = settings.get("clash_api_secret", "")
         headers = {"Authorization": f"Bearer {secret}"} if secret else {}
         try:
-            r = requests.put(
+            r = _SESSION.put(
                 f"http://{listen}/proxies/Imported",
                 json={"name": tag},
                 headers=headers,
@@ -202,13 +202,6 @@ class Supervisor:
                     self._emit_status()
                     return {"ok": True, "hot": True, "status": self.get_status()}
 
-            # Need cold start / engine switch — ensure previous wintun adapter is fully released
-            prev_engine = self.active_engine
-            was_running = self.is_running()
-            self.stop(silent=True)
-            if was_running:
-                time.sleep(0.9 if prev_engine != engine else 0.4)
-
             if tun_mode and not is_admin():
                 self.last_status_msg = "НУЖНЫ ПРАВА АДМИНА ДЛЯ TUN ♂"
                 self._log("Cannot raise TUN without Administrator rights.")
@@ -223,6 +216,7 @@ class Supervisor:
             phys = detect_physical_interface()
             env = os.environ.copy()
 
+            # Build and validate BEFORE stopping an existing working VPN connection.
             if engine == "sing-box":
                 cfg, tag_map = build_singbox_config(
                     nodes,
@@ -237,7 +231,6 @@ class Supervisor:
                 if not ok:
                     self._log(f"sing-box config check failed: {err}")
                     return {"ok": False, "error": f"Ошибка конфига sing-box: {err}"}
-                self.sb_tag_map = tag_map
                 cmd = [settings["sing_box_path"], "run", "-c", str(cfg_path)]
             else:
                 cfg = build_xray_config(
@@ -253,47 +246,38 @@ class Supervisor:
                 if not ok:
                     self._log(f"xray config check failed: {err}")
                     return {"ok": False, "error": f"Ошибка конфига xray: {err}"}
-                self.sb_tag_map = {}
+                tag_map = {}
                 env["XRAY_LOCATION_ASSET"] = str(Path(settings["geoip_dat_path"]).parent)
                 cmd = [settings["xray_path"], "run", "-c", str(cfg_path)]
 
-            self.core_log_file.write_text("", encoding="utf-8")
-            try:
-                with self.core_log_file.open("a", encoding="utf-8") as log_fh:
-                    self.proc = subprocess.Popen(
-                        cmd,
-                        stdout=log_fh,
-                        stderr=log_fh,
-                        env=env,
-                        creationflags=CREATION_NO_WINDOW,
-                    )
-                try:
-                    CORE_PID_FILE.write_text(str(self.proc.pid), encoding="utf-8")
-                except Exception:
-                    pass
-            except Exception as exc:
-                self._log(f"Failed to start {engine}: {exc}")
-                return {"ok": False, "error": str(exc)}
+            # Need cold start / engine switch — ensure previous wintun adapter is fully released
+            prev_engine = self.active_engine
+            was_running = self.is_running()
+            self.stop(silent=True)
+            if was_running:
+                time.sleep(0.9 if prev_engine != engine else 0.4)
+            self.sb_tag_map = tag_map
 
-            time.sleep(0.9)
-            if self.proc.poll() is not None:
-                code = self.proc.returncode
-                self.proc = None
-                try:
-                    CORE_PID_FILE.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                self.last_status_msg = "JABRONI CRASH ♂"
-                self._emit_status()
-                raw_err = ""
-                try:
-                    raw_err = self.core_log_file.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    pass
-                clean_lines = [ANSI_RE.sub("", ln).strip() for ln in raw_err.splitlines() if ln.strip()]
-                tail = " | ".join(clean_lines[-5:])[-300:] or "см. data/logs/core.log"
-                self._log(f"{engine} exited immediately (code {code}): {tail}")
-                return {"ok": False, "error": f"{engine} завершился (код {code}): {tail}"}
+            res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+            if not res["ok"] and engine == "sing-box" and "rule-set" in res.get("raw_err", "").lower():
+                # Fallback when GitHub rule-sets cannot be fetched on startup (keep local rules active).
+                self._log("Remote rule-set download failed; retrying sing-box with local split-tun rules only.")
+                cfg, tag_map = build_singbox_config(
+                    nodes,
+                    node["id"],
+                    split,
+                    settings,
+                    tun_mode=tun_mode,
+                    use_remote_rulesets=False,
+                )
+                cfg_path = write_runtime_json("active_singbox.json", cfg)
+                ok, err = self.validate_config("sing-box", cfg_path)
+                if ok:
+                    self.sb_tag_map = tag_map
+                    res = self._spawn_core(engine, [settings["sing_box_path"], "run", "-c", str(cfg_path)], env, tun_mode=tun_mode)
+
+            if not res["ok"]:
+                return {"ok": False, "error": res["error"]}
 
             self.active_engine = engine
             self.active_node_id = node["id"]
@@ -306,6 +290,64 @@ class Supervisor:
             self._ensure_watchdog()
             self._emit_status()
             return {"ok": True, "hot": False, "status": self.get_status()}
+
+    def _spawn_core(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool) -> dict[str, Any]:
+        try:
+            self.core_log_file.write_text("", encoding="utf-8")
+            with self.core_log_file.open("a", encoding="utf-8") as log_fh:
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    env=env,
+                    creationflags=CREATION_NO_WINDOW,
+                )
+            CORE_PID_FILE.write_text(str(self.proc.pid), encoding="utf-8")
+        except Exception as exc:
+            self._log(f"Failed to start {engine}: {exc}")
+            return {"ok": False, "error": str(exc), "raw_err": str(exc)}
+
+        # Wait long enough to catch early startup failures (e.g., rule-set download timeout).
+        deadline = time.monotonic() + (12.0 if engine == "sing-box" and tun_mode else 2.5)
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                break
+            if engine == "sing-box" and self._clash_ready():
+                return {"ok": True}
+            time.sleep(0.25)
+
+        if self.proc.poll() is None:
+            return {"ok": True}
+
+        code = self.proc.returncode
+        self.proc = None
+        try:
+            CORE_PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.last_status_msg = "JABRONI CRASH ♂"
+        self._emit_status()
+        raw_err = ""
+        try:
+            raw_err = self.core_log_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            pass
+        clean_lines = [ANSI_RE.sub("", ln).strip() for ln in raw_err.splitlines() if ln.strip()]
+        tail = " | ".join(clean_lines[-5:])[-300:] or "см. data/logs/core.log"
+        self._log(f"{engine} exited immediately (code {code}): {tail}")
+        return {"ok": False, "error": f"{engine} завершился (код {code}): {tail}", "raw_err": raw_err}
+
+    def _clash_ready(self) -> bool:
+        from .rpc import _SESSION
+        settings = self.store.get_settings()
+        listen = settings.get("clash_api_listen", "127.0.0.1:9091")
+        secret = settings.get("clash_api_secret", "")
+        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+        try:
+            r = _SESSION.get(f"http://{listen}/version", headers=headers, timeout=0.4)
+            return r.status_code == 200
+        except Exception:
+            return False
 
     def stop(self, *, silent: bool = False) -> dict[str, Any]:
         with self.lock:
@@ -335,34 +377,12 @@ class Supervisor:
             return {"ok": True, "status": self.get_status()}
 
     def reload_active(self) -> dict[str, Any]:
-        if not self.is_running():
-            return {"ok": True, "reloaded": False}
-        nid = self.active_node_id
-        self.stop(silent=True)
-        return self.start(nid)
-
-    def probe_single(self, node_id: str, full_services: bool = True) -> dict[str, Any]:
-        nodes = self.store.get_nodes()
-        node = next((n for n in nodes if n["id"] == node_id), None)
-        if not node:
-            return {"ok": False, "error": "Нода не найдена"}
-        res = probe_nodes([node], self.store.get_settings(), full_services=full_services)
-        self.last_probe_map.update(res)
-        self._save_state(connected=self.is_running(), node_id=self.active_node_id, engine=self.active_engine)
-        self._emit_status()
-        return {"ok": True, "probe": res.get(node_id, {})}
-
-    def probe_all(self, full_services: bool = False) -> dict[str, Any]:
-        nodes = self.store.get_nodes()
-        if not nodes:
-            return {"ok": True, "probes": {}}
-        self._log(f"Probing {len(nodes)} nodes (full_services={full_services}, direct real-IP)...")
-        res = probe_nodes(nodes, self.store.get_settings(), full_services=full_services)
-        self.last_probe_map.update(res)
-        self._save_state(connected=self.is_running(), node_id=self.active_node_id, engine=self.active_engine)
-        self._log("Probe finished.")
-        self._emit_status()
-        return {"ok": True, "probes": self.last_probe_map}
+        with self.lock:
+            if not self.is_running():
+                return {"ok": True, "reloaded": False}
+            nid = self.active_node_id
+            self.stop(silent=True)
+            return self.start(nid)
 
     def _save_state(self, *, connected: bool, node_id: str | None, engine: str | None) -> None:
         st = self.store.get_state()
@@ -429,19 +449,13 @@ class Supervisor:
             return {"ok": True, "status": self.get_status(), "settings": self.store.get_settings()["auto_switch"]}
 
     def _run_probe(self, node_ids: list[str] | None, *, full_services: bool, perf_check: bool) -> dict[str, dict[str, Any]]:
-        if self.external_probe_fn:
-            try:
-                res = self.external_probe_fn(node_ids, full_services, perf_check)
-            except TypeError:
-                res = self.external_probe_fn(node_ids, full_services)
-            return res.get("results") or {}
-        nodes = self.store.get_nodes()
-        if node_ids:
-            want = set(node_ids)
-            nodes = [n for n in nodes if n["id"] in want]
-        res = probe_nodes(nodes, self.store.get_settings(), full_services=full_services, perf_check=perf_check)
-        self.last_probe_map.update(res)
-        return res
+        if not self.external_probe_fn:
+            return {}
+        try:
+            res = self.external_probe_fn(node_ids, full_services, perf_check)
+        except TypeError:
+            res = self.external_probe_fn(node_ids, full_services)
+        return res.get("results") or {}
 
     def _is_degraded(self, p: dict[str, Any], auto: dict[str, Any]) -> tuple[bool, str]:
         ms = p.get("http204_ms")
@@ -539,12 +553,12 @@ class Supervisor:
                 self._emit_status()
                 return
             self._balancer_state = "checking"
+            deep = self._consecutive_fails > 0 or time.monotonic() - self._last_deep_ts >= 300
             self._emit_status()
 
         # Never hold the supervisor lock during network I/O.
         if nid and not force:
             # Recheck a failed deep sample on the next tick to respect fail_threshold.
-            deep = self._consecutive_fails > 0 or time.monotonic() - self._last_deep_ts >= 300
             current = self._run_probe([nid], full_services=deep, perf_check=deep and perf).get(nid, {})
             policy = auto if deep else {**auto, "mode": "fastest"}
             bad, reason = self._is_degraded(current, policy)
@@ -574,13 +588,15 @@ class Supervisor:
         eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
         if mode == "services" or perf:
             measured = {}
+            target_count = 3 if mode == "rotate" else 1
             for offset in range(0, len(eligible), 3):
                 with self.lock:
                     if generation != self._generation:
                         return
                 batch = [n["id"] for n in eligible[offset:offset + 3]]
                 measured.update(self._run_probe(batch, full_services=mode == "services", perf_check=perf))
-                if any(key != nid and not self._is_degraded(p, auto)[0] for key, p in measured.items()):
+                good_ids = [key for key, p in measured.items() if not self._is_degraded(p, auto)[0]]
+                if len(good_ids) >= target_count and (mode == "rotate" or any(key != nid for key in good_ids)):
                     break
             results = measured
         best = self._pick_candidate(scan, results, auto, nid)

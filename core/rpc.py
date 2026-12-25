@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import secrets
+import threading
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import requests
@@ -19,17 +23,59 @@ TOKEN_FILE = DATA_DIR / "api_token.txt"
 
 _SESSION = requests.Session()
 _SESSION.trust_env = False
+_TOKEN_LOCK = threading.Lock()
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 
 
 def get_or_create_token() -> str:
-    ensure_dirs()
-    if TOKEN_FILE.exists():
-        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
-        if tok:
-            return tok
-    tok = secrets.token_hex(24)
-    TOKEN_FILE.write_text(tok, encoding="utf-8")
-    return tok
+    with _TOKEN_LOCK:
+        ensure_dirs()
+        if TOKEN_FILE.exists():
+            tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+        tok = secrets.token_hex(24)
+        tmp = TOKEN_FILE.with_name(f".{TOKEN_FILE.name}.{os.getpid()}.tmp")
+        tmp.write_text(tok, encoding="utf-8")
+        os.replace(tmp, TOKEN_FILE)
+        return tok
+
+
+def auth_ok(header: str | None, token: str) -> bool:
+    if not header or not token:
+        return False
+    return hmac.compare_digest(header, f"Bearer {token}")
+
+
+def send_json(handler: BaseHTTPRequestHandler, code: int, payload: dict[str, Any]) -> None:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        handler.send_response(code)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+        return
+
+
+def read_json_body(handler: BaseHTTPRequestHandler, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
+    raw_len = handler.headers.get("Content-Length", "0")
+    try:
+        ln = int(raw_len or "0")
+    except ValueError as exc:
+        raise ValueError("Некорректный Content-Length") from exc
+    if ln < 0 or ln > max_bytes:
+        raise ValueError("Слишком большой запрос")
+    if ln == 0:
+        return {}
+    try:
+        data = json.loads(handler.rfile.read(ln).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Некорректный JSON") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Ожидался JSON-объект")
+    return data
 
 
 def sanitize_node(n: dict[str, Any], probe: dict[str, Any] | None = None) -> dict[str, Any]:
