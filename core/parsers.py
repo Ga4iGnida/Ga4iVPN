@@ -27,10 +27,6 @@ _SB_FORBIDDEN_FIELDS = {"bind_interface", "detour", "routing_mark", "inet4_bind_
 _XR_FORBIDDEN_FIELDS = {"sendThrough", "proxySettings"}
 
 
-def _cred_tag(*parts: Any) -> str:
-    return hashlib.sha1("|".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()[:6]
-
-
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
@@ -226,7 +222,7 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
     }
 
     engine = "xray" if has_pq else "sing-box"
-    extra = f"{net_type}|{security}|{q.get('path','')}|{q.get('sid','')}|{q.get('spx','')}|{_cred_tag(uuid, sni, flow, q.get('pbk',''), q.get('pqv',''))}"
+    extra = f"{net_type}|{security}|{q.get('path','')}|{q.get('sid','')}|{q.get('spx','')}"
     return {
         "id": make_node_id(group, name, host, port, "vless", extra),
         "name": name,
@@ -310,7 +306,7 @@ def _parse_vmess(uri: str, group: str) -> dict[str, Any]:
         "streamSettings": xr_stream,
     }
     return {
-        "id": make_node_id(group, name, host, port, "vmess", f"{net}|{path}|{_cred_tag(uuid, sni, scy)}"),
+        "id": make_node_id(group, name, host, port, "vmess", f"{net}|{path}"),
         "name": name,
         "group": group,
         "protocol": "vmess",
@@ -381,7 +377,7 @@ def _parse_trojan(uri: str, group: str) -> dict[str, Any]:
         "streamSettings": xr_stream,
     }
     return {
-        "id": make_node_id(group, name, host, port, "trojan", f"{net}|{q.get('serviceName','')}|{_cred_tag(password, sni)}"),
+        "id": make_node_id(group, name, host, port, "trojan", f"{net}|{q.get('serviceName','')}"),
         "name": name,
         "group": group,
         "protocol": "trojan",
@@ -427,7 +423,7 @@ def _parse_tuic(uri: str, group: str) -> dict[str, Any]:
         sb["tls"]["insecure"] = True
 
     return {
-        "id": make_node_id(group, name, host, port, "tuic", f"{sni}|{_cred_tag(uuid, password)}"),
+        "id": make_node_id(group, name, host, port, "tuic", f"{sni}"),
         "name": name,
         "group": group,
         "protocol": "tuic",
@@ -472,7 +468,7 @@ def _parse_hysteria2(uri: str, group: str) -> dict[str, Any]:
         sb["obfs"] = {"type": q["obfs"], "password": q.get("obfs-password", "")}
 
     return {
-        "id": make_node_id(group, name, host, port, "hysteria2", f"{sni}|{_cred_tag(password, q.get('obfs-password',''))}"),
+        "id": make_node_id(group, name, host, port, "hysteria2", sni),
         "name": name,
         "group": group,
         "protocol": "hysteria2",
@@ -517,7 +513,7 @@ def _parse_ss(uri: str, group: str) -> dict[str, Any]:
         "settings": {"address": host, "port": port, "method": method, "password": password},
     }
     return {
-        "id": make_node_id(group, name, host, port, "shadowsocks", f"{method}|{_cred_tag(password)}"),
+        "id": make_node_id(group, name, host, port, "shadowsocks", method),
         "name": name,
         "group": group,
         "protocol": "shadowsocks",

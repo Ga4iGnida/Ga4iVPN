@@ -60,7 +60,7 @@ def assemble(root):
     deps.mkdir()
     for name in ("Ga4iVPN.exe", "icu.skpk"):
         shutil.copyfile(release_dir / name, gui / name)
-    for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md",
+    for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md", "LICENSE",
                  "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
                  "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
                  "core/updates.py", "skathi/sk.config.json",

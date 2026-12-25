@@ -9,7 +9,7 @@ from pathlib import Path
 from .store import DEPS_DIR
 
 IGNORE_IFACE_RE = re.compile(
-    r"loopback|sing-?box|ga4ivpn|wintun|tailscale|radmin|zerotier|hamachi|vethernet|wsl|docker|(?<![a-z0-9])(tun|tap)(?![a-z0-9])",
+    r"loopback|sing-?box|ga4ivpn|wintun|tailscale|radmin|zerotier|hamachi|vethernet|wsl|docker|(?<![a-z])u?(tun|tap)(?![a-z])",
     re.I,
 )
 
