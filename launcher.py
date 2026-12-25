@@ -10,8 +10,18 @@ import time
 import os
 import urllib.request
 
-from core.platform import harden_data_dir
-from core.rpc import DAEMON_URL, api_request
+# Apply --data-dir / --user-sid BEFORE importing core.store so elevated UAC child shares the user's DATA_DIR.
+if "--data-dir" in sys.argv:
+    _idx = sys.argv.index("--data-dir")
+    if _idx + 1 < len(sys.argv) and sys.argv[_idx + 1].strip():
+        os.environ["GA4I_DATA_DIR"] = sys.argv[_idx + 1].strip()
+if "--user-sid" in sys.argv:
+    _idx = sys.argv.index("--user-sid")
+    if _idx + 1 < len(sys.argv) and sys.argv[_idx + 1].strip():
+        os.environ["GA4I_USER_SID"] = sys.argv[_idx + 1].strip()
+
+from core.platform import get_current_user_sid, harden_data_dir
+from core.rpc import DAEMON_URL, api_request, get_or_create_token
 from core.store import DATA_DIR, rotate_log
 
 ROOT = Path(__file__).resolve().parent
@@ -52,10 +62,12 @@ def find_gui(pid=None, visible=False):
 def launch(name, ready):
     log = LOGS / (name + "-startup.log")
     rotate_log(log, max_bytes=512_000, backups=1)
+    env = dict(os.environ, GA4I_DATA_DIR=str(DATA_DIR))
     with log.open("ab") as out:
         proc = subprocess.Popen(
             [sys.executable, "-u", str(ROOT / (name + ".py"))],
             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+            env=env,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     for _ in range(100):
@@ -100,7 +112,7 @@ def start_services():
         raise RuntimeError("Служба VPN не отвечает.")
 
 
-def request_services():
+def request_services(*, wait_for_autostart_daemon: bool = False):
     # Probe microservice never creates TUN, so keep it at user integrity level.
     started_probe = None
     if not health(17778, "ga4ivpn-probe"):
@@ -108,6 +120,13 @@ def request_services():
     if ctypes.windll.shell32.IsUserAnAdmin():
         start_services()
         return True
+    # When started via Windows autostart (--minimized), give the ONLOGON elevated task a few seconds
+    # to bring up daemon.py so the user gets zero UAC prompts on login.
+    if wait_for_autostart_daemon and not health(17777, "ga4ivpn-daemon"):
+        for _ in range(30):
+            if health(17777, "ga4ivpn-daemon"):
+                break
+            time.sleep(0.2)
     # An existing elevated daemon already has the required TUN rights.
     if health(17777, "ga4ivpn-daemon") and health(17778, "ga4ivpn-probe"):
         status = api_request(DAEMON_URL, "GET", "/api/status", timeout=4)
@@ -125,9 +144,13 @@ def request_services():
             ("dwHotKey", wt.DWORD), ("hIcon", wt.HANDLE), ("hProcess", wt.HANDLE),
         ]
 
+    elevated_args = [str(ROOT / "launcher.py"), "--services", "--data-dir", str(DATA_DIR)]
+    user_sid = get_current_user_sid()
+    if user_sid:
+        elevated_args.extend(["--user-sid", user_sid])
     info = ExecuteInfo(cbSize=ctypes.sizeof(ExecuteInfo), fMask=0x40, lpVerb="runas",
                        lpFile=sys.executable, lpDirectory=str(ROOT), nShow=0,
-                       lpParameters=subprocess.list2cmdline([str(ROOT / "launcher.py"), "--services"]))
+                       lpParameters=subprocess.list2cmdline(elevated_args))
     shell = ctypes.WinDLL("shell32", use_last_error=True)
     def cleanup_probe():
         if started_probe and started_probe.poll() is None:
@@ -216,7 +239,8 @@ if __name__ == "__main__":
     logging.basicConfig(filename=LOGS / "launcher.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(process)d %(message)s")
     try:
-        if sys.argv[1:] == ["--services"]:
+        if "--services" in sys.argv[1:]:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
             start_services()
         else:
             from core.store import verify_binaries
@@ -224,8 +248,10 @@ if __name__ == "__main__":
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             if not harden_data_dir(DATA_DIR):
                 raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
-            if request_services():
-                show_gui(minimized="--minimized" in sys.argv[1:])
+            get_or_create_token()
+            minimized = "--minimized" in sys.argv[1:]
+            if request_services(wait_for_autostart_daemon=minimized):
+                show_gui(minimized=minimized)
     except Exception as exc:
         logging.exception("Launch failed")
         ui.MessageBoxW(None, str(exc), "Ga4iVPN", 16)

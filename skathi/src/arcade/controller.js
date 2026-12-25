@@ -20,12 +20,62 @@ const fighters = [
 ];
 
 let fighter = 0, soundOn = true, linked = true, compactMode = false;
+let selectedMode = "fastest";
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
 let voiceQueue = Promise.resolve();
+let _confirmResolve = null;
+let _pollTick = 0;
 const reduced = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 
-function confirmAction(message) {
-  return typeof confirm === "function" ? confirm(message) : true;
+function confirmAction(message, okLabel = "Удалить") {
+  const modal = $("confirmModal");
+  if (!modal) return Promise.resolve(typeof confirm === "function" ? confirm(message) : true);
+  if (_confirmResolve) _confirmResolve(false);
+  $("confirmMessage").textContent = message;
+  $("confirmOkBtn").textContent = okLabel;
+  modal.classList.remove("hidden");
+  setTimeout(() => $("confirmCancelBtn")?.focus(), 20);
+  return new Promise(resolve => { _confirmResolve = resolve; });
+}
+
+function closeConfirmModal(result = false) {
+  $("confirmModal")?.classList.add("hidden");
+  const fn = _confirmResolve;
+  _confirmResolve = null;
+  if (fn) fn(result);
+}
+
+function activeMode() {
+  return linked ? BALANCER_MODES[fighter] : (selectedMode || BALANCER_MODES[0]);
+}
+
+function modeIndex(mode) {
+  const idx = BALANCER_MODES.indexOf(mode);
+  return idx >= 0 ? idx : 0;
+}
+
+function cleanText(msg) {
+  return compactMode ? String(msg || "").replace(/\s*♂/g, "") : String(msg || "");
+}
+
+function maskSubUrl(raw) {
+  try {
+    const u = new URL(raw);
+    const hasQuery = u.search && u.search.length > 1;
+    return `${u.origin}${u.pathname}${hasQuery ? "?•••" : ""}`;
+  } catch {
+    return raw;
+  }
+}
+
+function formatDuration(sinceUnix) {
+  if (!sinceUnix || sinceUnix <= 0) return "";
+  const sec = Math.max(0, Math.floor(Date.now() / 1000) - sinceUnix);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = n => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
 async function copyText(text) {
@@ -61,11 +111,13 @@ function applyCompact() {
   $("hero")?.classList.toggle("compact", compactMode);
   const el = $("compactMode");
   if (el) el.checked = compactMode;
+  const home = $("home");
+  if (home) home.textContent = compactMode ? "GA4iVPN" : "♂ GA4iVPN";
   if (compactMode) stopSpeech();
 }
 function syncBalancerMode(trigger = false) {
   if (!STATE.daemonUp) return;
-  const mode = BALANCER_MODES[linked ? fighter : 0];
+  const mode = activeMode();
   host.set_balancer_mode(mode, undefined, trigger)
     .then(res => { if (!res?.ok) toast(res?.error || "Не удалось сменить режим", true); })
     .catch(() => toast("Нет связи с ядром", true));
@@ -120,10 +172,13 @@ function connectionCue(previous, status) {
     speak(status.connected ? "connect" : "disconnect");
 }
 function updateProfile() {
-  const mode = fighters[linked ? fighter : 0];
-  $("profile").textContent = mode.label;
-  $("quick").title = mode.hint;
-  $("linkProfile").checked = linked;
+  const mode = activeMode();
+  const idx = modeIndex(mode);
+  const info = fighters[idx];
+  if ($("profile")) $("profile").textContent = info.label;
+  if ($("quick")) $("quick").title = info.hint;
+  if ($("linkProfile")) $("linkProfile").checked = linked;
+  if ($("asMode")) $("asMode").value = mode;
 }
 function chooseFighter(next, announce = true) {
   fighter = next % fighters.length;
@@ -177,8 +232,8 @@ async function initArcade() {
 
 async function connectByProfile() {
   if (pending || !STATE.daemonUp) return;
-  const modeIdx = linked ? fighter : 0;
-  const mode = BALANCER_MODES[modeIdx];
+  const mode = activeMode();
+  const modeIdx = modeIndex(mode);
   pending = "Подключение…";
   if ($("hero")) renderHero();
   try {
@@ -248,13 +303,30 @@ function hideProbeBar() {
   document.getElementById("probeProgress").classList.add("hidden");
 }
 
-function toast(msg, isErr = false) {
+function toast(msg, isErr = false, action = null) {
   const el = document.getElementById("toast");
-  el.textContent = msg;
+  const txtEl = document.getElementById("toastText");
+  const actEl = document.getElementById("toastAction");
+  const clean = cleanText(msg);
+  if (txtEl) txtEl.textContent = clean;
+  else el.textContent = clean;
+  if (actEl) {
+    if (action && action.label && typeof action.onClick === "function") {
+      actEl.textContent = action.label;
+      actEl.onclick = () => {
+        el.classList.add("hidden");
+        action.onClick();
+      };
+      actEl.classList.remove("hidden");
+    } else {
+      actEl.classList.add("hidden");
+      actEl.onclick = null;
+    }
+  }
   el.classList.toggle("err", isErr);
   el.classList.remove("hidden");
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
+  _toastTimer = setTimeout(() => el.classList.add("hidden"), action ? 8000 : (isErr ? 6500 : 4000));
 }
 
 function linesToArr(txt) {
@@ -307,7 +379,7 @@ function switchPanel(tab) {
   openTab = tab || "nodes";
   const list = openTab === "nodes";
   document.querySelector(".panel-top").hidden = list;
-  $("panelTitle").textContent = {import:"Импорт серверов",split:"Split-TUN",auto:"Автовыбор",logs:"Журнал"}[openTab] || "";
+  $("panelTitle").textContent = {import:"Импорт серверов",split:"Split-TUN",auto:"Настройки и автовыбор",logs:"Журнал"}[openTab] || "";
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + openTab));
   document.querySelectorAll("[data-open]").forEach(b => b.setAttribute("aria-expanded", String(b.dataset.open === openTab)));
   if (openTab === "import") $("importText").focus();
@@ -339,7 +411,13 @@ function renderHero() {
   $("activeProtoBadge").textContent = empty ? "" : (selected?.protocol || st.node_protocol || "").toUpperCase();
   const probe = selected && selected.id !== st.node_id ? selected.probe : st.active_probe;
   const ms = probe?.http204_ms ?? selected?.probe?.http204_ms;
-  $("currentPing").textContent = typeof ms === "number" ? ms + " мс" : "— мс";
+  const stab24 = probe?.stability?.success_rate_24h;
+  const stab24n = probe?.stability?.samples_24h || 0;
+  $("currentPing").textContent = typeof ms === "number"
+    ? (typeof stab24 === "number" && stab24n >= 2 ? `${ms} мс · ${Math.round(stab24)}%` : `${ms} мс`)
+    : "— мс";
+  const upEl = $("sessionUptime");
+  if (upEl) upEl.textContent = online && st.connected_since ? formatDuration(st.connected_since) : "";
   const perfParts = [];
   if (typeof probe?.speed_mbps === "number") perfParts.push(probe.speed_mbps + " Mbps");
   if (typeof probe?.jitter_ms === "number") perfParts.push("jitter " + probe.jitter_ms + " мс");
@@ -407,8 +485,48 @@ function renderNodes() {
   $("expandAllBtn").textContent = STATE.collapsedGroups.size ? "Развернуть группы" : "Свернуть группы";
   renderHero();
   if (!filtered.length) {
-    wrap.replaceChildren(box("card", [element("span", "hint", STATE.nodes.length ?
-      "Совпадений нет. Измените запрос или очистите поиск." : "Список пуст. Добавьте сервер во вкладке «Импорт».")]));
+    if (STATE.nodes.length) {
+      wrap.replaceChildren(box("card", [element("span", "hint", "Совпадений нет. Измените запрос или очистите поиск.")]));
+      return;
+    }
+    const pasteBtn = element("button", "btn btn-gold", "Вставить из буфера и подключиться");
+    const openImpBtn = element("button", "btn", "Открыть вкладку «Импорт»");
+    pasteBtn.onclick = async () => {
+      if (typeof navigator?.clipboard?.readText !== "function") {
+        switchPanel("import");
+        return toast("Вставьте ссылку вручную во вкладке «Импорт»");
+      }
+      let clip = "";
+      try { clip = (await navigator.clipboard.readText() || "").trim(); } catch {}
+      if (!clip) {
+        switchPanel("import");
+        return toast("Буфер обмена пуст — вставьте ссылку подписки или ключ", true);
+      }
+      pasteBtn.disabled = true;
+      try {
+        const res = await host.import_input(clip, "");
+        if (!res.ok) {
+          switchPanel("import");
+          $("importText").value = clip;
+          return toast(res.error || "Не удалось распознать ссылку из буфера", true);
+        }
+        STATE.nodes = res.nodes;
+        STATE.subs = res.subs;
+        if (res.status) STATE.status = res.status;
+        renderNodes();
+        renderSubs();
+        toast(`Добавлено ${res.added} серверов — подбираю лучший…`);
+        if (res.added > 0) await connectByProfile();
+      } finally {
+        pasteBtn.disabled = false;
+      }
+    };
+    openImpBtn.onclick = () => switchPanel("import");
+    wrap.replaceChildren(box("card onboard", [
+      element("h2", "", "Добро пожаловать в Ga4iVPN"),
+      element("p", "hint", "Ga4iVPN — клиент для ваших VPN-подписок и ключей. Скопируйте ссылку подписки от провайдера и нажмите кнопку ниже: клиент сам добавит серверы и выберет самый быстрый рабочий."),
+      box("row", [pasteBtn, openImpBtn]),
+    ]));
     return;
   }
 
@@ -448,6 +566,9 @@ function renderNodes() {
       const meter = element("span", "meter");
       meter.style.setProperty("--bars", String(bars));
       const stab = p.stability || {};
+      const stab24Badge = typeof stab.success_rate_24h === "number" && (stab.samples_24h || 0) >= 2
+        ? [element("span", "stab-pill", `${Math.round(stab.success_rate_24h)}%`)]
+        : [];
       const pingTip = [
         "HTTP 204",
         ...(typeof stab.success_rate_24h === "number" ? [`пробы 24ч: ${stab.success_rate_24h}%` + (typeof stab.avg_ms_24h === "number" ? ` (${stab.avg_ms_24h} мс)` : "")] : []),
@@ -458,7 +579,7 @@ function renderNodes() {
         element("div", "row-addr", addr, {title:addr}),
         element("span", "engine", n.engine),
         element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
-        box("row-ping " + pingCls, [meter, element("span", "", pingText)], {title:pingTip}),
+        box("row-ping " + pingCls, [meter, element("span", "", pingText, {}, stab24Badge)], {title:pingTip}),
         box("row-actions", [
           element("button", "", "↻", {"data-act":"probe","data-id":n.id,title:"Пинг и пять сервисов"}),
           element("button", "", "•••", {"data-act":"options","data-id":n.id,title:"Действия с сервером"})
@@ -570,7 +691,7 @@ function showNodeMenu(id, x, y) {
   };
   $("removeNode").onclick = async () => {
     closeGroupMenu();
-    if (!confirmAction("Удалить сервер «" + node.name + "»?")) return;
+    if (!(await confirmAction("Удалить сервер «" + node.name + "»?"))) return;
     const res = await host.delete_node(id);
     if (!res.ok) return toast(res.error || "Не удалось удалить", true);
     STATE.nodes = res.nodes;
@@ -612,7 +733,7 @@ function renderSubs() {
     if (s.last_diff) parts.push(`+${s.last_diff.added || 0} / -${s.last_diff.removed || 0} / ~${s.last_diff.updated || 0}`);
     if (s.last_error) parts.push("Ошибка: " + s.last_error);
     return box("sub-item", [
-      box("", [element("b","",s.name), element("div","hint",s.url), ...(parts.length ? [element("div","hint",parts.join(" · "))] : [])]),
+      box("", [element("b","",s.name), element("div","hint",maskSubUrl(s.url)), ...(parts.length ? [element("div","hint",parts.join(" · "))] : [])]),
       element("span","",(s.count || 0) + " нод")
     ]);
   }));
@@ -620,6 +741,15 @@ function renderSubs() {
 
 function renderAuto() {
   const a = (STATE.settings || {}).auto_switch || {};
+  if (a.mode && BALANCER_MODES.includes(a.mode)) {
+    selectedMode = a.mode;
+    if (linked) {
+      const idx = modeIndex(a.mode);
+      if (idx !== fighter) chooseFighter(idx, false);
+    } else {
+      updateProfile();
+    }
+  }
   document.getElementById("asEnabled").checked = !!a.enabled;
   document.getElementById("asInterval").value = a.interval_sec || 45;
   document.getElementById("asMaxPing").value = a.max_avg_ping_ms || 450;
@@ -627,10 +757,12 @@ function renderAuto() {
   document.getElementById("asMaxJitter").value = a.max_jitter_ms || 250;
   document.getElementById("asPerfCheck").checked = a.perf_check !== false;
   document.getElementById("asFailCount").value = a.fail_threshold || 2;
-  document.getElementById("asCooldown").value = a.cooldown_sec || 150;
+  document.getElementById("asCooldown").value = a.cooldown_sec ?? 150;
   document.getElementById("asCrossEngine").checked = a.allow_cross_engine !== false;
   if ($("asRecovery")) $("asRecovery").checked = STATE.settings?.auto_recovery !== false;
+  if ($("asAutoConnect")) $("asAutoConnect").checked = !!STATE.settings?.auto_connect;
   if ($("asAutostart")) $("asAutostart").checked = !!STATE.autostart;
+  if ($("asMode")) $("asMode").value = a.mode || activeMode();
   const dpi = (STATE.settings || {}).dpi || {};
   if ($("dpiEnabled")) $("dpiEnabled").checked = !!dpi.enabled;
   if ($("dpiPackets")) $("dpiPackets").value = dpi.packets || "tlshello";
@@ -731,6 +863,9 @@ function renderLogs(lines) {
 let connectionRevision = 0;
 async function pollStatus() {
   if (pending) return;
+  _pollTick++;
+  // Slow down polling to every ~15s when hidden in system tray to save CPU/disk/battery.
+  if (host.is_window_hidden?.() && _pollTick % 5 !== 0) return;
   const revision = connectionRevision;
   try {
     const res = await host.get_status();
@@ -893,7 +1028,7 @@ function openGroupMenu(x, y, groupName) {
       } else if (act === "rename") {
         openRenameModal(groupName);
       } else if (act === "delete") {
-        if (!confirmAction(`Удалить группу «${groupName}» и все ${groupNodes.length} сервер(ов) в ней?`)) return;
+        if (!(await confirmAction(`Удалить группу «${groupName}» и все ${groupNodes.length} сервер(ов) в ней?`))) return;
         const res = await host.delete_group(groupName);
         if (!res.ok) return toast(res.error || "Ошибка удаления", true);
         STATE.nodes = res.nodes;
@@ -924,6 +1059,7 @@ async function init() {
   $("quick").onclick = connectByProfile;
   document.addEventListener("keydown", e => {
     if (!$("renameModal").classList.contains("hidden")) return;
+    if ($("confirmModal") && !$("confirmModal").classList.contains("hidden")) return;
     const tag = document.activeElement?.tagName;
     const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (!inField && (e.key === "F2" || e.key === "F3")) {
@@ -1069,11 +1205,6 @@ async function init() {
       if (!paths.some(p => p.toLowerCase() === res.path.toLowerCase())) {
         box.value = [...paths, res.path].join("\n");
       }
-      const pbox = document.getElementById("stProcs");
-      const procs = linesToArr(pbox.value);
-      if (res.name && !procs.some(p => p.toLowerCase() === res.name.toLowerCase())) {
-        pbox.value = [...procs, res.name].join("\n");
-      }
     }
   };
 
@@ -1119,6 +1250,44 @@ async function init() {
     toast(STATE.autostart ? "Автозапуск с Windows включён" : "Автозапуск выключен");
   };
 
+  if ($("asRecovery")) $("asRecovery").onchange = async (e) => {
+    const want = e.target.checked;
+    const res = await host.save_settings({ auto_recovery: want });
+    if (!res.ok) {
+      e.target.checked = !want;
+      return toast(res.error || "Не удалось сохранить настройку", true);
+    }
+    STATE.settings = res.settings;
+    toast(want ? "Автовосстановление включено" : "Автовосстановление выключено");
+  };
+
+  if ($("asAutoConnect")) $("asAutoConnect").onchange = async (e) => {
+    const want = e.target.checked;
+    const res = await host.save_settings({ auto_connect: want });
+    if (!res.ok) {
+      e.target.checked = !want;
+      return toast(res.error || "Не удалось сохранить настройку", true);
+    }
+    STATE.settings = res.settings;
+    toast(want ? "Автоподключение при запуске включено" : "Автоподключение при запуске выключено");
+  };
+
+  if ($("asMode")) $("asMode").onchange = (e) => {
+    const mode = e.target.value;
+    if (!BALANCER_MODES.includes(mode)) return;
+    selectedMode = mode;
+    if (linked) {
+      chooseFighter(modeIndex(mode), !compactMode);
+      if (compactMode) {
+        saveArcade();
+        syncBalancerMode(false);
+      }
+    } else {
+      updateProfile();
+      syncBalancerMode(false);
+    }
+  };
+
   if ($("saveDpiBtn")) $("saveDpiBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const res = await host.save_settings({
       dpi: {
@@ -1130,14 +1299,17 @@ async function init() {
     });
     if (!res.ok) return toast(res.error || "Ошибка сохранения DPI-профиля", true);
     STATE.settings = res.settings;
-    toast("DPI-профиль сохранён (применится при следующем переподключении)");
+    toast(res.reloaded ? "DPI-профиль сохранён и применён" : "DPI-профиль сохранён");
   });
 
   if ($("exportProfileBtn")) $("exportProfileBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const res = await host.export_profile();
     if (!res.ok) return toast(res.error || "Ошибка экспорта профиля", true);
     try { await copyText(res.path); } catch {}
-    toast(`Профиль сохранён (без секретов): ${res.path}`);
+    toast(`Профиль сохранён (без секретов): ${res.path}`, false, {
+      label: "Открыть папку",
+      onClick: () => void host.open_path?.(res.path),
+    });
   });
 
   if ($("importProfileBtn")) $("importProfileBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
@@ -1164,7 +1336,10 @@ async function init() {
     const res = await host.export_diagnostics();
     if (!res.ok) return toast(res.error || "Ошибка экспорта диагностики", true);
     try { await copyText(res.path); } catch {}
-    toast(`Диагностика сохранена (путь скопирован): ${res.path}`);
+    toast(`Диагностика сохранена (путь скопирован): ${res.path}`, false, {
+      label: "Открыть папку",
+      onClick: () => void host.open_path?.(res.path),
+    });
   });
 
   if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
@@ -1173,7 +1348,10 @@ async function init() {
     if (!res.ok) return toast(res.error || "Ошибка загрузки обновления", true);
     if ($("updateStatus")) $("updateStatus").textContent = `Проверено (SHA-256 OK): ${res.path}`;
     try { await copyText(res.path); } catch {}
-    toast(`Обновление ${res.version} скачано и проверено (SHA-256 OK)`);
+    toast(`Обновление ${res.version} скачано и проверено (SHA-256 OK)`, false, {
+      label: "Открыть папку",
+      onClick: () => void host.open_path?.(res.path),
+    });
   });
 
   document.getElementById("saveAutoBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
@@ -1182,11 +1360,13 @@ async function init() {
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
     };
     const req = [...document.querySelectorAll("#reqSvcChips .chip.active")].map(c => c.dataset.sid);
+    const chosenMode = ($("asMode")?.value && BALANCER_MODES.includes($("asMode").value)) ? $("asMode").value : activeMode();
     const res = await host.save_settings({
       auto_recovery: $("asRecovery") ? $("asRecovery").checked : true,
+      auto_connect: $("asAutoConnect") ? $("asAutoConnect").checked : false,
       auto_switch: {
         enabled: document.getElementById("asEnabled").checked,
-        mode: BALANCER_MODES[linked ? fighter : 0],
+        mode: chosenMode,
         perf_check: document.getElementById("asPerfCheck").checked,
         min_speed_mbps: clamp(document.getElementById("asMinSpeed").value, 0, 1000, 0.5),
         max_jitter_ms: Math.round(clamp(document.getElementById("asMaxJitter").value, 20, 2000, 250)),
@@ -1200,7 +1380,7 @@ async function init() {
     });
     if (!res.ok) return toast(res.error || "Не удалось сохранить настройки", true);
     STATE.settings = res.settings;
-    toast("Фоновый балансер сохранён ♂");
+    toast("Настройки балансера сохранены ♂");
   });
 
   document.getElementById("runBalancerBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
@@ -1250,7 +1430,8 @@ async function init() {
       }
     }
     if (e.key === "Escape") {
-      if (!$("renameModal").classList.contains("hidden")) closeRenameModal();
+      if ($("confirmModal") && !$("confirmModal").classList.contains("hidden")) closeConfirmModal(false);
+      else if (!$("renameModal").classList.contains("hidden")) closeRenameModal();
       else if (!menu.classList.contains("hidden")) closeGroupMenu();
       else if (openTab !== "nodes") switchPanel("nodes");
       else if (STATE.search) {
@@ -1263,6 +1444,11 @@ async function init() {
       }
     }
   });
+  if ($("confirmCancelBtn")) $("confirmCancelBtn").onclick = () => closeConfirmModal(false);
+  if ($("confirmOkBtn")) $("confirmOkBtn").onclick = () => closeConfirmModal(true);
+  if ($("confirmModal")) $("confirmModal").onclick = (e) => {
+    if (e.target.id === "confirmModal") closeConfirmModal(false);
+  };
   document.getElementById("renameCancelBtn").onclick = closeRenameModal;
   document.getElementById("renameModal").onclick = (e) => {
     if (e.target.id === "renameModal") closeRenameModal();

@@ -14,7 +14,12 @@ from typing import Any
 import requests
 
 from .builders import normalize_xray_outbound, write_runtime_json
-from .platform import CREATION_NO_WINDOW, detect_interface as _detect_interface
+from .platform import (
+    CREATION_NO_WINDOW,
+    assign_pid_to_job,
+    detect_interface as _detect_interface,
+    stop_process_cleanly,
+)
 
 HTTP_204_URLS = [
     "https://cp.cloudflare.com/generate_204",
@@ -22,11 +27,27 @@ HTTP_204_URLS = [
 ]
 PERF_DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes=262144"
 
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
 
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+
+def stop_active_probes() -> None:
+    """Terminate any in-flight probe subprocesses (called on probe_service shutdown)."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_PROCS.clear()
+    for p in procs:
+        stop_process_cleanly(p, timeout=2.0)
+
+
+def find_free_port(exclude: set[int] | None = None) -> int:
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        if not exclude or port not in exclude:
+            return port
+    raise RuntimeError("Не удалось выделить свободный локальный порт для пробы")
 
 
 _interface_lock = threading.Lock()
@@ -34,10 +55,10 @@ _interface_until = 0.0
 _interface: dict[str, str] = {}
 
 
-def detect_physical_interface() -> dict[str, str]:
+def detect_physical_interface(*, force: bool = False) -> dict[str, str]:
     global _interface_until, _interface
     with _interface_lock:
-        if time.monotonic() >= _interface_until:
+        if force or time.monotonic() >= _interface_until:
             _interface = _detect_interface()
             _interface_until = time.monotonic() + (30 if _interface.get("ip") else 3)
         return _interface.copy()
@@ -74,14 +95,9 @@ def _wait_port(port: int, timeout: float = 4.0) -> bool:
 def _stop_proc(proc: subprocess.Popen | None) -> None:
     if not proc:
         return
-    try:
-        proc.terminate()
-        proc.wait(timeout=3)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.discard(proc)
+    stop_process_cleanly(proc, timeout=2.5)
 
 
 def _http_204_test(proxy_url: str, timeout: float) -> dict[str, Any]:
@@ -290,6 +306,7 @@ def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> t
     inbounds: list[dict[str, Any]] = []
     rules: list[dict[str, Any]] = []
     port_map: dict[str, int] = {}
+    used_ports: set[int] = set()
     used_tags: set[str] = {"direct"}
     bind_iface = phys.get("alias") or None
 
@@ -300,7 +317,8 @@ def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> t
         if tag in used_tags:
             continue
         used_tags.add(tag)
-        port = find_free_port()
+        port = find_free_port(used_ports)
+        used_ports.add(port)
         port_map[n["id"]] = port
 
         ob = json.loads(json.dumps(n["outbound_sb"]))
@@ -320,7 +338,7 @@ def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> t
 
     cfg: dict[str, Any] = {
         "log": {"level": "error"},
-        "dns": {"servers": [{"type": "udp", "tag": "local", "server": "1.1.1.1", "detour": "direct"}], "strategy": "prefer_ipv4"},
+        "dns": {"servers": [{"type": "local", "tag": "local"}], "strategy": "prefer_ipv4"},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"},
@@ -410,6 +428,9 @@ def _probe_xray_node(
             env=env,
             creationflags=CREATION_NO_WINDOW,
         )
+        assign_pid_to_job(proc.pid)
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(proc)
         if not _wait_port(http_port, 3.5):
             return {"http204_ms": None, "http204_ok": False, "http204_reason": "probe error", "jitter_ms": None, "ttfb_ms": None, "speed_mbps": None, "perf_ok": False, "perf_score": 0, "avg_ms": None, "services": [], "summary": "Xray probe не стартовал"}
         return _probe_on_http_port(http_port, services, float(settings.get("ping_timeout_sec", 5.0)), full_services, perf_check=perf_check)
@@ -419,6 +440,90 @@ def _probe_xray_node(
             cfg_path.unlink(missing_ok=True)
         except Exception:
             pass
+
+
+def _probe_sb_batch(
+    sb_nodes: list[dict[str, Any]],
+    settings: dict[str, Any],
+    phys: dict[str, str],
+    services: list[dict[str, str]],
+    timeout: float,
+    full_services: bool,
+    perf_check: bool,
+    phys_missing: bool,
+    now: int,
+) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    cfg, port_map = _build_temp_sb_probe(sb_nodes, phys)
+    cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{uuid.uuid4().hex[:8]}.json", cfg)
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [settings["sing_box_path"], "run", "-c", str(cfg_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATION_NO_WINDOW,
+        )
+        assign_pid_to_job(proc.pid)
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(proc)
+        # Scale startup deadline gently with batch size so large subscriptions don't time out.
+        deadline = time.monotonic() + min(15.0, 5.0 + len(port_map) * 0.08)
+        ports_ready = bool(port_map) and all(
+            proc.poll() is None and _wait_port(p, max(0.2, deadline - time.monotonic()))
+            for p in port_map.values()
+        )
+        if ports_ready:
+            time.sleep(0.15)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                futs = {
+                    ex.submit(_probe_on_http_port, port, services, timeout, full_services, perf_check): nid
+                    for nid, port in port_map.items()
+                }
+                for f, nid in futs.items():
+                    r = f.result()
+                    results[nid] = {
+                        **r,
+                        "phys_iface": phys.get("alias", ""),
+                        "phys_ip": phys.get("ip", ""),
+                        "phys_missing": phys_missing,
+                        "checked_at": now,
+                    }
+            return results
+    finally:
+        _stop_proc(proc)
+        try:
+            cfg_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # One malformed outbound in a multi-node batch crashes sing-box for all of them.
+    # Split the batch recursively to isolate bad nodes instead of marking healthy ones dead.
+    if len(sb_nodes) > 1:
+        mid = len(sb_nodes) // 2
+        results.update(_probe_sb_batch(sb_nodes[:mid], settings, phys, services, timeout, full_services, perf_check, phys_missing, now))
+        results.update(_probe_sb_batch(sb_nodes[mid:], settings, phys, services, timeout, full_services, perf_check, phys_missing, now))
+        return results
+
+    for n in sb_nodes:
+        results[n["id"]] = {
+            "http204_ms": None,
+            "http204_ok": False,
+            "http204_reason": "probe error",
+            "jitter_ms": None,
+            "ttfb_ms": None,
+            "speed_mbps": None,
+            "perf_ok": False,
+            "perf_score": 0,
+            "avg_ms": None,
+            "services": [],
+            "summary": "sing-box probe не стартовал",
+            "phys_iface": phys.get("alias", ""),
+            "phys_ip": phys.get("ip", ""),
+            "phys_missing": phys_missing,
+            "checked_at": now,
+        }
+    return results
 
 
 def probe_nodes(
@@ -445,61 +550,10 @@ def probe_nodes(
     phys_missing = not bool(phys.get("ip"))
 
     if sb_nodes:
-        cfg, port_map = _build_temp_sb_probe(sb_nodes, phys)
-        cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{uuid.uuid4().hex[:8]}.json", cfg)
-        proc = None
-        try:
-            proc = subprocess.Popen(
-                [settings["sing_box_path"], "run", "-c", str(cfg_path)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=CREATION_NO_WINDOW,
-            )
-            deadline = time.monotonic() + 5.0
-            ports_ready = bool(port_map) and all(
-                _wait_port(p, max(0.2, deadline - time.monotonic())) for p in port_map.values()
-            )
-            if ports_ready:
-                time.sleep(0.2)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                    futs = {
-                        ex.submit(_probe_on_http_port, port, services, timeout, full_services, perf_check): nid
-                        for nid, port in port_map.items()
-                    }
-                    for f, nid in futs.items():
-                        r = f.result()
-                        results[nid] = {
-                            **r,
-                            "phys_iface": phys.get("alias", ""),
-                            "phys_ip": phys.get("ip", ""),
-                            "phys_missing": phys_missing,
-                            "checked_at": now,
-                        }
-            else:
-                for n in sb_nodes:
-                    results[n["id"]] = {
-                        "http204_ms": None,
-                        "http204_ok": False,
-                        "http204_reason": "probe error",
-                        "jitter_ms": None,
-                        "ttfb_ms": None,
-                        "speed_mbps": None,
-                        "perf_ok": False,
-                        "perf_score": 0,
-                        "avg_ms": None,
-                        "services": [],
-                        "summary": "sing-box probe не стартовал",
-                        "phys_iface": phys.get("alias", ""),
-                        "phys_ip": phys.get("ip", ""),
-                        "phys_missing": phys_missing,
-                        "checked_at": now,
-                    }
-        finally:
-            _stop_proc(proc)
-            try:
-                cfg_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+        # Cap each sing-box batch to 40 nodes to avoid socket exhaustion and slow startup.
+        for offset in range(0, len(sb_nodes), 40):
+            chunk = sb_nodes[offset:offset + 40]
+            results.update(_probe_sb_batch(chunk, settings, phys, services, timeout, full_services, perf_check, phys_missing, now))
 
     if xr_only_nodes:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(xr_only_nodes))) as ex:

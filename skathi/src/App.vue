@@ -26,6 +26,7 @@ let lastTrayKey = "";
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let unsubClose: (() => void) | null = null;
 let unmounted = false;
+let windowHidden = startMinimized;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -86,11 +87,13 @@ async function loadTrayIcons(): Promise<void> {
 }
 
 function showMainWindow(): void {
+  windowHidden = false;
   appWindow.show();
   appWindow.restore();
 }
 
 function hideToTray(): void {
+  windowHidden = true;
   appWindow.hide();
 }
 
@@ -121,8 +124,17 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
         label: "Выход (выключить VPN)",
         onSelect: () => {
           void daemonCall("POST", "/api/shutdown", {}, 10000)
-            .then((res) => {
-              if (!res.ok) console.error("shutdown failed:", res.error);
+            .then(async (res) => {
+              if (!res.ok) {
+                console.error("shutdown failed:", res.error);
+                // Fallback: ensure probe_service isn't left orphaned if daemon is unreachable.
+                try {
+                  await fetch("http://127.0.0.1:17778/shutdown", {
+                    method: "POST",
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                } catch {}
+              }
             })
             .finally(() => app.quit());
         },
@@ -171,9 +183,11 @@ const host = {
   export_profile: () => daemonCall("GET", "/api/config/export", undefined, 10000),
   import_profile: (data: Record<string,unknown>) => daemonCall("POST", "/api/config/import", data, 20000),
   set_autostart: (enabled: boolean) => daemonCall("POST", "/api/autostart", { enabled }, 5000),
+  open_path: (path: string) => daemonCall("POST", "/api/open-path", { path }, 5000),
+  is_window_hidden: () => windowHidden,
   export_diagnostics: () => daemonCall("POST", "/api/diagnostics", {}, 15000),
   check_update: (force = false) => daemonCall("GET", force ? "/api/update?force=1" : "/api/update", undefined, 12000),
-  download_update: () => daemonCall("POST", "/api/update/download", {}, 180000),
+  download_update: () => daemonCall("POST", "/api/update/download", {}, 600000),
   async get_logs() {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];
@@ -211,12 +225,12 @@ function onCloseRequested(e: Event): void {
 
 onMounted(async () => {
   appWindow.setWindowButtonsVisible(false);
+  if (startMinimized) hideToTray();
   appWindow.addEventListener("close-requested", onCloseRequested);
   unsubClose = () => appWindow.removeEventListener("close-requested", onCloseRequested);
   await loadTrayIcons();
   if (unmounted) return;
   renderTray(false, false, "");
-  if (startMinimized) hideToTray();
   const timer = await mount(host);
   if (unmounted) clearInterval(timer);
   else pollTimer = timer;

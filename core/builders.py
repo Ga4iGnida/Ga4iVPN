@@ -248,7 +248,8 @@ def build_singbox_config(
 
 def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
     rules: list[dict[str, Any]] = [
-        {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"}
+        {"type": "field", "inboundTag": ["tun-in"], "port": 53, "outboundTag": "dns-out"},
+        {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
     ]
     if not split.get("enabled", True):
         return rules
@@ -449,7 +450,13 @@ def build_xray_config(
         "log": {"loglevel": "warning"},
         "dns": _build_xray_dns(split) if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]},
         "inbounds": inbounds,
-        "outbounds": [ob, direct_ob, *extra_outbounds, {"tag": "block", "protocol": "blackhole"}],
+        "outbounds": [
+            ob,
+            direct_ob,
+            *extra_outbounds,
+            *([{"tag": "dns-out", "protocol": "dns"}] if tun_mode else []),
+            {"tag": "block", "protocol": "blackhole"},
+        ],
         "routing": {
             "domainStrategy": "IPIfNonMatch",
             "rules": _build_xray_split_rules(split) if tun_mode else [],

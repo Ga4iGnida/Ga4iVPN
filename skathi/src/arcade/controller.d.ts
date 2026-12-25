@@ -27,6 +27,8 @@ export interface HostClient {
   export_profile(): Promise<ApiResult>;
   import_profile(data: Record<string, unknown>): Promise<ApiResult>;
   set_autostart(enabled: boolean): Promise<ApiResult>;
+  open_path(path: string): Promise<ApiResult>;
+  is_window_hidden(): boolean;
   export_diagnostics(): Promise<ApiResult>;
   check_update(force?: boolean): Promise<ApiResult>;
   download_update(): Promise<ApiResult>;

@@ -12,8 +12,8 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlparse
 
-from core.netprobe import cleanup_stale_probe_configs, probe_nodes
-from core.rpc import PROBE_HOST, PROBE_PORT, ExclusiveThreadingHTTPServer, auth_ok, get_or_create_token, read_json_body, send_json
+from core.netprobe import cleanup_stale_probe_configs, probe_nodes, stop_active_probes
+from core.rpc import PROBE_HOST, PROBE_PORT, ExclusiveThreadingHTTPServer, auth_ok, get_or_create_token, host_ok, read_json_body, send_json
 from core.store import Store
 
 STORE = Store()
@@ -28,18 +28,22 @@ class ProbeHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
+        if not host_ok(self.headers.get("Host"), self.server.server_port):
+            return send_json(self, 403, {"ok": False, "error": "forbidden host"})
         path = urlparse(self.path).path
         if path == "/health":
             return send_json(self, 200, {"ok": True, "service": "ga4ivpn-probe"})
         send_json(self, 404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
+        if not host_ok(self.headers.get("Host"), self.server.server_port):
+            return send_json(self, 403, {"ok": False, "error": "forbidden host"})
         path = urlparse(self.path).path
         if not auth_ok(self.headers.get("Authorization"), TOKEN):
             return send_json(self, 401, {"ok": False, "error": "unauthorized"})
         if path == "/shutdown":
             send_json(self, 200, {"ok": True})
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            threading.Thread(target=lambda: (stop_active_probes(), self.server.shutdown()), daemon=True).start()
             return
         try:
             body = read_json_body(self)
@@ -84,6 +88,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_active_probes()
         cleanup_stale_probe_configs()
         server.server_close()
 

@@ -23,7 +23,12 @@ def _valid_port(val: Any) -> int:
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-_SB_FORBIDDEN_FIELDS = {"bind_interface", "detour", "routing_mark", "inet4_bind_address", "inet6_bind_address"}
+_SB_ALLOWED_TYPES = {"vless", "vmess", "trojan", "tuic", "hysteria2", "shadowsocks"}
+_XR_ALLOWED_PROTOCOLS = {"vless", "vmess", "trojan", "shadowsocks"}
+_SB_FORBIDDEN_FIELDS = {
+    "bind_interface", "detour", "routing_mark", "inet4_bind_address", "inet6_bind_address",
+    "domain_resolver", "domain_strategy", "bind_address_no_port",
+}
 _XR_FORBIDDEN_FIELDS = {"sendThrough", "proxySettings"}
 
 
@@ -80,6 +85,10 @@ def _sanitize_sb_outbound(ob: dict[str, Any]) -> dict[str, Any]:
     if isinstance(tls, dict):
         tls.pop("certificate_path", None)
         tls.pop("key_path", None)
+        ech = tls.get("ech")
+        if isinstance(ech, dict):
+            ech.pop("config_path", None)
+            ech.pop("key_path", None)
     return clean
 
 
@@ -87,10 +96,12 @@ def _sanitize_xr_outbound(ob: dict[str, Any]) -> dict[str, Any]:
     clean = {k: v for k, v in json.loads(json.dumps(ob)).items() if k not in _XR_FORBIDDEN_FIELDS}
     stream = clean.get("streamSettings")
     if isinstance(stream, dict):
+        stream.pop("uds", None)
         sockopt = stream.get("sockopt")
         if isinstance(sockopt, dict):
             sockopt.pop("interface", None)
             sockopt.pop("mark", None)
+            sockopt.pop("dialerProxy", None)
         tls_s = stream.get("tlsSettings")
         if isinstance(tls_s, dict):
             tls_s.pop("certificates", None)
@@ -213,6 +224,14 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
         if q.get("host"):
             hu_s["host"] = q["host"]
         xr_stream["httpupgradeSettings"] = hu_s
+    elif net_type in ("xhttp", "splithttp"):
+        xr_stream["network"] = "xhttp"
+        xh_s: dict[str, Any] = {"path": q.get("path", "/")}
+        if q.get("host"):
+            xh_s["host"] = q["host"]
+        if q.get("mode"):
+            xh_s["mode"] = q["mode"]
+        xr_stream["xhttpSettings"] = xh_s
 
     xr: dict[str, Any] = {
         "tag": "proxy",
@@ -221,7 +240,8 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
         "streamSettings": xr_stream,
     }
 
-    engine = "xray" if has_pq else "sing-box"
+    xray_only = has_pq or net_type in ("xhttp", "splithttp")
+    engine = "xray" if xray_only else "sing-box"
     extra = f"{net_type}|{security}|{q.get('path','')}|{q.get('sid','')}|{q.get('spx','')}"
     return {
         "id": make_node_id(group, name, host, port, "vless", extra),
@@ -234,9 +254,9 @@ def _parse_vless(uri: str, group: str) -> dict[str, Any]:
         "server_port": port,
         "engine": engine,
         "supports_xray": True,
-        "supports_singbox": not has_pq,
+        "supports_singbox": not xray_only,
         "source_uri": uri,
-        "outbound_sb": sb,
+        "outbound_sb": None if xray_only else sb,
         "outbound_xr": xr,
     }
 
@@ -552,7 +572,7 @@ def parse_uri(uri: str, group: str = "Imported") -> dict[str, Any] | None:
 
 def _node_from_sb_outbound(ob: dict[str, Any], group: str) -> dict[str, Any] | None:
     otype = str(ob.get("type", "")).lower()
-    if otype in ("direct", "block", "dns", "selector", "urltest", ""):
+    if otype not in _SB_ALLOWED_TYPES:
         return None
     name = str(ob.get("tag") or f"{otype} {ob.get('server', '')}")
     server = str(ob.get("server") or "").strip()
@@ -779,7 +799,7 @@ def _nodes_from_clash_yaml(text: str, group: str) -> list[dict[str, Any]]:
 
 def _node_from_xr_outbound(ob: dict[str, Any], group: str) -> dict[str, Any] | None:
     proto = str(ob.get("protocol", "")).lower()
-    if proto in ("freedom", "blackhole", "dns", ""):
+    if proto not in _XR_ALLOWED_PROTOCOLS:
         return None
     settings = ob.get("settings") or {}
     server = ""
@@ -852,11 +872,14 @@ def parse_text_or_config(text: str, group: str = "Imported", _depth: int = 0) ->
         except Exception:
             pass
 
-    # 2. Try direct URIs line by line
+    # 2. Try direct URIs line by line (skip individual malformed lines so 1 bad URI doesn't break all)
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
     uri_nodes: list[dict[str, Any]] = []
     for ln in lines:
-        n = parse_uri(ln, group)
+        try:
+            n = parse_uri(ln, group)
+        except ValueError:
+            continue
         if n:
             uri_nodes.append(n)
     if uri_nodes:
@@ -879,6 +902,23 @@ def parse_text_or_config(text: str, group: str = "Imported", _depth: int = 0) ->
     return []
 
 
+def _verify_connected_peer(resp: requests.Response) -> None:
+    """Reject DNS-rebinding connections whose actual peer IP landed in a blocked range."""
+    sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
+    if sock is None:
+        return
+    try:
+        peer = sock.getpeername()
+        if peer and isinstance(peer[0], str):
+            ip = ipaddress.ip_address(peer[0].split("%", 1)[0])
+            if _is_blocked_ip(ip):
+                raise ValueError("Ответ получен с недопустимого IP-адреса (DNS rebinding)")
+    except ValueError:
+        raise
+    except OSError:
+        return
+
+
 def fetch_subscription(url: str, group: str | None = None, timeout: int = 12) -> tuple[str, list[dict[str, Any]]]:
     if not is_safe_remote_url(url, resolve_dns=True):
         raise ValueError("Недопустимый URL подписки")
@@ -891,8 +931,9 @@ def fetch_subscription(url: str, group: str | None = None, timeout: int = 12) ->
                 timeout=timeout,
                 stream=True,
                 allow_redirects=False,
-                headers={"User-Agent": "Ga4iVPN/2.2 (sing-box; xray)"},
+                headers={"User-Agent": "Ga4iVPN/2.4 (sing-box; xray)"},
             ) as resp:
+                _verify_connected_peer(resp)
                 if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
                     nxt = urllib.parse.urljoin(cur_url, resp.headers["Location"])
                     if not is_safe_remote_url(nxt, resolve_dns=True):

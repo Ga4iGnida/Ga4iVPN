@@ -10,7 +10,15 @@ from typing import Any, Callable
 
 from .builders import build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import detect_physical_interface
-from .platform import CREATION_NO_WINDOW, is_admin, stop_orphan
+from .platform import (
+    CREATE_NEW_PROCESS_GROUP,
+    CREATION_NO_WINDOW,
+    assign_pid_to_job,
+    is_admin,
+    query_unbiased_time_sec,
+    stop_orphan,
+    stop_process_cleanly,
+)
 from .store import DATA_DIR, LOGS_DIR, RUNTIME_DIR, Store, rotate_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -36,14 +44,17 @@ class Supervisor:
         self._core_log_thread: threading.Thread | None = None
         self._should_be_connected = False
         self._last_phys_sig: tuple[str, str, str] = ("", "", "")
-        self._last_hb_wall = time.time()
+        self._net_was_offline = False
         self._last_hb_mono = time.monotonic()
+        self._last_hb_unbiased = query_unbiased_time_sec()
         self._last_balance_mono = time.monotonic()
         self._last_net_check_mono = 0.0
         self._last_sub_check_mono = 0.0
         self._crash_restarts = 0
         self._last_crash_mono = 0.0
         self._connected_since_mono = 0.0
+        self._connected_since_wall = 0
+        self._force_local_rulesets = False
         self._cleanup_orphan_core()
 
         # Background balancer / watchdog state
@@ -123,34 +134,39 @@ class Supervisor:
         return self.proc is not None and self.proc.poll() is None
 
     def get_status(self) -> dict[str, Any]:
-        nodes = self.store.get_nodes()
-        node = next((n for n in nodes if n["id"] == self.active_node_id), None)
-        if not node:
-            sel = self.store.get_state().get("selected_node_id")
-            node = next((n for n in nodes if n["id"] == sel), None)
-        if not node and nodes:
-            node = nodes[0]
-        active_probe = dict(self.last_probe_map.get(node["id"], {})) if node else {}
-        auto = self.store.get_settings().get("auto_switch") or {}
-        return {
-            "connected": self.is_running(),
-            "engine": self.active_engine if self.is_running() else (node["engine"] if node else None),
-            "node_id": node["id"] if node else None,
-            "node_name": node["name"] if node else "Нет нод",
-            "node_group": node["group"] if node else "",
-            "node_protocol": node["protocol"] if node else "",
-            "status_msg": self.last_status_msg,
-            "is_admin": is_admin(),
-            "active_probe": active_probe,
-            "balancer": {
-                "enabled": bool(auto.get("enabled", False)),
-                "mode": auto.get("mode", "fastest"),
-                "perf_check": bool(auto.get("perf_check", True)),
-                "state": self._balancer_state,
-                "last_run": self._balancer_last_run,
-                "last_action": self._balancer_last_action,
-            },
-        }
+        with self.lock:
+            running = self.is_running()
+            nodes = self.store.get_nodes()
+            node = next((n for n in nodes if n["id"] == self.active_node_id), None)
+            if not node and not running:
+                sel = self.store.get_state().get("selected_node_id")
+                node = next((n for n in nodes if n["id"] == sel), None)
+            if not node and not running and nodes:
+                node = nodes[0]
+            node_id = node["id"] if node else (self.active_node_id if running else None)
+            node_name = node["name"] if node else ("Удалённый сервер" if running else "Нет нод")
+            active_probe = dict(self.last_probe_map.get(node_id, {})) if node_id else {}
+            auto = self.store.get_settings().get("auto_switch") or {}
+            return {
+                "connected": running,
+                "connected_since": self._connected_since_wall if running else 0,
+                "engine": self.active_engine if running else (node["engine"] if node else None),
+                "node_id": node_id,
+                "node_name": node_name,
+                "node_group": node["group"] if node else "",
+                "node_protocol": node["protocol"] if node else "",
+                "status_msg": self.last_status_msg,
+                "is_admin": is_admin(),
+                "active_probe": active_probe,
+                "balancer": {
+                    "enabled": bool(auto.get("enabled", False)),
+                    "mode": auto.get("mode", "fastest"),
+                    "perf_check": bool(auto.get("perf_check", True)),
+                    "state": self._balancer_state,
+                    "last_run": self._balancer_last_run,
+                    "last_action": self._balancer_last_action,
+                },
+            }
 
     def validate_config(self, engine: str, cfg_path: Path) -> tuple[bool, str]:
         settings = self.store.get_settings()
@@ -234,7 +250,10 @@ class Supervisor:
 
             settings = self.store.get_settings()
             split = self.store.get_split_tun()
-            phys = detect_physical_interface()
+            try:
+                phys = detect_physical_interface(force=True)
+            except TypeError:
+                phys = detect_physical_interface()
             env = os.environ.copy()
 
             # Snapshot current session BEFORE overwriting active_*.json so rollback restores the working config.
@@ -267,6 +286,7 @@ class Supervisor:
                 return {"ok": False, "error": error_msg}
 
             # Build and validate BEFORE stopping an existing working VPN connection.
+            use_remote_rs = not self._force_local_rulesets
             if engine == "sing-box":
                 cfg, tag_map = build_singbox_config(
                     nodes,
@@ -274,7 +294,7 @@ class Supervisor:
                     split,
                     settings,
                     tun_mode=tun_mode,
-                    use_remote_rulesets=True,
+                    use_remote_rulesets=use_remote_rs,
                 )
                 cfg_path = write_runtime_json("active_singbox.json", cfg)
                 ok, err = self.validate_config("sing-box", cfg_path)
@@ -307,9 +327,10 @@ class Supervisor:
             self.sb_tag_map = tag_map
 
             res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
-            if not res["ok"] and engine == "sing-box" and "rule-set" in res.get("raw_err", "").lower():
+            if not res["ok"] and engine == "sing-box" and use_remote_rs and "rule-set" in res.get("raw_err", "").lower():
                 # Fallback when GitHub rule-sets cannot be fetched on startup (keep local rules active).
                 self._log("Remote rule-set download failed; retrying sing-box with local split-tun rules only.")
+                self._force_local_rulesets = True
                 cfg, tag_map = build_singbox_config(
                     nodes,
                     node["id"],
@@ -362,8 +383,10 @@ class Supervisor:
             self._active_env = dict(env)
             self._active_tun_mode = tun_mode
             self._should_be_connected = True
+            self._net_was_offline = False
             self._last_phys_sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
             self._connected_since_mono = time.monotonic()
+            self._connected_since_wall = int(time.time())
             self._last_switch_ts = self._last_deep_ts = time.monotonic()
             self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
             self._save_state(connected=True, node_id=node["id"], engine=engine)
@@ -379,18 +402,33 @@ class Supervisor:
         stream = proc.stdout
         if stream is None:
             return
+        fh = None
+        written = 0
         try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            fh = self.core_log_file.open("ab")
             for raw in iter(stream.readline, b""):
                 if not raw or not isinstance(raw, (bytes, bytearray)):
                     break
                 try:
-                    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-                    rotate_log(self.core_log_file, max_bytes=max_bytes, backups=2)
-                    with self.core_log_file.open("ab") as fh:
-                        fh.write(raw)
+                    if written >= 65536:
+                        fh.close()
+                        rotate_log(self.core_log_file, max_bytes=max_bytes, backups=2)
+                        fh = self.core_log_file.open("ab")
+                        written = 0
+                    fh.write(raw)
+                    fh.flush()
+                    written += len(raw)
                 except OSError:
                     pass
+        except OSError:
+            pass
         finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
             try:
                 stream.close()
             except OSError:
@@ -399,6 +437,8 @@ class Supervisor:
     def _spawn_core(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool) -> dict[str, Any]:
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            if self._core_log_thread and self._core_log_thread.is_alive():
+                self._core_log_thread.join(timeout=0.6)
             if self.core_log_file.exists():
                 try:
                     os.replace(self.core_log_file, self.core_log_file.with_name(f"{self.core_log_file.name}.1"))
@@ -410,8 +450,9 @@ class Supervisor:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=env,
-                creationflags=CREATION_NO_WINDOW,
+                creationflags=CREATION_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             )
+            assign_pid_to_job(self.proc.pid)
             self._core_log_thread = threading.Thread(target=self._pump_core_log, args=(self.proc,), daemon=True)
             self._core_log_thread.start()
             CORE_PID_FILE.write_text(str(self.proc.pid), encoding="utf-8")
@@ -475,25 +516,24 @@ class Supervisor:
             self._cancel_scan()
             self._balancer_last_action = ""
             if self.proc:
-                try:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=4)
-                except Exception:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
+                stop_process_cleanly(self.proc, timeout=3.5)
                 self.proc = None
+            if self._core_log_thread and self._core_log_thread.is_alive():
+                self._core_log_thread.join(timeout=0.8)
+            self._core_log_thread = None
             try:
                 CORE_PID_FILE.unlink(missing_ok=True)
             except Exception:
                 pass
             if not silent:
                 self._should_be_connected = False
+                self._net_was_offline = False
+                self._force_local_rulesets = False
                 self._crash_restarts = 0
                 self._cleanup_active_configs()
                 self._active_cmd = None
                 self._active_env = None
+            self._connected_since_wall = 0
             self.active_engine = None
             self.sb_tag_map = {}
             self.last_status_msg = "RESTING IN LOCKER ROOM"
@@ -639,13 +679,14 @@ class Supervisor:
 
     def _recovery_tick(self) -> None:
         """Handle crash auto-restart, sleep/resume, network change, and scheduled sub refresh."""
-        now_wall = time.time()
         now_mono = time.monotonic()
-        wall_delta = now_wall - self._last_hb_wall
+        now_unbiased = query_unbiased_time_sec()
         mono_delta = now_mono - self._last_hb_mono
-        woke_from_sleep = wall_delta > max(60.0, mono_delta + 30.0)
-        self._last_hb_wall = now_wall
+        unbiased_delta = now_unbiased - self._last_hb_unbiased
+        # On Windows, monotonic (GetTickCount64) advances during sleep while QueryUnbiasedInterruptTime pauses.
+        woke_from_sleep = (mono_delta - unbiased_delta) >= 20.0
         self._last_hb_mono = now_mono
+        self._last_hb_unbiased = now_unbiased
 
         settings = self.store.get_settings()
         # Scheduled subscription refresh (runs in background even when disconnected)
@@ -670,9 +711,19 @@ class Supervisor:
                 self._crash_restarts = 0
 
         if not running:
+            # If the PC is offline, wait for a physical interface instead of burning crash retries.
+            try:
+                phys = detect_physical_interface(force=True)
+            except TypeError:
+                phys = detect_physical_interface()
+            if not phys.get("ip"):
+                self._net_was_offline = True
+                return
             backoff = min(60.0, float(2 ** min(self._crash_restarts, 6)))
             if self._crash_restarts >= 5:
                 with self.lock:
+                    if not self._should_be_connected or self.is_running():
+                        return
                     self._should_be_connected = False
                     self.last_status_msg = "JABRONI CRASH ♂"
                     self._log("Auto-recovery gave up after 5 consecutive crashes.")
@@ -680,24 +731,45 @@ class Supervisor:
                 return
             if now_mono - self._last_crash_mono < backoff:
                 return
-            self._crash_restarts += 1
-            self._last_crash_mono = now_mono
-            self._log(f"Core stopped unexpectedly; auto-restarting ({self._crash_restarts}/5) -> {nid}")
-            res = self.start(nid, force_cold=True)
-            if not res.get("ok"):
-                self._log(f"Auto-recovery restart failed: {res.get('error', '')}")
+            # Check if a delayed rule-set download failure caused sing-box to exit after the 12s window.
+            try:
+                if self.core_log_file.is_file() and "rule-set" in self.core_log_file.read_text(encoding="utf-8", errors="ignore").lower():
+                    self._force_local_rulesets = True
+            except OSError:
+                pass
+            with self.lock:
+                # Re-check under lock to eliminate TOCTOU with user stop() / switch().
+                if not self._should_be_connected or self._stop_watchdog.is_set() or self.is_running() or self.active_node_id != nid:
+                    return
+                self._crash_restarts += 1
+                self._last_crash_mono = now_mono
+                self._log(f"Core stopped unexpectedly; auto-restarting ({self._crash_restarts}/5) -> {nid}")
+                res = self.start(nid, force_cold=True)
+                if not res.get("ok"):
+                    self._log(f"Auto-recovery restart failed: {res.get('error', '')}")
             return
 
         if woke_from_sleep or now_mono - self._last_net_check_mono >= 15.0:
             self._last_net_check_mono = now_mono
-            phys = detect_physical_interface()
+            try:
+                phys = detect_physical_interface(force=True)
+            except TypeError:
+                phys = detect_physical_interface()
             sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
             if woke_from_sleep:
-                self._log("System wake detected; checking active tunnel.")
-            if sig != ("", "", "") and prev_sig != ("", "", "") and sig != prev_sig:
-                self._log(f"Network interface changed ({prev_sig[0]} -> {sig[0]}); reloading active core.")
+                self._log(f"System wake detected (sleep ~{int(mono_delta - unbiased_delta)}s); reloading active tunnel.")
                 self.reload_active()
-            elif woke_from_sleep:
+            elif sig == ("", "", ""):
+                self._net_was_offline = True
+            elif self._net_was_offline:
+                self._net_was_offline = False
+                self._log(f"Network restored ({sig[0]}); reloading active core.")
+                self.reload_active()
+            elif prev_sig == ("", "", ""):
+                with self.lock:
+                    self._last_phys_sig = sig
+            elif sig != prev_sig:
+                self._log(f"Network interface changed ({prev_sig[0]} -> {sig[0]}); reloading active core.")
                 self.reload_active()
 
     def _watchdog_loop(self) -> None:
@@ -803,6 +875,7 @@ class Supervisor:
                     self._balancer_last_action = "Служба замеров недоступна"
                     self._emit_status()
             return
+        initial_204 = results
         light = {**auto, "mode": "fastest"}
         eligible = [n for n in scan if not self._is_degraded(results.get(n["id"], {}), light)[0]]
         eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
@@ -829,8 +902,8 @@ class Supervisor:
             results = measured
         best = self._pick_candidate(scan, results, auto, nid)
         # Hysteresis: in fastest mode, don't flap from a healthy active node for tiny ping gains.
-        if best and nid and best["id"] != nid and mode == "fastest" and nid in results:
-            cur_p = results[nid]
+        cur_p = (results.get(nid) or initial_204.get(nid)) if nid else None
+        if best and nid and best["id"] != nid and mode == "fastest" and cur_p:
             best_p = results[best["id"]]
             if not self._is_degraded(cur_p, auto)[0]:
                 cur_ms = cur_p.get("http204_ms")
@@ -848,7 +921,7 @@ class Supervisor:
             elif nid == best["id"] and self.is_running():
                 self._consecutive_fails = 0
                 self._balancer_state = "ok"
-                self._balancer_last_action = f"Лучший: {self._metric(results[nid])}"
+                self._balancer_last_action = f"Лучший: {self._metric(results.get(nid) or cur_p or {})}"
             elif self.is_running() or connect_if_idle:
                 self._balancer_state = "switching"
                 metric = self._metric(results[best["id"]])

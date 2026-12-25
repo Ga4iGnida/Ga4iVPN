@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import concurrent.futures
+import copy
 import hashlib
 import ipaddress
 import json
@@ -17,6 +19,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def _resolve_data_dir() -> Path:
+    override = os.environ.get("GA4I_DATA_DIR", "").strip()
+    if override:
+        p = Path(override)
+        if p.is_absolute() and not p.is_symlink() and not (hasattr(p, "is_junction") and p.is_junction()):
+            return p
     if os.name == "nt":
         pf = os.environ.get("ProgramFiles")
         local = os.environ.get("LOCALAPPDATA")
@@ -57,16 +64,22 @@ BINARIES = {
 }
 
 
+def _verify_one_binary(name: str, digest: str) -> None:
+    path = DEPS_DIR / name
+    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()) or not path.is_file():
+        raise RuntimeError(f"Файл не найден или является ссылкой: {path}")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise RuntimeError(f"Контрольная сумма {name} не совпадает. Распакуйте официальный архив заново.")
+
+
 def verify_binaries() -> None:
     if DEPS_DIR.is_symlink() or (hasattr(DEPS_DIR, "is_junction") and DEPS_DIR.is_junction()):
         raise RuntimeError(f"Каталог зависимостей является ссылкой: {DEPS_DIR}")
-    for name, digest in BINARIES.items():
-        path = DEPS_DIR / name
-        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()) or not path.is_file():
-            raise RuntimeError(f"Файл не найден или является ссылкой: {path}")
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise RuntimeError(f"Контрольная сумма {name} не совпадает. Распакуйте официальный архив заново.")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_verify_one_binary, name, digest) for name, digest in BINARIES.items()]
+        for fut in futs:
+            fut.result()
 
 
 DEFAULT_SERVICES: list[dict[str, str]] = [
@@ -111,6 +124,7 @@ def default_settings() -> dict[str, Any]:
         },
         "ping_timeout_sec": 5.0,
         "auto_recovery": True,
+        "auto_connect": False,
         "sub_refresh_hours": 0,
         "dpi": {
             "enabled": False,
@@ -159,17 +173,27 @@ def rotate_log(path: Path, max_bytes: int = 1_000_000, backups: int = 2) -> None
 
 
 _STORE_LOCK = threading.RLock()
+_JSON_CACHE: dict[Path, tuple[int, int, int, Any]] = {}
 
 
 def load_json(path: Path, default: Any) -> Any:
     with _STORE_LOCK:
         ensure_dirs()
         if not path.exists():
+            _JSON_CACHE.pop(path, None)
             save_json(path, default)
-            return json.loads(json.dumps(default))
+            return copy.deepcopy(default)
         try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            cached = _JSON_CACHE.get(path)
+            if cached is not None and cached[:3] == sig:
+                return copy.deepcopy(cached[3])
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+            _JSON_CACHE[path] = (*sig, copy.deepcopy(parsed))
+            return parsed
         except Exception as exc:
+            _JSON_CACHE.pop(path, None)
             backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
             try:
                 os.replace(path, backup)
@@ -181,7 +205,7 @@ def load_json(path: Path, default: Any) -> Any:
                     lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Corrupt JSON {path.name} ({exc}); backed up to {backup.name}\n")
             except OSError:
                 pass
-            return json.loads(json.dumps(default))
+            return copy.deepcopy(default)
 
 
 def save_json(path: Path, data: Any) -> None:
@@ -202,6 +226,11 @@ def save_json(path: Path, data: Any) -> None:
                     if attempt == 2:
                         raise
                     time.sleep(0.05)
+            try:
+                st = path.stat()
+                _JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(data))
+            except OSError:
+                _JSON_CACHE.pop(path, None)
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
@@ -248,7 +277,7 @@ def _validate_https_url(value: Any, label: str) -> str:
     from .parsers import is_safe_remote_url
     s = str(value).strip()
     parsed = urlparse(s)
-    if parsed.scheme != "https" or not parsed.netloc or not is_safe_remote_url(s):
+    if parsed.scheme != "https" or not parsed.netloc or not is_safe_remote_url(s, resolve_dns=True):
         raise ValueError(f"{label} должен быть безопасным HTTPS URL")
     return s
 
@@ -303,6 +332,8 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     if not isinstance(av, list):
                         raise ValueError("require_services должен быть списком")
                     nxt[ak] = [s for s in av if isinstance(s, str) and s in allowed_service_ids]
+                else:
+                    raise ValueError(f"Неизвестный ключ auto_switch.{ak}")
             cur["auto_switch"] = nxt
         elif k == "clash_api_listen":
             cur[k] = _validate_loopback_listen(v, k)
@@ -312,9 +343,9 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
             cur[k] = _clamp_int(v, 1280, 9000, k)
         elif k == "ping_timeout_sec":
             cur[k] = _clamp_float(v, 1.0, 30.0, k)
-        elif k == "auto_recovery":
+        elif k in ("auto_recovery", "auto_connect"):
             if not isinstance(v, bool):
-                raise ValueError("auto_recovery должен быть bool")
+                raise ValueError(f"{k} должен быть bool")
             cur[k] = v
         elif k == "sub_refresh_hours":
             cur[k] = _clamp_int(v, 0, 168, "sub_refresh_hours")
@@ -336,6 +367,8 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     nxt_dpi[dk] = _validate_range(dv, 1, 1500, "dpi.length")
                 elif dk == "interval":
                     nxt_dpi[dk] = _validate_range(dv, 0, 500, "dpi.interval")
+                else:
+                    raise ValueError(f"Неизвестный ключ dpi.{dk}")
             cur["dpi"] = nxt_dpi
         elif k in ("srs_base_url", "geoip_srs_base_url"):
             cur[k] = _validate_https_url(v, k)

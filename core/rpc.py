@@ -54,10 +54,34 @@ def get_or_create_token() -> str:
             if tok:
                 return tok
         tok = secrets.token_hex(24)
-        tmp = TOKEN_FILE.with_name(f".{TOKEN_FILE.name}.{os.getpid()}.tmp")
-        tmp.write_text(tok, encoding="utf-8")
-        os.replace(tmp, TOKEN_FILE)
-        return tok
+        # Exclusive atomic creation prevents two services racing on first startup.
+        try:
+            fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(tok)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                TOKEN_FILE.unlink(missing_ok=True)
+                raise
+            return tok
+        except FileExistsError:
+            existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+            tmp = TOKEN_FILE.with_name(f".{TOKEN_FILE.name}.{os.getpid()}.tmp")
+            tmp.write_text(tok, encoding="utf-8")
+            os.replace(tmp, TOKEN_FILE)
+            return tok
+
+
+def host_ok(host_header: str | None, port: int) -> bool:
+    """Defense-in-depth against browser DNS rebinding to localhost."""
+    if not host_header:
+        return True
+    h = host_header.strip().lower()
+    return h in (f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost")
 
 
 def auth_ok(header: str | None, token: str) -> bool:

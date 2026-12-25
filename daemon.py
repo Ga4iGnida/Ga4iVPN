@@ -5,21 +5,24 @@ Closing GUI or tray NEVER stops this daemon or the active VPN!
 """
 from __future__ import annotations
 
+import ctypes
 import ipaddress
 import json
 import platform
 import re
+import signal
 import statistics
 import sys
 import threading
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from core.parsers import fetch_subscription, parse_text_or_config
-from core.platform import get_autostart, harden_data_dir, is_admin, set_autostart
+from core.platform import get_autostart, harden_data_dir, is_admin, open_in_explorer, set_autostart
 from core.rpc import (
     DAEMON_HOST,
     DAEMON_PORT,
@@ -28,6 +31,7 @@ from core.rpc import (
     api_request,
     auth_ok,
     get_or_create_token,
+    host_ok,
     is_service_up,
     read_json_body,
     sanitize_node,
@@ -82,7 +86,8 @@ def _update_hourly_stats(buckets: list[dict[str, int]], *, ok: bool, ms: int | N
     }
 
 
-def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> None:
+def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> dict[str, dict[str, Any]]:
+    merged_out: dict[str, dict[str, Any]] = {}
     with SUP.lock:
         updated = dict(SUP.last_probe_map)
         hist = dict(SUP.probe_history)
@@ -97,30 +102,59 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
                 for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
                     if key in prev:
                         merged[key] = prev[key]
-            # Sliding stability history (last 10 samples) + 24h/7d hourly rollup
-            ts = int(res.get("checked_at") or now)
-            samples = list(hist.get(nid) or [])
-            ok = bool(res.get("http204_ok"))
-            ms = res.get("http204_ms") if isinstance(res.get("http204_ms"), int) else None
-            samples.append({"ok": ok, "ms": ms, "ts": ts})
-            samples = samples[-10:]
-            hist[nid] = samples
-            ok_ms = [s["ms"] for s in samples if s.get("ok") and isinstance(s.get("ms"), int)]
-            rate = sum(1 for s in samples if s.get("ok")) / len(samples)
-            new_buckets, rollup = _update_hourly_stats(stats.get(nid) or [], ok=ok, ms=ms, ts=ts)
-            stats[nid] = new_buckets
-            merged["stability"] = {
-                "success_rate": round(rate, 2),
-                "median_ms": int(statistics.median(ok_ms)) if ok_ms else None,
-                "samples": len(samples),
-                **rollup,
-            }
-            if len(samples) >= 3 and ok and isinstance(merged.get("perf_score"), int):
-                merged["perf_score"] = max(0, min(100, int(round(merged["perf_score"] * (0.65 + 0.35 * rate)))))
+            # Don't penalize node 24h/7d stats when the local PC is offline or probe process failed to start.
+            local_fault = bool(res.get("phys_missing")) or res.get("http204_reason") == "probe error"
+            if local_fault:
+                if "stability" in prev:
+                    merged["stability"] = prev["stability"]
+            else:
+                # Sliding stability history (last 10 samples) + 24h/7d hourly rollup
+                ts = int(res.get("checked_at") or now)
+                samples = list(hist.get(nid) or [])
+                ok = bool(res.get("http204_ok"))
+                ms = res.get("http204_ms") if isinstance(res.get("http204_ms"), int) else None
+                samples.append({"ok": ok, "ms": ms, "ts": ts})
+                samples = samples[-10:]
+                hist[nid] = samples
+                ok_ms = [s["ms"] for s in samples if s.get("ok") and isinstance(s.get("ms"), int)]
+                rate = sum(1 for s in samples if s.get("ok")) / len(samples)
+                new_buckets, rollup = _update_hourly_stats(stats.get(nid) or [], ok=ok, ms=ms, ts=ts)
+                stats[nid] = new_buckets
+                merged["stability"] = {
+                    "success_rate": round(rate, 2),
+                    "median_ms": int(statistics.median(ok_ms)) if ok_ms else None,
+                    "samples": len(samples),
+                    **rollup,
+                }
+                if len(samples) >= 3 and ok and isinstance(merged.get("perf_score"), int):
+                    merged["perf_score"] = max(0, min(100, int(round(merged["perf_score"] * (0.65 + 0.35 * rate)))))
             updated[nid] = merged
+            merged_out[nid] = merged
         SUP.last_probe_map = updated
         SUP.probe_history = hist
         SUP.probe_stats = stats
+        SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
+    return merged_out
+
+
+def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
+    """Prune orphaned probe history/stats and handle active node removal after subscription refresh.
+    Caller must hold SUP.lock.
+    """
+    valid_ids = {n["id"] for n in nodes}
+    SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k in valid_ids}
+    SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k in valid_ids}
+    SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k in valid_ids}
+    if SUP.active_node_id and SUP.active_node_id not in valid_ids:
+        was_running = SUP.is_running()
+        if was_running:
+            SUP._log("Active node was removed by subscription refresh; stopping tunnel.")
+            SUP.stop()
+        SUP.active_node_id = None
+        SUP._save_state(connected=False, node_id=None, engine=None)
+        if was_running and (STORE.get_settings().get("auto_switch") or {}).get("enabled") and nodes:
+            SUP.trigger_balancer(connect_if_idle=True)
+    else:
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
 
@@ -147,6 +181,7 @@ def _scheduled_sub_refresh() -> None:
                 STORE.save_nodes(nodes)
                 STORE.save_subs(subs)
                 SUP.sb_tag_map = {}
+                _reconcile_after_sub_sync(nodes)
                 diff = target.get("last_diff") or {}
                 SUP._log(f"Sub auto-refresh '{target['name']}': +{added} -{diff.get('removed', 0)} ~{diff.get('updated', 0)}")
         except Exception as exc:
@@ -168,7 +203,8 @@ _REDACT_URL_RE = re.compile(r"\bhttps?://[^\s\"'<>]+", re.I)
 _REDACT_QUERY_SECRET_RE = re.compile(r"([?&](?:token|key|secret|password|pass|auth|pbk|sid|sni|uuid|api_key)=)[^&\s\"'<>]+", re.I)
 _REDACT_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _REDACT_IP_CANDIDATE_RE = re.compile(r"(?<![0-9a-zA-Z])(?:[0-9a-fA-F]*:[0-9a-fA-F:.%]*(?:[0-9a-fA-F]|::?)|(?:\d{1,3}\.){3}\d{1,3})(?![0-9a-zA-Z])")
-_REDACT_WINUSER_RE = re.compile(r"([A-Za-z]:\\Users\\)[^\\/\s\"'<>:]+", re.I)
+_REDACT_JSON_SECRET_RE = re.compile(r'("(?:password|public_key|publicKey|secret|short_id|shortId|uuid)"\s*:\s*")[^"]+"', re.I)
+_REDACT_WINUSER_RE = re.compile(r"([A-Za-z]:[/\\]Users[/\\])(?:[^/\\\"'<>:\r\n]+(?=[/\\])|[^/\\\s\"'<>:\r\n]+)", re.I)
 
 
 def _replace_ip(match: re.Match[str]) -> str:
@@ -185,6 +221,7 @@ def _redact(text: str) -> str:
     text = _REDACT_BEARER_RE.sub(r"\1<redacted>", text)
     text = _REDACT_VPN_URI_RE.sub("<vpn-uri>", text)
     text = _REDACT_QUERY_SECRET_RE.sub(r"\1<redacted>", text)
+    text = _REDACT_JSON_SECRET_RE.sub(r'\1<redacted>"', text)
     text = _REDACT_URL_RE.sub("<url>", text)
     text = _REDACT_UUID_RE.sub("<uuid>", text)
     text = _REDACT_IP_CANDIDATE_RE.sub(_replace_ip, text)
@@ -193,7 +230,7 @@ def _redact(text: str) -> str:
 
 _PROFILE_SCHEMA = "ga4ivpn-profile-v1"
 _PROFILE_TOP_KEYS = {"schema", "version", "settings", "split_tun"}
-_EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu")
+_EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "auto_connect", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu")
 
 
 def _export_profile() -> dict[str, Any]:
@@ -252,7 +289,11 @@ def _validate_and_import_profile(body: dict[str, Any]) -> tuple[int, dict[str, A
             if not reloaded:
                 STORE.save_split_tun(prev_split)
                 SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
+                if not SUP.is_running() and SUP.active_node_id:
+                    SUP.start(SUP.active_node_id, force_cold=True)
                 return 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"}
+        if int(STORE.get_settings().get("sub_refresh_hours") or 0) > 0:
+            SUP.start_background_balancer()
     return 200, {"ok": True, "settings": _public_settings(), "split_tun": STORE.get_split_tun(), "reloaded": reloaded}
 
 
@@ -275,7 +316,7 @@ def _export_diagnostics() -> dict[str, Any]:
         "settings": s,
     }
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
+        zf.writestr("summary.json", _redact(json.dumps(summary, ensure_ascii=False, indent=2)))
         for fname in ("ga4ivpn.log", "core.log", "core.log.1", "launcher.log", "daemon-startup.log", "probe_service-startup.log"):
             fpath = LOGS_DIR / fname
             if fpath.is_file():
@@ -284,11 +325,23 @@ def _export_diagnostics() -> dict[str, Any]:
     return {"ok": True, "path": str(zip_path)}
 
 
+def _pythonw_executable() -> str:
+    pyw = ROOT_DIR / "runtime" / "pythonw.exe"
+    if pyw.is_file():
+        return str(pyw)
+    exe = Path(sys.executable)
+    alt = exe.with_name("pythonw.exe")
+    return str(alt) if alt.is_file() else str(exe)
+
+
 def _autostart_command() -> str:
-    bat = ROOT_DIR / "start.bat"
-    if bat.is_file():
-        return f'cmd.exe /c "{bat}" --minimized'
-    return f'"{sys.executable}" "{ROOT_DIR / "launcher.py"}" --minimized'
+    pyw = _pythonw_executable()
+    return f'"{pyw}" "{ROOT_DIR / "launcher.py"}" --minimized'
+
+
+def _autostart_service_command() -> str:
+    pyw = _pythonw_executable()
+    return f'"{pyw}" "{ROOT_DIR / "launcher.py"}" --services --data-dir "{DATA_DIR}"'
 
 
 def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False) -> dict[str, Any]:
@@ -304,8 +357,8 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
     )
     if resp.get("ok"):
         results = resp.get("results") or {}
-        _merge_probes(results, keep_services_on_quick=not full_services)
-        return {"ok": True, "results": results, "via": "probe_service"}
+        merged = _merge_probes(results, keep_services_on_quick=not full_services)
+        return {"ok": True, "results": merged, "via": "probe_service"}
     return {
         "ok": False,
         "results": {},
@@ -360,14 +413,33 @@ def _public_settings() -> dict[str, Any]:
     return {
         "auto_switch": s.get("auto_switch", {}),
         "auto_recovery": bool(s.get("auto_recovery", True)),
+        "auto_connect": bool(s.get("auto_connect", False)),
         "sub_refresh_hours": int(s.get("sub_refresh_hours", 0)),
         "dpi": s.get("dpi", {}),
         "ping_timeout_sec": s.get("ping_timeout_sec", 5.0),
+        "tun_mtu": int(s.get("tun_mtu", 1500)),
         "services": s.get("services", []),
         "sing_box_path": s.get("sing_box_path", ""),
         "xray_path": s.get("xray_path", ""),
         "tun_interface": s.get("tun_interface", "ga4ivpn-tun"),
     }
+
+
+def _is_allowed_open_path(raw_path: str) -> Path | None:
+    if not raw_path:
+        return None
+    try:
+        target = Path(raw_path).resolve()
+    except OSError:
+        return None
+    allowed_roots = (
+        (DATA_DIR / "diagnostics").resolve(),
+        (DATA_DIR / "exports").resolve(),
+        (DATA_DIR / "downloads").resolve(),
+    )
+    if any(target == r or target.is_relative_to(r) for r in allowed_roots) and target.exists():
+        return target
+    return None
 
 
 class DaemonHandler(BaseHTTPRequestHandler):
@@ -377,6 +449,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
+        if not host_ok(self.headers.get("Host"), self.server.server_port):
+            return send_json(self, 403, {"ok": False, "error": "forbidden host"})
         path = urlparse(self.path).path
         if path == "/health":
             return send_json(self, 200, {"ok": True, "service": "ga4ivpn-daemon"})
@@ -427,6 +501,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         send_json(self, 404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
+        if not host_ok(self.headers.get("Host"), self.server.server_port):
+            return send_json(self, 403, {"ok": False, "error": "forbidden host"})
         path = urlparse(self.path).path
         if not auth_ok(self.headers.get("Authorization"), TOKEN):
             return send_json(self, 401, {"ok": False, "error": "unauthorized"})
@@ -454,10 +530,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/toggle":
             nid = body.get("node_id")
             nid_s = nid if isinstance(nid, str) else None
-            if SUP.is_running() and (nid_s is None or nid_s == SUP.active_node_id):
-                res = SUP.stop()
-            else:
-                res = SUP.start(nid_s)
+            with SUP.lock:
+                if SUP.is_running() and (nid_s is None or nid_s == SUP.active_node_id):
+                    res = SUP.stop()
+                else:
+                    res = SUP.start(nid_s)
             return send_json(self, 200, res)
 
         if path == "/api/node/engine":
@@ -574,6 +651,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_nodes(nodes)
                 STORE.save_subs(subs)
                 SUP.sb_tag_map = {}
+                _reconcile_after_sub_sync(nodes)
                 return send_json(self, 200, {"ok": True, "added": added, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
 
         if path == "/api/probe":
@@ -625,6 +703,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         STORE.save_nodes(nodes)
                         STORE.save_subs(subs)
                         SUP.sb_tag_map = {}
+                        _reconcile_after_sub_sync(nodes)
                         return send_json(
                             self,
                             200,
@@ -698,6 +777,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_nodes(nodes)
                 if succeeded:
                     SUP.sb_tag_map = {}
+                    _reconcile_after_sub_sync(nodes)
                 all_failed = succeeded == 0 and bool(errors)
                 payload = {
                     "ok": not all_failed,
@@ -728,20 +808,36 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200, {"ok": True, "split_tun": saved, "reloaded": reloaded})
 
         if path == "/api/settings":
-            try:
-                SUP.save_settings(body)
-            except ValueError as exc:
-                return send_json(self, 400, {"ok": False, "error": str(exc)})
+            reloaded = False
+            with SUP.lock:
+                prev_settings = STORE.get_settings()
+                try:
+                    SUP.save_settings(body)
+                except ValueError as exc:
+                    return send_json(self, 400, {"ok": False, "error": str(exc)})
+                if ("dpi" in body or "tun_mtu" in body) and SUP.is_running():
+                    res = SUP.reload_active()
+                    reloaded = bool(res.get("ok"))
+                    if not reloaded:
+                        SUP.save_settings({k: prev_settings[k] for k in ("dpi", "tun_mtu") if k in prev_settings})
+                        return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить настройки ядра"})
             if int(body.get("sub_refresh_hours") or 0) > 0:
                 SUP.start_background_balancer()
-            return send_json(self, 200, {"ok": True, "settings": _public_settings()})
+            return send_json(self, 200, {"ok": True, "settings": _public_settings(), "reloaded": reloaded})
 
         if path == "/api/autostart":
             enabled = body.get("enabled")
             if not isinstance(enabled, bool):
                 return send_json(self, 400, {"ok": False, "error": "enabled должен быть bool"})
-            ok = set_autostart(enabled, _autostart_command())
+            ok = set_autostart(enabled, _autostart_command(), service_command=_autostart_service_command())
             return send_json(self, 200 if ok else 500, {"ok": ok, "autostart": get_autostart(), **({} if ok else {"error": "Не удалось обновить автозапуск"})})
+
+        if path == "/api/open-path":
+            target = _is_allowed_open_path(str(body.get("path") or ""))
+            if not target:
+                return send_json(self, 400, {"ok": False, "error": "Недопустимый или несуществующий путь"})
+            ok = open_in_explorer(target)
+            return send_json(self, 200 if ok else 500, {"ok": ok, **({} if ok else {"error": "Не удалось открыть Проводник"})})
 
         if path == "/api/diagnostics":
             try:
@@ -766,6 +862,51 @@ class DaemonHandler(BaseHTTPRequestHandler):
         send_json(self, 404, {"ok": False, "error": "not found"})
 
 
+def _auto_connect_on_boot() -> None:
+    """Connect automatically after daemon startup when auto_connect is enabled."""
+    time.sleep(2.0)
+    if SUP._stop_watchdog.is_set() or SUP.is_running():
+        return
+    nodes = STORE.get_nodes()
+    if not nodes or not is_admin():
+        return
+    st = STORE.get_settings()
+    if (st.get("auto_switch") or {}).get("enabled") and is_service_up(PROBE_URL, 1.0):
+        SUP._log("Auto-connect on startup: running background balancer.")
+        SUP.trigger_balancer(connect_if_idle=True)
+    else:
+        SUP._log("Auto-connect on startup: connecting last selected server.")
+        res = SUP.start()
+        if not res.get("ok"):
+            SUP._log(f"Auto-connect failed: {res.get('error', '')}")
+
+
+def _install_shutdown_handlers(server: ExclusiveThreadingHTTPServer) -> Any:
+    def _graceful(*_args: Any) -> None:
+        threading.Thread(target=lambda: (SUP.shutdown(), server.shutdown()), daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _graceful)
+        except Exception:
+            pass
+    if sys.platform == "win32":
+        try:
+            ctrl_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
+            def _win_ctrl(event: int) -> bool:
+                if event in (0, 1, 2, 5, 6):  # CTRL_C, BREAK, CLOSE, LOGOFF, SHUTDOWN
+                    SUP.shutdown()
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+                    return True
+                return False
+            cb = ctrl_type(_win_ctrl)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(cb, True)
+            return cb  # Keep reference alive so GC doesn't collect the callback.
+        except Exception:
+            return None
+    return None
+
+
 def main() -> None:
     from core.store import verify_binaries
     verify_binaries()
@@ -775,7 +916,10 @@ def main() -> None:
     st = STORE.get_settings()
     if (st.get("auto_switch") or {}).get("enabled") or int(st.get("sub_refresh_hours") or 0) > 0:
         SUP.start_background_balancer()
+    if st.get("auto_connect") and STORE.get_nodes():
+        threading.Thread(target=_auto_connect_on_boot, daemon=True).start()
     server = ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)
+    _ctrl_ref = _install_shutdown_handlers(server)
     if sys.stdout:
         print(f"[ga4ivpn-daemon] listening on http://{DAEMON_HOST}:{DAEMON_PORT}", flush=True)
     try:
@@ -785,6 +929,7 @@ def main() -> None:
     finally:
         SUP.shutdown()
         server.server_close()
+        del _ctrl_ref
 
 
 if __name__ == "__main__":

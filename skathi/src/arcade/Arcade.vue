@@ -9,7 +9,7 @@
       <div class="screen">
         <div class="state drag"><span id="statusLabel" role="status">Запуск…</span><span id="currentPing"></span></div>
         <strong id="activeNodeName" class="drag">Ищем серверы…</strong>
-        <div class="meta drag"><span id="activeEngineBadge"></span><span id="activeProtoBadge"></span><span id="mode"></span><span id="balancerState"></span></div>
+        <div class="meta drag"><span id="activeEngineBadge"></span><span id="activeProtoBadge"></span><span id="mode"></span><span id="sessionUptime"></span><span id="balancerState"></span></div>
         <button id="dialogue" title="Показать всю реплику или повторить">
           <span id="quote"></span><span class="speechBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
         </button>
@@ -149,7 +149,7 @@
               <span>Включено</span>
             </label>
           </div>
-          <p class="hint">Опциональная фрагментация TLS ClientHello для обхода DPI (включает <code>tls.fragment</code> в sing-box и <code>freedom.fragment</code> в Xray). По умолчанию выключено.</p>
+          <p class="hint">Опциональная фрагментация TLS ClientHello для обхода DPI: в <code>sing-box</code> включается <code>tls.fragment</code>, а параметры <b>Packets / Length / Interval</b> применяются к <code>Xray</code> (<code>freedom.fragment</code>). При сохранении активное подключение перезапустится.</p>
           <div class="grid-2">
             <label class="field-block">
               <span class="field-label">Packets (<code>tlshello</code> или <code>1-3</code>):</span>
@@ -173,11 +173,20 @@
       <!-- TAB: AUTO-SWITCH -->
       <section class="tab" id="tab-auto">
         <div class="card">
+          <h3>Общие настройки</h3>
           <label class="switch"><input type="checkbox" id="compactMode" /> Компактный классический вид (без аркадной темы и озвучки)</label>
           <label class="switch"><input type="checkbox" id="asRecovery" checked /> Автовосстановление соединения (после краша ядра, сна и смены сети)</label>
-          <label class="switch"><input type="checkbox" id="asAutostart" /> Автозапуск с Windows (свёрнутым в трей)</label>
+          <label class="switch"><input type="checkbox" id="asAutostart" /> Автозапуск с Windows (свёрнутым в трей, без UAC через Планировщик)</label>
+          <label class="switch"><input type="checkbox" id="asAutoConnect" /> Подключаться автоматически при запуске приложения</label>
           <label class="switch"><input type="checkbox" id="linkProfile" checked /> Менять режим балансера вместе с бойцом</label>
-          <div class="hint">Билли — минимальный пинг (Health + RTT). Ван — проверка критичных сервисов + лучший Performance Score (скорость, TTFB, джиттер). Рикардо — плавная ротация топ-3 здоровых серверов в пределах лимита пинга.</div>
+          <div class="row">
+            <label class="field-label" for="asMode">Режим балансера:</label>
+            <select id="asMode" class="input select" aria-label="Режим балансера">
+              <option value="fastest">Самый быстрый (минимальный пинг + гистерезис)</option>
+              <option value="services">По сервисам (критичные сервисы + лучший Score)</option>
+              <option value="rotate">По кругу (ротация топ-3 здоровых серверов)</option>
+            </select>
+          </div>
           <div class="hint">Балансер работает полностью в фоне в <code>daemon.py</code>. Нажмите кнопку с молнией или включите переключатель ниже — клиент сам будет следить за здоровьем и скоростью, без блокирующих окон.</div>
         </div>
         <div class="card">
@@ -211,7 +220,7 @@
             </label>
             <label class="field-block">
               <span class="field-label">Пауза между переключениями (сек):</span>
-              <input type="number" id="asCooldown" class="input" min="30" max="1800" />
+              <input type="number" id="asCooldown" class="input" min="0" max="1800" />
             </label>
           </div>
           <label class="switch mt">
@@ -223,7 +232,7 @@
             <span>Разрешить переключение между <b>sing-box</b> ↔ <b>xray</b></span>
           </label>
           <div class="field-block mt">
-            <div class="field-label">Критичные сервисы:</div>
+            <div class="field-label">Критичные сервисы <small>(если не выбрано ни одного — проверяются все 5)</small>:</div>
             <div id="reqSvcChips" class="chips"></div>
           </div>
           <div class="row mt">
@@ -269,12 +278,12 @@
         <button data-open="nodes">Серверы</button>
         <button data-open="import" title="Импорт (Ctrl+I)">Импорт</button>
         <button data-open="split">Split-TUN</button>
-        <button data-open="auto">Автовыбор</button>
+        <button data-open="auto">Настройки</button>
         <button data-open="logs">Журнал</button>
       </nav><span id="statusCount">Серверов <b id="count"></b></span><span hidden id="tip">Enter • Подключить &nbsp; / &nbsp; ПКМ • Действия</span><button id="updateBadge" title="Проверить обновления">v—</button><button data-open="logs" id="liveState"></button><button id="resize" title="Изменить размер">◢</button></footer>
   </main>
       <!-- Toast -->
-      <div role="status" id="toast" class="toast hidden"></div>
+      <div role="status" id="toast" class="toast hidden"><span id="toastText"></span><button id="toastAction" class="btn sm hidden"></button></div>
 
       <!-- Ping Progress Bar -->
       <div id="probeProgress" class="probe-progress hidden">
@@ -298,6 +307,18 @@
       <div class="row space-between">
         <button class="btn" id="renameCancelBtn">Отмена</button>
         <button class="btn btn-gold" id="renameSaveBtn">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Action Modal -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Подтверждение">
+    <div class="modal-box">
+      <h3 id="confirmTitle">Подтвердите действие</h3>
+      <p id="confirmMessage" class="hint"></p>
+      <div class="row space-between">
+        <button class="btn" id="confirmCancelBtn">Отмена</button>
+        <button class="btn btn-danger" id="confirmOkBtn">Удалить</button>
       </div>
     </div>
   </div>
@@ -443,7 +464,13 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .logs-box{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Consolas,monospace;max-height:33vh;overflow:auto}
 .toast,.probe-progress,.ctx-menu,.modal-box{background:#303337;border:1px solid #696e73;box-shadow:0 12px 45px #0009;border-radius:3px}
 .toast,.probe-progress{position:fixed;bottom:calc(13vh + 8px);left:50%;transform:translateX(-50%);z-index:20;padding:14px 18px;max-width:65vw;overflow-wrap:anywhere;user-select:text}
+.toast{display:flex;align-items:center;gap:12px}
 .toast.err{color:#ffb4be}
+.btn-danger{color:#fff;background:#b83e32;box-shadow:inset 1px 1px #e2786a,inset -1px -2px #7a2119,0 2px #131619}
+.btn-danger:hover{background:#d44d3f}
+.onboard{align-items:flex-start;max-width:560px;margin:24px auto;padding:24px!important;border:1px solid var(--border);background:#1b1e23;border-radius:4px}
+.stab-pill{font:11px Consolas;color:var(--muted);margin-left:4px}
+.selected .stab-pill{color:inherit;opacity:.85}
 .probe-progress{width:55vw}
 .probe-progress-top{display:flex;justify-content:space-between}
 .probe-track{height:3px;overflow:hidden;background:#151719;margin-top:8px}

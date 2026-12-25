@@ -13,7 +13,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.3.2"
+FALLBACK_VERSION = "2.4.0"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
@@ -158,7 +158,16 @@ def download_and_verify_update(target_dir: Path, timeout: float = 30.0) -> dict[
             sess.trust_env = False
             with sess.get(sha_url, timeout=timeout, stream=True) as sr:
                 sr.raise_for_status()
-                raw_sha = sr.raw.read(4096).decode("ascii", errors="ignore")
+                sha_chunks: list[bytes] = []
+                sha_total = 0
+                for chunk in sr.iter_content(chunk_size=1024):
+                    if not chunk:
+                        continue
+                    sha_chunks.append(chunk)
+                    sha_total += len(chunk)
+                    if sha_total >= 4096:
+                        break
+                raw_sha = b"".join(sha_chunks)[:4096].decode("ascii", errors="ignore")
             m = re.search(r"\b([0-9a-fA-F]{64})\b", raw_sha)
             if not m:
                 return {"ok": False, "error": "Некорректный формат файла .sha256"}
