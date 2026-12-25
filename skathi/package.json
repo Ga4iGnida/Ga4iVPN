@@ -1,0 +1,25 @@
+{
+  "name": "skathi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "bun sync.mjs",
+    "dev": "bun run sync && sk dev",
+    "build": "bun run sync && sk build",
+    "publish": "bun run sync && sk publish",
+    "check": "sk check",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "@skathi-native/runtime": "^0.15.0",
+    "vue": "^3.5"
+  },
+  "devDependencies": {
+    "@skathi-native/cli": "^0.15.0",
+    "vite-plus": "^1.7.0",
+    "@vitejs/plugin-vue": "^6.0.11",
+    "typescript": "^6",
+    "vue-tsc": "^3"
+  }
+}

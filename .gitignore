@@ -1,0 +1,24 @@
+# Runtime data, credentials, VPN configs, tokens, logs (NEVER commit!)
+data/
+deps/
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Skathi build outputs & duplicated synced web/ copy
+skathi/node_modules/
+skathi/dist/
+skathi/web/
+
+# Misc local / OS files
+*.log
+*.pid
+*.flag
+*.original
+*.tmp
+.DS_Store
+Thumbs.db

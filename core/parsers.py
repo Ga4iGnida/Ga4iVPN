@@ -1,0 +1,692 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import urllib.parse
+from typing import Any
+
+import requests
+import yaml
+
+
+def _b64_decode(s: str) -> str:
+    raw = s.strip().replace("\r", "").replace("\n", "")
+    # URL-safe variants too
+    pad = (-len(raw)) % 4
+    raw += "=" * pad
+    try:
+        return base64.b64decode(raw).decode("utf-8", errors="ignore")
+    except Exception:
+        return base64.urlsafe_b64decode(raw).decode("utf-8", errors="ignore")
+
+
+def make_node_id(group: str, name: str, server: str, port: int, proto: str, extra: str = "") -> str:
+    h = hashlib.sha1(f"{group}|{name}|{server}|{port}|{proto}|{extra}".encode("utf-8")).hexdigest()[:10]
+    return f"{proto}-{h}"
+
+
+def _bool_param(val: Any) -> bool:
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_vless(uri: str, group: str) -> dict[str, Any]:
+    u = urllib.parse.urlparse(uri)
+    uuid = urllib.parse.unquote(u.username or "")
+    host = u.hostname or ""
+    port = u.port or 443
+    name = urllib.parse.unquote(u.fragment) if u.fragment else f"VLESS {host}:{port}"
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+
+    net_type = q.get("type", "tcp").lower()
+    security = q.get("security", "none").lower()
+    sni = q.get("sni") or q.get("peer") or host
+    fp = q.get("fp") or "chrome"
+    alpn = [a.strip() for a in q.get("alpn", "").split(",") if a.strip()]
+    flow = q.get("flow", "")
+    insecure = _bool_param(q.get("allowInsecure") or q.get("allow_insecure") or q.get("insecure"))
+    has_pq = _bool_param(q.get("support-x25519mlkem768"))
+
+    # Sing-box outbound
+    sb: dict[str, Any] = {
+        "type": "vless",
+        "tag": name,
+        "server": host,
+        "server_port": port,
+        "uuid": uuid,
+    }
+    if flow:
+        sb["flow"] = flow
+    if security in ("tls", "reality"):
+        tls: dict[str, Any] = {"enabled": True, "server_name": sni}
+        if insecure:
+            tls["insecure"] = True
+        if alpn:
+            tls["alpn"] = alpn
+        if fp:
+            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        if security == "reality":
+            tls["reality"] = {
+                "enabled": True,
+                "public_key": q.get("pbk", ""),
+                "short_id": q.get("sid", ""),
+            }
+        sb["tls"] = tls
+
+    if net_type == "ws":
+        tr: dict[str, Any] = {"type": "ws", "path": q.get("path", "/")}
+        ws_host = q.get("host")
+        if ws_host:
+            tr["headers"] = {"Host": ws_host}
+        sb["transport"] = tr
+    elif net_type == "grpc":
+        sb["transport"] = {"type": "grpc", "service_name": q.get("serviceName") or q.get("service_name") or ""}
+    elif net_type in ("httpupgrade",):
+        tr = {"type": "httpupgrade", "path": q.get("path", "/")}
+        if q.get("host"):
+            tr["host"] = q["host"]
+        sb["transport"] = tr
+
+    # Xray outbound (preserves REALITY PQ flags like support-x25519mlkem768 / spiderX)
+    user_obj: dict[str, Any] = {"id": uuid, "encryption": q.get("encryption", "none")}
+    if flow:
+        user_obj["flow"] = flow
+    xr_stream: dict[str, Any] = {"network": net_type, "security": security if security in ("tls", "reality") else "none"}
+    if security == "tls":
+        tls_settings: dict[str, Any] = {"serverName": sni, "allowInsecure": insecure}
+        if alpn:
+            tls_settings["alpn"] = alpn
+        if fp:
+            tls_settings["fingerprint"] = fp
+        xr_stream["tlsSettings"] = tls_settings
+    elif security == "reality":
+        reality_settings: dict[str, Any] = {
+            "serverName": sni,
+            "fingerprint": fp or "chrome",
+            "publicKey": q.get("pbk", ""),
+            "shortId": q.get("sid", ""),
+            "spiderX": q.get("spx", "/"),
+        }
+        if q.get("pqv"):
+            reality_settings["mldsa65Verify"] = q["pqv"]
+        xr_stream["realitySettings"] = reality_settings
+
+    if net_type == "ws":
+        ws_s: dict[str, Any] = {"path": q.get("path", "/")}
+        if q.get("host"):
+            ws_s["host"] = q["host"]
+            ws_s["headers"] = {"Host": q["host"]}
+        xr_stream["wsSettings"] = ws_s
+    elif net_type == "grpc":
+        xr_stream["grpcSettings"] = {"serviceName": q.get("serviceName") or q.get("service_name") or ""}
+
+    xr: dict[str, Any] = {
+        "tag": "proxy",
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": host, "port": port, "users": [user_obj]}]},
+        "streamSettings": xr_stream,
+    }
+
+    engine = "xray" if has_pq else "sing-box"
+    extra = f"{net_type}|{security}|{q.get('path','')}|{q.get('sid','')}|{q.get('spx','')}"
+    return {
+        "id": make_node_id(group, name, host, port, "vless", extra),
+        "name": name,
+        "group": group,
+        "protocol": "vless",
+        "transport": net_type,
+        "security": security,
+        "server": host,
+        "server_port": port,
+        "engine": engine,
+        "supports_xray": True,
+        "supports_singbox": not has_pq,
+        "source_uri": uri,
+        "outbound_sb": sb,
+        "outbound_xr": xr,
+    }
+
+
+def _parse_vmess(uri: str, group: str) -> dict[str, Any]:
+    raw = uri[len("vmess://"):]
+    data = json.loads(_b64_decode(raw))
+    host = str(data.get("add", ""))
+    port = int(data.get("port", 443))
+    uuid = str(data.get("id", ""))
+    aid = int(data.get("aid", 0) or 0)
+    scy = str(data.get("scy") or "auto")
+    net = str(data.get("net") or "tcp").lower()
+    tls_flag = str(data.get("tls", "")).lower() == "tls"
+    sni = str(data.get("sni") or data.get("host") or host)
+    name = str(data.get("ps") or f"VMess {host}:{port}")
+    path = str(data.get("path") or "/")
+    ws_host = str(data.get("host") or "")
+    fp = str(data.get("fp") or "chrome")
+    alpn = [a.strip() for a in str(data.get("alpn", "")).split(",") if a.strip()]
+
+    sb: dict[str, Any] = {
+        "type": "vmess",
+        "tag": name,
+        "server": host,
+        "server_port": port,
+        "uuid": uuid,
+        "security": scy,
+        "alter_id": aid,
+    }
+    if tls_flag:
+        tls: dict[str, Any] = {"enabled": True, "server_name": sni, "utls": {"enabled": True, "fingerprint": fp}}
+        if alpn:
+            tls["alpn"] = alpn
+        sb["tls"] = tls
+    if net == "ws":
+        tr: dict[str, Any] = {"type": "ws", "path": path}
+        if ws_host:
+            tr["headers"] = {"Host": ws_host}
+        sb["transport"] = tr
+    elif net == "grpc":
+        sb["transport"] = {"type": "grpc", "service_name": path}
+
+    xr_stream: dict[str, Any] = {"network": net, "security": "tls" if tls_flag else "none"}
+    if tls_flag:
+        ts: dict[str, Any] = {"serverName": sni, "fingerprint": fp}
+        if alpn:
+            ts["alpn"] = alpn
+        xr_stream["tlsSettings"] = ts
+    if net == "ws":
+        ws_s: dict[str, Any] = {"path": path}
+        if ws_host:
+            ws_s["headers"] = {"Host": ws_host}
+        xr_stream["wsSettings"] = ws_s
+    elif net == "grpc":
+        xr_stream["grpcSettings"] = {"serviceName": path}
+
+    xr: dict[str, Any] = {
+        "tag": "proxy",
+        "protocol": "vmess",
+        "settings": {"vnext": [{"address": host, "port": port, "users": [{"id": uuid, "alterId": aid, "security": scy}]}]},
+        "streamSettings": xr_stream,
+    }
+    return {
+        "id": make_node_id(group, name, host, port, "vmess", f"{net}|{path}"),
+        "name": name,
+        "group": group,
+        "protocol": "vmess",
+        "transport": net,
+        "security": "tls" if tls_flag else "none",
+        "server": host,
+        "server_port": port,
+        "engine": "sing-box",
+        "supports_xray": True,
+        "supports_singbox": True,
+        "source_uri": uri,
+        "outbound_sb": sb,
+        "outbound_xr": xr,
+    }
+
+
+def _parse_trojan(uri: str, group: str) -> dict[str, Any]:
+    u = urllib.parse.urlparse(uri)
+    password = urllib.parse.unquote(u.username or "")
+    host = u.hostname or ""
+    port = u.port or 443
+    name = urllib.parse.unquote(u.fragment) if u.fragment else f"Trojan {host}:{port}"
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+    net = q.get("type", "tcp").lower()
+    sni = q.get("sni") or q.get("peer") or host
+    fp = q.get("fp") or "chrome"
+    alpn = [a.strip() for a in q.get("alpn", "").split(",") if a.strip()]
+    insecure = _bool_param(q.get("allowInsecure") or q.get("allow_insecure"))
+
+    sb: dict[str, Any] = {
+        "type": "trojan",
+        "tag": name,
+        "server": host,
+        "server_port": port,
+        "password": password,
+        "tls": {"enabled": True, "server_name": sni, "utls": {"enabled": True, "fingerprint": fp}},
+    }
+    if insecure:
+        sb["tls"]["insecure"] = True
+    if alpn:
+        sb["tls"]["alpn"] = alpn
+    if net == "ws":
+        tr: dict[str, Any] = {"type": "ws", "path": q.get("path", "/")}
+        if q.get("host"):
+            tr["headers"] = {"Host": q["host"]}
+        sb["transport"] = tr
+    elif net == "grpc":
+        sb["transport"] = {"type": "grpc", "service_name": q.get("serviceName") or q.get("service_name") or ""}
+
+    xr_stream: dict[str, Any] = {"network": net, "security": "tls", "tlsSettings": {"serverName": sni, "allowInsecure": insecure, "fingerprint": fp}}
+    if alpn:
+        xr_stream["tlsSettings"]["alpn"] = alpn
+    if net == "ws":
+        ws_s: dict[str, Any] = {"path": q.get("path", "/")}
+        if q.get("host"):
+            ws_s["headers"] = {"Host": q["host"]}
+        xr_stream["wsSettings"] = ws_s
+    elif net == "grpc":
+        xr_stream["grpcSettings"] = {"serviceName": q.get("serviceName") or q.get("service_name") or ""}
+
+    xr: dict[str, Any] = {
+        "tag": "proxy",
+        "protocol": "trojan",
+        "settings": {"servers": [{"address": host, "port": port, "password": password}]},
+        "streamSettings": xr_stream,
+    }
+    return {
+        "id": make_node_id(group, name, host, port, "trojan", f"{net}|{q.get('serviceName','')}"),
+        "name": name,
+        "group": group,
+        "protocol": "trojan",
+        "transport": net,
+        "security": "tls",
+        "server": host,
+        "server_port": port,
+        "engine": "sing-box",
+        "supports_xray": True,
+        "supports_singbox": True,
+        "source_uri": uri,
+        "outbound_sb": sb,
+        "outbound_xr": xr,
+    }
+
+
+def _parse_tuic(uri: str, group: str) -> dict[str, Any]:
+    u = urllib.parse.urlparse(uri)
+    uuid = urllib.parse.unquote(u.username or "")
+    password = urllib.parse.unquote(u.password or "")
+    host = u.hostname or ""
+    port = u.port or 443
+    name = urllib.parse.unquote(u.fragment) if u.fragment else f"TUIC {host}:{port}"
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+    sni = q.get("sni") or host
+    alpn = [a.strip() for a in q.get("alpn", "h3").split(",") if a.strip()]
+    insecure = _bool_param(q.get("allow_insecure") or q.get("allowInsecure"))
+
+    sb: dict[str, Any] = {
+        "type": "tuic",
+        "tag": name,
+        "server": host,
+        "server_port": port,
+        "uuid": uuid,
+        "password": password,
+        "congestion_control": q.get("congestion_control", "bbr"),
+        "udp_relay_mode": q.get("udp_relay_mode", "native"),
+        "tls": {"enabled": True, "server_name": sni, "alpn": alpn},
+    }
+    if insecure:
+        sb["tls"]["insecure"] = True
+
+    return {
+        "id": make_node_id(group, name, host, port, "tuic", f"{sni}"),
+        "name": name,
+        "group": group,
+        "protocol": "tuic",
+        "transport": "quic",
+        "security": "tls",
+        "server": host,
+        "server_port": port,
+        "engine": "sing-box",
+        "supports_xray": False,
+        "supports_singbox": True,
+        "source_uri": uri,
+        "outbound_sb": sb,
+        "outbound_xr": None,
+    }
+
+
+def _parse_hysteria2(uri: str, group: str) -> dict[str, Any]:
+    u = urllib.parse.urlparse(uri)
+    password = urllib.parse.unquote(u.username or "")
+    if u.password:
+        password = f"{password}:{urllib.parse.unquote(u.password)}"
+    host = u.hostname or ""
+    port = u.port or 443
+    name = urllib.parse.unquote(u.fragment) if u.fragment else f"Hy2 {host}:{port}"
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()}
+    sni = q.get("sni") or host
+    insecure = _bool_param(q.get("insecure") or q.get("allowInsecure"))
+
+    sb: dict[str, Any] = {
+        "type": "hysteria2",
+        "tag": name,
+        "server": host,
+        "server_port": port,
+        "password": password,
+        "tls": {"enabled": True, "server_name": sni, "alpn": ["h3"]},
+    }
+    if insecure:
+        sb["tls"]["insecure"] = True
+    if q.get("obfs"):
+        sb["obfs"] = {"type": q["obfs"], "password": q.get("obfs-password", "")}
+
+    return {
+        "id": make_node_id(group, name, host, port, "hysteria2", sni),
+        "name": name,
+        "group": group,
+        "protocol": "hysteria2",
+        "transport": "quic",
+        "security": "tls",
+        "server": host,
+        "server_port": port,
+        "engine": "sing-box",
+        "supports_xray": False,
+        "supports_singbox": True,
+        "source_uri": uri,
+        "outbound_sb": sb,
+        "outbound_xr": None,
+    }
+
+
+def _parse_ss(uri: str, group: str) -> dict[str, Any]:
+    u = urllib.parse.urlparse(uri)
+    name = urllib.parse.unquote(u.fragment) if u.fragment else "SS"
+    if u.hostname and u.port and u.username:
+        user_info = urllib.parse.unquote(u.username)
+        if ":" not in user_info:
+            user_info = _b64_decode(user_info)
+        method, _, password = user_info.partition(":")
+        host, port = u.hostname, u.port
+    else:
+        body = uri[len("ss://"):].split("#", 1)[0]
+        decoded = _b64_decode(body)
+        creds, _, addr = decoded.rpartition("@")
+        method, _, password = creds.partition(":")
+        host, _, port_s = addr.rpartition(":")
+        port = int(port_s)
+    if name == "SS":
+        name = f"SS {host}:{port}"
+
+    sb = {"type": "shadowsocks", "tag": name, "server": host, "server_port": port, "method": method, "password": password}
+    xr = {
+        "tag": "proxy",
+        "protocol": "shadowsocks",
+        "settings": {"servers": [{"address": host, "port": port, "method": method, "password": password}]},
+    }
+    return {
+        "id": make_node_id(group, name, host, port, "shadowsocks", method),
+        "name": name,
+        "group": group,
+        "protocol": "shadowsocks",
+        "transport": "tcp",
+        "security": "none",
+        "server": host,
+        "server_port": port,
+        "engine": "sing-box",
+        "supports_xray": True,
+        "supports_singbox": True,
+        "source_uri": uri,
+        "outbound_sb": sb,
+        "outbound_xr": xr,
+    }
+
+
+def parse_uri(uri: str, group: str = "Imported") -> dict[str, Any] | None:
+    s = uri.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith("vless://"):
+        return _parse_vless(s, group)
+    if low.startswith("vmess://"):
+        return _parse_vmess(s, group)
+    if low.startswith("trojan://"):
+        return _parse_trojan(s, group)
+    if low.startswith("tuic://"):
+        return _parse_tuic(s, group)
+    if low.startswith("hysteria2://") or low.startswith("hy2://"):
+        return _parse_hysteria2(s, group)
+    if low.startswith("ss://"):
+        return _parse_ss(s, group)
+    return None
+
+
+def _node_from_sb_outbound(ob: dict[str, Any], group: str) -> dict[str, Any] | None:
+    otype = str(ob.get("type", "")).lower()
+    if otype in ("direct", "block", "dns", "selector", "urltest", ""):
+        return None
+    name = str(ob.get("tag") or f"{otype} {ob.get('server', '')}")
+    server = str(ob.get("server") or "")
+    port = int(ob.get("server_port") or 443)
+    tr = ob.get("transport") or {}
+    net = tr.get("type") or ("quic" if otype in ("tuic", "hysteria2") else "tcp")
+    tls = ob.get("tls") or {}
+    sec = "reality" if (tls.get("reality") or {}).get("enabled") else ("tls" if tls.get("enabled") else "none")
+    copy_ob = json.loads(json.dumps(ob))
+    supports_xr = otype in ("vless", "vmess", "trojan", "shadowsocks")
+    return {
+        "id": make_node_id(group, name, server, port, otype, f"{net}|{sec}"),
+        "name": name,
+        "group": group,
+        "protocol": otype,
+        "transport": net,
+        "security": sec,
+        "server": server,
+        "server_port": port,
+        "engine": "sing-box",
+        "supports_xray": supports_xr,
+        "supports_singbox": True,
+        "source_uri": "",
+        "outbound_sb": copy_ob,
+        "outbound_xr": _sb_to_xray_outbound(copy_ob) if supports_xr else None,
+    }
+
+
+def _sb_to_xray_outbound(ob: dict[str, Any]) -> dict[str, Any] | None:
+    otype = ob.get("type", "").lower()
+    server = ob.get("server", "")
+    port = int(ob.get("server_port", 443))
+    tls = ob.get("tls") or {}
+    tr = ob.get("transport") or {}
+    net = tr.get("type", "tcp")
+
+    stream: dict[str, Any] = {"network": net, "security": "none"}
+    if tls.get("enabled"):
+        if (tls.get("reality") or {}).get("enabled"):
+            stream["security"] = "reality"
+            stream["realitySettings"] = {
+                "serverName": tls.get("server_name", server),
+                "fingerprint": (tls.get("utls") or {}).get("fingerprint", "chrome"),
+                "publicKey": tls["reality"].get("public_key", ""),
+                "shortId": tls["reality"].get("short_id", ""),
+                "spiderX": "/",
+            }
+        else:
+            stream["security"] = "tls"
+            ts: dict[str, Any] = {
+                "serverName": tls.get("server_name", server),
+                "allowInsecure": bool(tls.get("insecure", False)),
+            }
+            if tls.get("alpn"):
+                ts["alpn"] = tls["alpn"]
+            if (tls.get("utls") or {}).get("fingerprint"):
+                ts["fingerprint"] = tls["utls"]["fingerprint"]
+            stream["tlsSettings"] = ts
+
+    if net == "ws":
+        ws_s: dict[str, Any] = {"path": tr.get("path", "/")}
+        if tr.get("headers"):
+            ws_s["headers"] = tr["headers"]
+        stream["wsSettings"] = ws_s
+    elif net == "grpc":
+        stream["grpcSettings"] = {"serviceName": tr.get("service_name", "")}
+
+    if otype == "vless":
+        u: dict[str, Any] = {"id": ob.get("uuid", ""), "encryption": "none"}
+        if ob.get("flow"):
+            u["flow"] = ob["flow"]
+        return {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": server, "port": port, "users": [u]}]}, "streamSettings": stream}
+    if otype == "vmess":
+        return {
+            "tag": "proxy",
+            "protocol": "vmess",
+            "settings": {"vnext": [{"address": server, "port": port, "users": [{"id": ob.get("uuid", ""), "alterId": int(ob.get("alter_id", 0)), "security": ob.get("security", "auto")}]}]},
+            "streamSettings": stream,
+        }
+    if otype == "trojan":
+        return {"tag": "proxy", "protocol": "trojan", "settings": {"servers": [{"address": server, "port": port, "password": ob.get("password", "")}]}, "streamSettings": stream}
+    if otype == "shadowsocks":
+        return {"tag": "proxy", "protocol": "shadowsocks", "settings": {"servers": [{"address": server, "port": port, "method": ob.get("method", ""), "password": ob.get("password", "")}]}}
+    return None
+
+
+def _nodes_from_clash_yaml(text: str, group: str) -> list[dict[str, Any]]:
+    data = yaml.safe_load(text)
+    if not isinstance(data, dict) or not isinstance(data.get("proxies"), list):
+        return []
+    out: list[dict[str, Any]] = []
+    for p in data["proxies"]:
+        if not isinstance(p, dict):
+            continue
+        ptype = str(p.get("type", "")).lower()
+        name = str(p.get("name", ptype))
+        server = str(p.get("server", ""))
+        port = int(p.get("port", 443))
+        if ptype == "vless":
+            ob: dict[str, Any] = {"type": "vless", "tag": name, "server": server, "server_port": port, "uuid": p.get("uuid", "")}
+            if p.get("flow"):
+                ob["flow"] = p["flow"]
+            if p.get("tls"):
+                tls: dict[str, Any] = {"enabled": True, "server_name": p.get("servername") or server}
+                if p.get("skip-cert-verify"):
+                    tls["insecure"] = True
+                if p.get("alpn"):
+                    tls["alpn"] = p["alpn"]
+                if p.get("client-fingerprint"):
+                    tls["utls"] = {"enabled": True, "fingerprint": p["client-fingerprint"]}
+                if isinstance(p.get("reality-opts"), dict):
+                    tls["reality"] = {
+                        "enabled": True,
+                        "public_key": p["reality-opts"].get("public-key", ""),
+                        "short_id": str(p["reality-opts"].get("short-id", "")),
+                    }
+                ob["tls"] = tls
+            net = p.get("network", "tcp")
+            if net == "ws" and isinstance(p.get("ws-opts"), dict):
+                ob["transport"] = {"type": "ws", "path": p["ws-opts"].get("path", "/"), **({"headers": p["ws-opts"]["headers"]} if p["ws-opts"].get("headers") else {})}
+            elif net == "grpc" and isinstance(p.get("grpc-opts"), dict):
+                ob["transport"] = {"type": "grpc", "service_name": p["grpc-opts"].get("grpc-service-name", "")}
+            n = _node_from_sb_outbound(ob, group)
+            if n:
+                out.append(n)
+        elif ptype == "trojan":
+            ob = {
+                "type": "trojan",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "password": p.get("password", ""),
+                "tls": {"enabled": True, "server_name": p.get("sni") or server, "insecure": bool(p.get("skip-cert-verify", False))},
+            }
+            n = _node_from_sb_outbound(ob, group)
+            if n:
+                out.append(n)
+        elif ptype == "hysteria2":
+            ob = {
+                "type": "hysteria2",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "password": p.get("password", ""),
+                "tls": {"enabled": True, "server_name": p.get("sni") or server, "alpn": ["h3"], "insecure": bool(p.get("skip-cert-verify", False))},
+            }
+            if p.get("obfs"):
+                ob["obfs"] = {"type": p["obfs"], "password": p.get("obfs-password", "")}
+            n = _node_from_sb_outbound(ob, group)
+            if n:
+                out.append(n)
+        elif ptype == "tuic":
+            ob = {
+                "type": "tuic",
+                "tag": name,
+                "server": server,
+                "server_port": port,
+                "uuid": p.get("uuid", ""),
+                "password": p.get("password", ""),
+                "congestion_control": p.get("congestion-controller", "bbr"),
+                "udp_relay_mode": p.get("udp-relay-mode", "native"),
+                "tls": {"enabled": True, "server_name": p.get("sni") or server, "alpn": p.get("alpn") or ["h3"], "insecure": bool(p.get("skip-cert-verify", False))},
+            }
+            n = _node_from_sb_outbound(ob, group)
+            if n:
+                out.append(n)
+        elif ptype == "ss":
+            ob = {"type": "shadowsocks", "tag": name, "server": server, "server_port": port, "method": p.get("cipher", ""), "password": p.get("password", "")}
+            n = _node_from_sb_outbound(ob, group)
+            if n:
+                out.append(n)
+    return out
+
+
+def parse_text_or_config(text: str, group: str = "Imported") -> list[dict[str, Any]]:
+    s = text.strip()
+    if not s:
+        return []
+
+    # 1. Try JSON (sing-box config or single outbound or xray config)
+    if s.startswith("{") or s.startswith("["):
+        try:
+            data = json.loads(s)
+            if isinstance(data, dict) and isinstance(data.get("outbounds"), list):
+                nodes: list[dict[str, Any]] = []
+                for ob in data["outbounds"]:
+                    if not isinstance(ob, dict):
+                        continue
+                    if "type" in ob:
+                        n = _node_from_sb_outbound(ob, group)
+                        if n:
+                            nodes.append(n)
+                if nodes:
+                    return nodes
+            if isinstance(data, dict) and "type" in data:
+                n = _node_from_sb_outbound(data, group)
+                return [n] if n else []
+        except Exception:
+            pass
+
+    # 2. Try direct URIs line by line
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    uri_nodes: list[dict[str, Any]] = []
+    for ln in lines:
+        n = parse_uri(ln, group)
+        if n:
+            uri_nodes.append(n)
+    if uri_nodes:
+        return uri_nodes
+
+    # 3. Try Clash YAML
+    if "proxies:" in s:
+        try:
+            nodes = _nodes_from_clash_yaml(s, group)
+            if nodes:
+                return nodes
+        except Exception:
+            pass
+
+    # 4. Try base64-encoded subscription
+    decoded = _b64_decode(s)
+    if decoded and any(p in decoded for p in ("://", "proxies:", '"outbounds"')):
+        return parse_text_or_config(decoded, group)
+
+    return []
+
+
+def fetch_subscription(url: str, group: str | None = None, timeout: int = 12) -> tuple[str, list[dict[str, Any]]]:
+    resp = requests.get(
+        url,
+        timeout=timeout,
+        headers={"User-Agent": "Ga4iVPN/1.0 (sing-box; xray)"},
+    )
+    resp.raise_for_status()
+    derived_group = group or urllib.parse.urlparse(url).hostname or "Subscription"
+    # Check Content-Disposition / Profile-Title header
+    if not group:
+        pt = resp.headers.get("profile-title") or resp.headers.get("Profile-Title")
+        if pt:
+            pt = pt.strip()
+            if pt.lower().startswith("base64:"):
+                pt = _b64_decode(pt[7:]).strip() or derived_group
+            derived_group = pt
+    nodes = parse_text_or_config(resp.text, group=derived_group)
+    return derived_group, nodes

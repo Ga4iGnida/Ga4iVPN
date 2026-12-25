@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from .store import COUNTRY_PRESETS, RUNTIME_DIR
+
+ROUTE_EXCLUDE_PRIVATE = [
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+]
+
+COUNTRY_MAP = {c["code"]: c for c in COUNTRY_PRESETS}
+
+
+def _safe_tag(tag: str, used: set[str]) -> str:
+    clean = re.sub(r"[\r\n\t]+", " ", tag).strip() or "node"
+    base = clean
+    i = 2
+    while clean in used:
+        clean = f"{base} #{i}"
+        i += 1
+    used.add(clean)
+    return clean
+
+
+def _collect_rule_sets(split: dict[str, Any], settings: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Build sing-box remote binary rule_sets for countries/geosites/geoips."""
+    if not split.get("enabled", True):
+        return [], []
+    tags: list[str] = []
+    seen: set[str] = set()
+
+    def add_tag(t: str) -> None:
+        t = t.strip().lower()
+        if not t or t in seen:
+            return
+        seen.add(t)
+        tags.append(t)
+
+    for cc in split.get("countries") or []:
+        preset = COUNTRY_MAP.get(cc.lower())
+        if preset:
+            if preset["geoip"]:
+                add_tag(preset["geoip"])
+            if preset["geosite"]:
+                add_tag(preset["geosite"])
+        else:
+            add_tag(f"geoip-{cc.lower()}")
+
+    for gs in split.get("geosites") or []:
+        gs = gs.strip().lower()
+        add_tag(gs if gs.startswith("geosite-") else f"geosite-{gs}")
+
+    for gi in split.get("geoips") or []:
+        gi = gi.strip().lower()
+        add_tag(gi if gi.startswith("geoip-") else f"geoip-{gi}")
+
+    rs_defs: list[dict[str, Any]] = []
+    base_gs = settings.get("srs_base_url", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set").rstrip("/")
+    base_gi = settings.get("geoip_srs_base_url", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set").rstrip("/")
+    for t in tags:
+        url = f"{base_gi}/{t}.srs" if t.startswith("geoip-") else f"{base_gs}/{t}.srs"
+        rs_defs.append(
+            {
+                "type": "remote",
+                "tag": t,
+                "format": "binary",
+                "url": url,
+                "download_detour": "direct",
+                "update_interval": "7d",
+            }
+        )
+    return rs_defs, tags
+
+
+def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: str) -> tuple[list[dict[str, Any]], str]:
+    rules: list[dict[str, Any]] = [
+        {"action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+    ]
+    if not split.get("enabled", True):
+        return rules, proxy_tag
+
+    mode = (split.get("mode") or "blacklist").lower()
+    target_outbound = "direct" if mode == "blacklist" else proxy_tag
+    final_outbound = proxy_tag if mode == "blacklist" else "direct"
+
+    # Explicit proxy overrides (always go through VPN even in blacklist mode)
+    if split.get("proxy_override_domains"):
+        rules.append({"domain_suffix": split["proxy_override_domains"], "outbound": proxy_tag})
+
+    if split.get("ip_cidr"):
+        rules.append({"ip_cidr": split["ip_cidr"], "outbound": target_outbound})
+    if split.get("domain_suffix"):
+        rules.append({"domain_suffix": split["domain_suffix"], "outbound": target_outbound})
+    if split.get("process_name"):
+        rules.append({"process_name": split["process_name"], "outbound": target_outbound})
+    if split.get("process_path"):
+        rules.append({"process_path": split["process_path"], "outbound": target_outbound})
+    if split.get("process_path_regex"):
+        rules.append({"process_path_regex": split["process_path_regex"], "outbound": target_outbound})
+    if rs_tags:
+        rules.append({"rule_set": rs_tags, "outbound": target_outbound})
+
+    return rules, final_outbound
+
+
+def build_singbox_config(
+    nodes: list[dict[str, Any]],
+    selected_node_id: str | None,
+    split: dict[str, Any],
+    settings: dict[str, Any],
+    *,
+    tun_mode: bool = True,
+    use_remote_rulesets: bool = True,
+    bind_interface: str | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Return (sing-box config dict, map node_id -> outbound tag)."""
+    used_tags: set[str] = {"direct", "block", "dns-out", "Imported", "tun-in", "mixed-in", "probe-socks"}
+    node_tag_map: dict[str, str] = {}
+    proxy_outbounds: list[dict[str, Any]] = []
+
+    sb_nodes = [n for n in nodes if n.get("supports_singbox", True) and n.get("outbound_sb")]
+    for n in sb_nodes:
+        tag = _safe_tag(n["name"], used_tags)
+        ob = json.loads(json.dumps(n["outbound_sb"]))
+        ob["tag"] = tag
+        if bind_interface and "bind_interface" not in ob:
+            ob["bind_interface"] = bind_interface
+        proxy_outbounds.append(ob)
+        node_tag_map[n["id"]] = tag
+
+    default_tag = node_tag_map.get(selected_node_id or "") or (proxy_outbounds[0]["tag"] if proxy_outbounds else "direct")
+    selector_list = [ob["tag"] for ob in proxy_outbounds] or ["direct"]
+
+    direct_ob: dict[str, Any] = {"type": "direct", "tag": "direct"}
+    if bind_interface:
+        direct_ob["bind_interface"] = bind_interface
+
+    outbounds: list[dict[str, Any]] = [
+        {"type": "selector", "tag": "Imported", "outbounds": selector_list, "default": default_tag},
+        *proxy_outbounds,
+        direct_ob,
+    ]
+
+    inbounds: list[dict[str, Any]] = [
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": int(settings.get("local_mixed_port", 10809)),
+        }
+    ]
+    if tun_mode:
+        base_tun = settings.get("tun_interface", "ga4ivpn-tun")
+        sb_tun = f"{base_tun}-sb" if not base_tun.endswith("-sb") else base_tun
+        inbounds.insert(
+            0,
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": sb_tun,
+                "address": settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
+                "mtu": int(settings.get("tun_mtu", 9000)),
+                "auto_route": True,
+                "strict_route": True,
+                "route_exclude_address": ROUTE_EXCLUDE_PRIVATE,
+                "stack": "mixed",
+            },
+        )
+
+    rs_defs, rs_tags = _collect_rule_sets(split, settings) if use_remote_rulesets else ([], [])
+    rules, final_ob = _build_sb_split_rules(split, rs_tags, "Imported")
+
+    route: dict[str, Any] = {
+        "rules": rules,
+        "final": final_ob,
+        "auto_detect_interface": True,
+        "default_domain_resolver": "local",
+    }
+    if rs_defs:
+        route["rule_set"] = rs_defs
+
+    cfg: dict[str, Any] = {
+        "log": {"level": "info", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"type": "udp", "tag": "local", "server": "77.88.8.8"},
+                {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "Imported"},
+            ],
+            "final": "remote",
+            "strategy": "prefer_ipv4",
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": route,
+        "experimental": {
+            "clash_api": {
+                "external_controller": settings.get("clash_api_listen", "127.0.0.1:9091"),
+                "secret": settings.get("clash_api_secret", ""),
+            }
+        },
+    }
+    return cfg, node_tag_map
+
+
+def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
+    rules: list[dict[str, Any]] = [
+        {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"}
+    ]
+    if not split.get("enabled", True):
+        return rules
+
+    mode = (split.get("mode") or "blacklist").lower()
+    target = "direct" if mode == "blacklist" else "proxy"
+
+    if split.get("proxy_override_domains"):
+        rules.append({"type": "field", "domain": [f"domain:{d}" for d in split["proxy_override_domains"]], "outboundTag": "proxy"})
+
+    domains: list[str] = [f"domain:{d}" for d in (split.get("domain_suffix") or [])]
+    ips: list[str] = list(split.get("ip_cidr") or [])
+
+    for cc in split.get("countries") or []:
+        c = cc.lower()
+        ips.append(f"geoip:{c}")
+        preset = COUNTRY_MAP.get(c)
+        if preset and preset["geosite"]:
+            gs_name = preset["geosite"].removeprefix("geosite-")
+            domains.append(f"geosite:{gs_name}")
+
+    for gs in split.get("geosites") or []:
+        gs_name = gs.removeprefix("geosite-")
+        domains.append(f"geosite:{gs_name}")
+    for gi in split.get("geoips") or []:
+        gi_name = gi.removeprefix("geoip-")
+        ips.append(f"geoip:{gi_name}")
+
+    if domains:
+        rules.append({"type": "field", "domain": sorted(set(domains)), "outboundTag": target})
+    if ips:
+        rules.append({"type": "field", "ip": sorted(set(ips)), "outboundTag": target})
+    if split.get("process_name"):
+        rules.append({"type": "field", "process": split["process_name"], "outboundTag": target})
+    if split.get("process_path"):
+        rules.append({"type": "field", "process": split["process_path"], "outboundTag": target})
+
+    if mode == "whitelist":
+        rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
+    return rules
+
+
+def build_xray_config(
+    node: dict[str, Any],
+    split: dict[str, Any],
+    settings: dict[str, Any],
+    *,
+    tun_mode: bool = True,
+    socks_port: int | None = None,
+    bind_ip: str | None = None,
+    bind_interface: str | None = None,
+) -> dict[str, Any]:
+    ob = json.loads(json.dumps(node["outbound_xr"]))
+    ob["tag"] = "proxy"
+    if bind_ip:
+        ob["sendThrough"] = bind_ip
+
+    direct_ob: dict[str, Any] = {
+        "tag": "direct",
+        "protocol": "freedom",
+        "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}},
+    }
+    if bind_ip:
+        direct_ob["sendThrough"] = bind_ip
+
+    inbounds: list[dict[str, Any]] = []
+    if tun_mode:
+        base_tun = settings.get("tun_interface", "ga4ivpn-tun")
+        xr_tun = f"{base_tun}-xr" if not base_tun.endswith("-xr") else base_tun
+        tun_settings: dict[str, Any] = {
+            "name": xr_tun,
+            "MTU": int(settings.get("tun_mtu", 1500)) if int(settings.get("tun_mtu", 1500)) <= 9000 else 1500,
+            "gateway": ["172.19.0.5/30"],
+            "dns": ["1.1.1.1", "77.88.8.8"],
+            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1"],
+        }
+        if bind_interface:
+            tun_settings["autoOutboundsInterface"] = bind_interface
+        inbounds.append(
+            {
+                "tag": "tun-in",
+                "protocol": "tun",
+                "settings": tun_settings,
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            }
+        )
+
+    s_port = socks_port if socks_port is not None else int(settings.get("local_socks_port", 10808))
+    inbounds.append(
+        {
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "port": s_port,
+            "protocol": "socks",
+            "settings": {"udp": True},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+        }
+    )
+
+    if tun_mode:
+        inbounds.append(
+            {
+                "tag": "http-in",
+                "listen": "127.0.0.1",
+                "port": int(settings.get("local_mixed_port", 10809)),
+                "protocol": "http",
+                "settings": {},
+            }
+        )
+
+    return {
+        "log": {"loglevel": "warning"},
+        "dns": {"servers": ["https://1.1.1.1/dns-query", "77.88.8.8"]},
+        "inbounds": inbounds,
+        "outbounds": [ob, direct_ob, {"tag": "block", "protocol": "blackhole"}],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": _build_xray_split_rules(split) if tun_mode else [],
+        },
+    }
+
+
+def write_runtime_json(filename: str, data: dict[str, Any]) -> Path:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    path = RUNTIME_DIR / filename
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path

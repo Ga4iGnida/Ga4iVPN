@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/@skathi-native/runtime/sk.config.schema.json",
+  "name": "ga4ivpn",
+  "productName": "Ga4iVPN",
+  "version": "2.0.0",
+  "id": "ga4ivpn.desktop",
+  "platforms": [
+    "windows"
+  ],
+  "publishDevtools": false,
+  "window": {
+    "title": "Ga4iVPN ♂ Dungeon Arcade",
+    "width": 980,
+    "height": 748,
+    "minWidth": 760,
+    "minHeight": 588,
+    "titleBarStyle": "hidden",
+    "titleBarHeight": 28,
+    "backdrop": "none",
+    "theme": "dark"
+  },
+  "assets": [
+    "assets",
+    "web"
+  ],
+  "permissions": {
+    "fs": {
+      "read": [
+        { "windows": "C:\\Ga4iVPN\\data" }
+      ],
+      "write": [
+        { "windows": "C:\\Ga4iVPN\\data" }
+      ]
+    }
+  },
+  "windows": {
+    "exeName": "Ga4iVPN",
+    "icon": "icon.png"
+  }
+}

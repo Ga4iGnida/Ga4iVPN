@@ -1,0 +1,6 @@
+requests>=2.31
+PyYAML>=6.0
+# Optional legacy fallback GUI/tray (used only when skathi/dist/release/Ga4iVPN.exe is absent)
+pywebview>=5.0
+pystray>=0.19
+Pillow>=10.0
