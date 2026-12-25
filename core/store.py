@@ -66,7 +66,7 @@ def default_settings() -> dict[str, Any]:
         **{key: str(DEPS_DIR / name) for key, name in CORE_FILES.items()},
         "tun_interface": "ga4ivpn-tun",
         "tun_address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-        "tun_mtu": 9000,
+        "tun_mtu": 1500,
         "clash_api_listen": "127.0.0.1:9091",
         "clash_api_secret": secrets.token_hex(16),
         "xray_api_listen": "127.0.0.1:10001",
@@ -134,6 +134,17 @@ def save_json(path: Path, data: Any) -> None:
 class Store:
     def __init__(self) -> None:
         ensure_dirs()
+
+    def get_prefs(self) -> dict[str, Any]:
+        return load_json(DATA_DIR / "arcade.json", {"fighter": 0, "linked": True, "sound": True})
+
+    def save_prefs(self, prefs: dict[str, Any]) -> None:
+        fighter = prefs.get("fighter")
+        if type(fighter) is not int or fighter not in range(3) or any(
+            type(prefs.get(key)) is not bool for key in ("linked", "sound")
+        ):
+            raise ValueError("Неверные настройки бойца")
+        save_json(DATA_DIR / "arcade.json", {key: prefs[key] for key in ("fighter", "sound", "linked")})
 
     def get_settings(self) -> dict[str, Any]:
         base = default_settings()

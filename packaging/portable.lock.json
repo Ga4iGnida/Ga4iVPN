@@ -11,10 +11,6 @@
     "url": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip",
     "sha256": "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
   },
-  "WebView2Setup.exe": {
-    "url": "https://go.microsoft.com/fwlink/p/?LinkId=2124703",
-    "sha256": "63e5bf691a7ef836950a28ab98dca63a0572bdadabe15a69588e61cf7f1812a1"
-  },
   "sing-source.zip": {
     "url": "https://codeload.github.com/SagerNet/sing-box/zip/refs/tags/v1.14.11",
     "sha256": "1c0a5828e9727efdd22adb72240f148fde748bebdd88e8ca0811da76cf030831"

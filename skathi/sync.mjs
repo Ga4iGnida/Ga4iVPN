@@ -1,13 +1,11 @@
-import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = import.meta.dirname;
-const srcWeb = resolve(root, "..", "web");
-const dstWeb = resolve(root, "web");
-const dstAssets = resolve(root, "assets");
-
-if (existsSync(dstWeb)) rmSync(dstWeb, { recursive: true, force: true });
-cpSync(srcWeb, dstWeb, { recursive: true });
-mkdirSync(dstAssets, { recursive: true });
-cpSync(resolve(srcWeb, "icon.png"), resolve(root, "icon.png"));
-console.log("Synced web/ and icon.png -> skathi/");
+const src = resolve(root, "../web");
+const dst = resolve(root, "web");
+mkdirSync(dst, { recursive: true });
+for (const name of ["voices", "fonts", "fighters.png"]) {
+  cpSync(resolve(src, name), resolve(dst, name), { recursive: true });
+}
+cpSync(resolve(src, "icon.png"), resolve(root, "icon.png"));

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -51,6 +52,10 @@ class ProbeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._auth_ok():
             return self._send(401, {"ok": False, "error": "unauthorized"})
+        if self.path == "/shutdown":
+            self._send(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         body = self._read_json()
         settings = STORE.get_settings()
 

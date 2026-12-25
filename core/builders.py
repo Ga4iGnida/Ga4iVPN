@@ -171,7 +171,7 @@ def build_singbox_config(
                 "tag": "tun-in",
                 "interface_name": sb_tun,
                 "address": settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
-                "mtu": int(settings.get("tun_mtu", 9000)),
+                "mtu": int(settings.get("tun_mtu", 1500)),
                 "auto_route": True,
                 "strict_route": True,
                 "route_exclude_address": ROUTE_EXCLUDE_PRIVATE,

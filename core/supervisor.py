@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes
 import os
 import re
 import subprocess
@@ -12,20 +11,12 @@ from typing import Any, Callable
 import requests
 
 from .builders import build_singbox_config, build_xray_config, write_runtime_json
-from .netprobe import CREATION_NO_WINDOW, detect_physical_interface, probe_nodes
-from .store import DATA_DIR, DEPS_DIR, LOGS_DIR, Store
+from .netprobe import detect_physical_interface, probe_nodes
+from .platform import CREATION_NO_WINDOW, is_admin, stop_orphan
+from .store import DATA_DIR, LOGS_DIR, Store
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CORE_PID_FILE = DATA_DIR / "core.pid"
-
-
-def is_admin() -> bool:
-    if os.name != "nt":
-        return True
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
 
 
 class Supervisor:
@@ -54,7 +45,8 @@ class Supervisor:
         self._balancer_last_action = ""
         self._watchdog_thread: threading.Thread | None = None
         self._consecutive_fails = 0
-        self._last_switch_ts = 0.0
+        self._last_switch_ts = float("-inf")
+        self._last_deep_ts = time.monotonic()
         self.last_status_msg = "RESTING IN LOCKER ROOM"
         self.last_probe_map: dict[str, dict[str, Any]] = {}
         self.on_connected_hook: Callable[[str], None] | None = None
@@ -70,22 +62,7 @@ class Supervisor:
             return
         try:
             old_pid = int(CORE_PID_FILE.read_text(encoding="utf-8").strip())
-            if os.name == "nt" and 0 < old_pid <= 0xffffffff:
-                # A recorded PID may now belong to an unrelated process.
-                # Check the image and act on the same handle to avoid PID reuse.
-                from ctypes import wintypes as wt
-                kernel = ctypes.WinDLL("kernel32")
-                kernel.OpenProcess.restype = wt.HANDLE
-                handle = wt.HANDLE(kernel.OpenProcess(0x1000 | 0x0001, False, wt.DWORD(old_pid)))
-                if handle:
-                    try:
-                        image = ctypes.create_unicode_buffer(32768)
-                        size = wt.DWORD(len(image))
-                        if kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
-                            if Path(image.value) in (DEPS_DIR / "sing-box.exe", DEPS_DIR / "xray.exe"):
-                                kernel.TerminateProcess(handle, 1)
-                    finally:
-                        kernel.CloseHandle(handle)
+            stop_orphan(old_pid)
         except Exception:
             pass
         try:
@@ -216,7 +193,7 @@ class Supervisor:
                 if self._clash_switch(tag):
                     self.active_node_id = node["id"]
                     self._cancel_scan()
-                    self._last_switch_ts = time.monotonic()
+                    self._last_switch_ts = self._last_deep_ts = time.monotonic()
                     self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
                     self._save_state(connected=True, node_id=node["id"], engine="sing-box")
                     self._log(f"Switched (hot) sing-box -> {node['name']}")
@@ -320,7 +297,7 @@ class Supervisor:
 
             self.active_engine = engine
             self.active_node_id = node["id"]
-            self._last_switch_ts = time.monotonic()
+            self._last_switch_ts = self._last_deep_ts = time.monotonic()
             self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
             self._save_state(connected=True, node_id=node["id"], engine=engine)
             self._log(f"Started {engine} -> {node['name']} (mode={'TUN' if tun_mode else 'SOCKS'})")
@@ -566,12 +543,17 @@ class Supervisor:
 
         # Never hold the supervisor lock during network I/O.
         if nid and not force:
-            current = self._run_probe([nid], full_services=True, perf_check=perf).get(nid, {})
-            bad, reason = self._is_degraded(current, auto)
+            # Recheck a failed deep sample on the next tick to respect fail_threshold.
+            deep = self._consecutive_fails > 0 or time.monotonic() - self._last_deep_ts >= 300
+            current = self._run_probe([nid], full_services=deep, perf_check=deep and perf).get(nid, {})
+            policy = auto if deep else {**auto, "mode": "fastest"}
+            bad, reason = self._is_degraded(current, policy)
             with self.lock:
                 if generation != self._generation:
                     return
                 self._balancer_last_run = int(time.time())
+                if deep:
+                    self._last_deep_ts = time.monotonic()
                 ready = time.monotonic() - self._last_switch_ts >= int(auto.get("cooldown_sec", 150))
                 self._consecutive_fails = self._consecutive_fails + 1 if bad else 0
                 if bad:
@@ -584,7 +566,23 @@ class Supervisor:
                     self._emit_status()
                     return
 
-        results = self._run_probe([n["id"] for n in scan], full_services=mode == "services", perf_check=perf)
+        # Shortlist on cheap HTTP 204 samples. Measure additional batches only
+        # when earlier candidates all fail the actual service/performance policy.
+        results = self._run_probe([n["id"] for n in scan], full_services=False, perf_check=False)
+        light = {**auto, "mode": "fastest"}
+        eligible = [n for n in scan if not self._is_degraded(results.get(n["id"], {}), light)[0]]
+        eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
+        if mode == "services" or perf:
+            measured = {}
+            for offset in range(0, len(eligible), 3):
+                with self.lock:
+                    if generation != self._generation:
+                        return
+                batch = [n["id"] for n in eligible[offset:offset + 3]]
+                measured.update(self._run_probe(batch, full_services=mode == "services", perf_check=perf))
+                if any(key != nid and not self._is_degraded(p, auto)[0] for key, p in measured.items()):
+                    break
+            results = measured
         best = self._pick_candidate(scan, results, auto, nid)
         with self.lock:
             if generation != self._generation:

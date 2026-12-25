@@ -1,3 +1,166 @@
+let host;
+const voiceTimes = {
+  billy: {select: 1040, connect: 1098, disconnect: 1650, probe: 1103},
+  van: {select: 1740, connect: 3380, disconnect: 3240, probe: 534},
+  ricardo: {select: 1091, connect: 1190, disconnect: 731, probe: 1486}
+};
+const sharedVoiceTimes = {wrong_door: 4122, boss: 2798, five: 1036, import: 1685, shift: 1043, sorry: 1331};
+const BALANCER_MODES = ["fastest", "services", "rotate"];
+// Local arcade dialogue. Every line matches its original voice clip word-for-word.
+const fighters = [
+  {name:"BILLY", select:"My fellow brothers!", connect:"I'm very glad I came!",
+   disconnect:"Thank you!", probe:"Boy next door.",
+   label:"Самый быстрый", hint:"Фоновый балансер: минимальный пинг + Health/Perf"},
+  {name:"VAN", select:"Fucking slaves!", connect:"Their deep dark fantasies.",
+   disconnect:"Fisting is 300 bucks.", probe:"WOO!",
+   label:"По сервисам", hint:"Фоновый балансер: сервисы + лучший Performance Score"},
+  {name:"RICARDO", select:"Aye papi!", connect:"Ass we can!",
+   disconnect:"Take it, boy!", probe:"Mmm!",
+   label:"По кругу", hint:"Фоновый балансер: ротация топ-3 здоровых серверов"}
+];
+
+let fighter = 0, soundOn = true, linked = true;
+let fullLine = "", voiceCue = "", typeTimer, talkTimer;
+let voiceQueue = Promise.resolve();
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+
+function sendArcade(method, ...args) {
+  // Preserve order even on rapid F2 / mute key presses while preferences are being saved.
+  voiceQueue = voiceQueue.then(async () => {
+    const ok = await host[method](...args);
+    if (!ok) throw new Error(method);
+  }).catch(() => toast(method === "arcade_voice" ? "Не удалось воспроизвести реплику" : "Не удалось сохранить настройки бойца", true));
+  return voiceQueue;
+}
+function saveArcade() {
+  sendArcade("arcade_save", fighter, soundOn, linked);
+}
+function syncBalancerMode(trigger = false) {
+  if (!STATE.daemonUp) return;
+  const mode = BALANCER_MODES[linked ? fighter : 0];
+  host.set_balancer_mode(mode, undefined, trigger)
+    .then(res => { if (!res?.ok) toast(res?.error || "Не удалось сменить режим", true); })
+    .catch(() => toast("Нет связи с ядром", true));
+}
+function stopSpeech() {
+  clearTimeout(talkTimer);
+  $("dialogue").classList.remove("speaking");
+  sendArcade("arcade_voice", "", "stop");
+}
+function finishLine() {
+  clearTimeout(typeTimer);
+  typeTimer = null;
+  $("quote").textContent = fullLine;
+  $("dialogue").classList.remove("typing");
+}
+function line(text, cue = "") {
+  const box = $("dialogue");
+  if (box.classList.contains("speaking")) stopSpeech();
+  clearTimeout(typeTimer);
+  fullLine = text;
+  voiceCue = cue;
+  box.setAttribute("aria-label", text);
+  box.title = text + (cue ? " · Повторить" : "");
+  const actor = fighters[fighter].name.toLowerCase();
+  const dur = cue ? (sharedVoiceTimes[cue] || voiceTimes[actor]?.[cue] || 0) : 0;
+  if (cue && soundOn && dur) {
+    sendArcade("arcade_voice", actor, cue);
+    box.classList.add("speaking");
+    talkTimer = setTimeout(() => box.classList.remove("speaking"), dur);
+  }
+  if (reduced.matches) return finishLine();
+  box.classList.add("typing");
+  const chars = Array.from(text);
+  let length = 0;
+  const speed = cue ? Math.min(53, 1450 / chars.length) : 26;
+  function tick() {
+    if (++length >= chars.length) return finishLine();
+    $("quote").textContent = chars.slice(0, length).join("");
+    typeTimer = setTimeout(tick, /[.,!?]/.test(chars[length-1]) ? 115 : speed);
+  }
+  tick();
+}
+function speak(cue) {
+  line(fighters[fighter][cue], cue);
+}
+function sharedCue(text, cue) {
+  line(text, cue);
+}
+function connectionCue(previous, status) {
+  if (status?.connected && previous) sharedCue("Thank you, sir!", "shift");
+  else if (typeof status?.connected === "boolean" && previous !== status.connected)
+    speak(status.connected ? "connect" : "disconnect");
+}
+function updateProfile() {
+  const mode = fighters[linked ? fighter : 0];
+  $("profile").textContent = mode.label;
+  $("quick").title = mode.hint;
+  $("linkProfile").checked = linked;
+}
+function chooseFighter(next, announce = true) {
+  fighter = next % fighters.length;
+  const actor = fighters[fighter];
+  $("portrait").style.backgroundPosition = (fighter * 50) + "% center";
+  $("fighterName").textContent = "◀ " + actor.name + " ▶";
+  updateProfile();
+  if (announce) {
+    speak("select");
+    saveArcade();
+    syncBalancerMode(false);
+  } else line(actor.select, "");
+}
+function showSound() {
+  $("sound").setAttribute("aria-pressed", String(soundOn));
+  $("sound").title = soundOn ? "Отключить голос · F3" : "Включить голос · F3";
+}
+async function initArcade() {
+  let prefs = {};
+  try { prefs = await host.arcade_preferences(); } catch {}
+  soundOn = prefs.sound !== false;
+  linked = prefs.linked !== false;
+  showSound();
+  chooseFighter(Number.isInteger(prefs.fighter) && fighters[prefs.fighter] ? prefs.fighter : 0, false);
+  $("fighter").onclick = $("selectFighter").onclick = () => chooseFighter(fighter + 1);
+  $("linkProfile").onchange = e => {
+    linked = e.target.checked;
+    updateProfile();
+    saveArcade();
+    syncBalancerMode(false);
+  };
+  $("sound").onclick = () => {
+    soundOn = !soundOn;
+    if (!soundOn) stopSpeech();
+    showSound();
+    saveArcade();
+  };
+  $("dialogue").onclick = () => {
+    if (typeTimer) finishLine();
+    else if (fullLine === fighters[fighter].select) speak("select");
+    else line(fullLine, voiceCue);
+  };
+}
+
+async function connectByProfile() {
+  if (pending || !STATE.daemonUp) return;
+  const modeIdx = linked ? fighter : 0;
+  const mode = BALANCER_MODES[modeIdx];
+  pending = "Подключение…";
+  try {
+    // Only the daemon sees the fresh probe results.
+    const res = await host.set_balancer_mode(mode, true, true);
+    if (!res?.ok) return toast(res?.error || "Ошибка балансера", true);
+    if (STATE.settings) STATE.settings.auto_switch = res.settings;
+    const asEl = $("asEnabled");
+    if (asEl) asEl.checked = true;
+    toast("Балансер «" + fighters[modeIdx].label + "» запущен в фоне");
+    speak("probe");
+  } catch {
+    toast("Ошибка связи с ядром", true);
+  } finally {
+    pending = "";
+  }
+}
+
 let STATE = {
   nodes: [],
   status: {},
@@ -7,7 +170,7 @@ let STATE = {
   settings: {},
   search: "",
   globalSort: "none", // "none" | "asc" | "desc"
-  groupSort: {},      // { [groupName]: "none" | "asc" | "desc" }
+  groupSort: Object.create(null),      // { [groupName]: "none" | "asc" | "desc" }
   collapsedGroups: new Set(),
   daemonUp: false,
   probeUp: false,
@@ -52,10 +215,6 @@ function linesToArr(txt) {
 function arrToLines(arr) {
   return (arr || []).join("\n");
 }
-function escapeHtml(s) {
-  return String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
-}
-
 function pingClass(ms) {
   if (typeof ms !== "number") return "ping-none";
   if (ms <= 250) return "ping-good";
@@ -71,8 +230,7 @@ async function changeConnection(id) {
   pending = !id && STATE.status?.connected ? "Отключение…" : "Подключение…";
   renderHero();
   try {
-    const api = window.pywebview.api;
-    const res = await (id ? api.connect_node(id) : api.toggle_connect(null));
+    const res = await (id ? host.connect_node(id) : host.toggle_connect(null));
     if (!res.ok) {
       sharedCue("Hey buddy, I think you got the wrong door. The leather club's two blocks down.", "wrong_door");
       return toast(res.error || "Ошибка подключения", true);
@@ -157,14 +315,27 @@ function renderHero() {
   $("servicesStrip").title = online ? "Последняя проверка на выбранном сервере" : "Результаты последнего замера. VPN не подключён.";
 }
 
+function element(tag, cls, text, attrs = {}, children = []) {
+  const item = document.createElement(tag);
+  if (cls) item.className = cls;
+  if (text != null) item.textContent = String(text);
+  for (const [name, value] of Object.entries(attrs)) item.setAttribute(name, String(value));
+  for (const child of children) item.appendChild(child);
+  return item;
+}
+
+function box(cls, children, attrs) {
+  return element("div", cls, null, attrs, children);
+}
+
 function renderServicesStrip(services) {
   const names = {gpt: "ChatGPT", gemini: "Gemini", deepseek: "DeepSeek", youtube: "YouTube", steam: "Steam"};
-  $("servicesStrip").innerHTML = Object.entries(names).map(([id,name]) => {
+  $("servicesStrip").replaceChildren(...Object.entries(names).map(([id,name]) => {
     const s = services.find(item => item.id === id);
     const value = !s ? "Нет замера" : !s.ok ? "Недоступен" : typeof s.ms === "number" ? s.ms + " мс" : "Доступен";
-    return '<div class="service ' + (s ? s.ok ? 'ok' : 'bad' : '') + '" title="' + escapeHtml(s?.reason || value) +
-      '"><b>' + name + '</b><span>' + value + '</span></div>';
-  }).join("");
+    return box("service " + (s ? s.ok ? "ok" : "bad" : ""),
+      [element("b", "", name), element("span", "", value)], {title:s?.reason || value});
+  }));
 }
 
 function renderNodes() {
@@ -182,7 +353,8 @@ function renderNodes() {
   $("expandAllBtn").textContent = STATE.collapsedGroups.size ? "Развернуть группы" : "Свернуть группы";
   renderHero();
   if (!filtered.length) {
-    wrap.innerHTML = `<div class="card"><span class="hint">${STATE.nodes.length ? "Совпадений нет. Измените запрос или очистите поиск." : "Список пуст. Добавьте сервер во вкладке «Импорт»."}</span></div>`;
+    wrap.replaceChildren(box("card", [element("span", "hint", STATE.nodes.length ?
+      "Совпадений нет. Измените запрос или очистите поиск." : "Список пуст. Добавьте сервер во вкладке «Импорт».")]));
     return;
   }
 
@@ -197,7 +369,7 @@ function renderNodes() {
   const activeId = (STATE.status || {}).node_id;
   const connected = STATE.daemonUp && !!STATE.status?.connected;
 
-  let html = "";
+  const sections = [];
   for (const [gname, items] of groups.entries()) {
     const sorted = [...items];
     const mode = STATE.groupSort[gname] || STATE.globalSort || "none";
@@ -210,7 +382,7 @@ function renderNodes() {
     }
     const sortHint = mode === "asc" ? " · ↑ ms" : (mode === "desc" ? " · ↓ ms" : "");
     const isCollapsed = STATE.collapsedGroups.has(gname);
-    const rowsHtml = sorted.map(n => {
+    const rows = sorted.map(n => {
       const p = n.probe || {};
       const ms = p.http204_ms;
       const isSelected = n.id === activeId;
@@ -218,35 +390,31 @@ function renderNodes() {
       const pingText = typeof ms === "number" ? `${ms} мс` : (p.checked_at ? "Сбой" : "—");
       const pingCls = typeof ms === "number" ? pingClass(ms) : (p.checked_at ? "ping-bad" : "ping-none");
       const bars = typeof ms === "number" ? Math.max(1, Math.min(9, Math.round(9 - ms/70))) : 0;
-      const addr = escapeHtml(n.server) + ":" + escapeHtml(String(n.server_port || ""));
-      return `
-        <div class="happ-row ${isSelected ? "selected" : ""}" data-id="${escapeHtml(n.id)}">
-          <div class="row-title"><span class="dot ${dotCls}">${isSelected ? "▶" : ""}</span><span class="row-name">${escapeHtml(n.name)}</span></div>
-          <div class="row-addr" title="${addr}">${addr}</div>
-          <span class="engine">${escapeHtml(n.engine)}</span>
-          <span class="protocol">${escapeHtml(n.protocol)} <small>${escapeHtml(n.transport)}</small></span>
-          <div class="row-ping ${pingCls}" title="HTTP 204"><span class="meter" style="--bars:${bars}"></span>${pingText}</div>
-          <div class="row-actions">
-            <button data-act="probe" data-id="${escapeHtml(n.id)}" title="Пинг и пять сервисов">↻</button>
-            <button data-act="options" data-id="${escapeHtml(n.id)}" title="Действия с сервером">•••</button>
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    html += `
-      <div class="happ-group ${isCollapsed ? "collapsed" : ""}" data-group="${escapeHtml(gname)}">
-        <div class="group-header">
-          <button class="toggle-group" aria-expanded="${!isCollapsed}">${isCollapsed ? "▸" : "▾"} ${escapeHtml(gname)}<span class="cnt">(${items.length})${sortHint}</span></button>
-          <button class="more" title="Меню группы">•••</button>
-        </div>
-        <div class="group-rows">${rowsHtml}</div>
-      </div>
-    `;
+      const addr = n.server + ":" + (n.server_port || "");
+      const meter = element("span", "meter");
+      meter.style.setProperty("--bars", String(bars));
+      return box("happ-row" + (isSelected ? " selected" : ""), [
+        box("row-title", [element("span", "dot " + dotCls, isSelected ? "▶" : ""), element("span", "row-name", n.name)]),
+        element("div", "row-addr", addr, {title:addr}),
+        element("span", "engine", n.engine),
+        element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
+        box("row-ping " + pingCls, [meter, element("span", "", pingText)], {title:"HTTP 204"}),
+        box("row-actions", [
+          element("button", "", "↻", {"data-act":"probe","data-id":n.id,title:"Пинг и пять сервисов"}),
+          element("button", "", "•••", {"data-act":"options","data-id":n.id,title:"Действия с сервером"})
+        ])
+      ], {"data-id":n.id});
+    });
+    const toggle = element("button", "toggle-group", (isCollapsed ? "▸ " : "▾ ") + gname,
+      {"aria-expanded":!isCollapsed}, [element("span", "cnt", "(" + items.length + ")" + sortHint)]);
+    sections.push(box("happ-group" + (isCollapsed ? " collapsed" : ""), [
+      box("group-header", [toggle, element("button", "more", "•••", {title:"Меню группы"})]),
+      box("group-rows", rows)
+    ], {"data-group":gname}));
   }
 
   const focusedId = document.activeElement?.closest?.(".happ-row")?.dataset?.id || null;
-  wrap.innerHTML = html;
+  wrap.replaceChildren(...sections);
   if (focusedId) {
     wrap.querySelector(`.happ-row[data-id="${CSS.escape(focusedId)}"]`)?.focus({preventScroll: true});
   }
@@ -297,7 +465,7 @@ function renderNodes() {
         btn.disabled = true;
         showProbeBar(`Проверяем пинг, скорость и сервисы…`);
         try {
-          const res = await window.pywebview.api.probe_node(id);
+          const res = await host.probe_node(id);
           if (!res.ok) {
             sharedCue("Oh shit, I'm sorry!", "sorry");
             return toast(res.error || "Ошибка", true);
@@ -327,14 +495,13 @@ function showNodeMenu(id, x, y) {
   if (!node) return;
   const engine = node.engine === "xray" ? "sing-box" : "xray";
   const menu = $("groupCtxMenu");
-  menu.innerHTML = `
-    <div class="ctx-title">${escapeHtml(node.name)}</div>
-    <button class="ctx-item" id="changeEngine">Сменить ядро на ${engine}</button>
-    <button class="ctx-item danger" id="removeNode">Удалить сервер</button>`;
+  menu.replaceChildren(element("div","ctx-title",node.name),
+    element("button","ctx-item","Сменить ядро на " + engine,{id:"changeEngine"}),
+    element("button","ctx-item danger","Удалить сервер",{id:"removeNode"}));
   positionMenu(menu, x, y);
   $("changeEngine").onclick = async () => {
     closeGroupMenu();
-    const res = await window.pywebview.api.set_node_engine(id, engine);
+    const res = await host.set_node_engine(id, engine);
     if (!res.ok) return toast(res.error || "Не удалось сменить ядро", true);
     STATE.nodes = res.nodes;
     renderNodes();
@@ -343,7 +510,7 @@ function showNodeMenu(id, x, y) {
   $("removeNode").onclick = async () => {
     closeGroupMenu();
     if (!confirm("Удалить сервер «" + node.name + "»?")) return;
-    const res = await window.pywebview.api.delete_node(id);
+    const res = await host.delete_node(id);
     if (!res.ok) return toast(res.error || "Не удалось удалить", true);
     STATE.nodes = res.nodes;
     renderNodes();
@@ -365,21 +532,21 @@ function renderSplitTun() {
 
   const selected = new Set(st.countries || []);
   const wrap = document.getElementById("countryChips");
-  wrap.innerHTML = (STATE.country_presets || []).map(c =>
-    `<button class="chip ${selected.has(c.code) ? "active" : ""}" data-cc="${c.code}">${c.label}</button>`
-  ).join("");
+  wrap.replaceChildren(...(STATE.country_presets || []).map(c =>
+    element("button", selected.has(c.code) ? "chip active" : "chip", c.label, {"data-cc":c.code})));
   wrap.querySelectorAll(".chip").forEach(btn => { btn.onclick = () => btn.classList.toggle("active"); });
 }
 
 function renderSubs() {
   const wrap = document.getElementById("subsList");
   if (!STATE.subs.length) {
-    wrap.innerHTML = `<span class="hint">Пока нет подписок.</span>`;
+    wrap.replaceChildren(element("span","hint","Пока нет подписок."));
     return;
   }
-  wrap.innerHTML = STATE.subs.map(s =>
-    `<div class="sub-item"><div><b>${escapeHtml(s.name)}</b><div class="hint">${escapeHtml(s.url)}</div></div><span>${s.count || 0} нод</span></div>`
-  ).join("");
+  wrap.replaceChildren(...STATE.subs.map(s => box("sub-item", [
+    box("", [element("b","",s.name),element("div","hint",s.url)]),
+    element("span","",(s.count || 0) + " нод")
+  ])));
 }
 
 function renderAuto() {
@@ -396,9 +563,8 @@ function renderAuto() {
 
   const req = new Set(a.require_services || []);
   const wrap = document.getElementById("reqSvcChips");
-  wrap.innerHTML = ((STATE.settings || {}).services || []).map(s =>
-    `<button class="chip ${req.has(s.id) ? "active" : ""}" data-sid="${s.id}">${s.name}</button>`
-  ).join("");
+  wrap.replaceChildren(...(STATE.settings.services || []).map(s =>
+    element("button", req.has(s.id) ? "chip active" : "chip", s.name, {"data-sid":s.id})));
   wrap.querySelectorAll(".chip").forEach(btn => btn.onclick = () => btn.classList.toggle("active"));
 
   document.getElementById("pathSb").textContent = STATE.settings.sing_box_path || "";
@@ -417,7 +583,7 @@ async function pollStatus() {
   if (pending) return;
   const revision = connectionRevision;
   try {
-    const res = await window.pywebview.api.get_status();
+    const res = await host.get_status();
     if (revision !== connectionRevision) return;
     const switched = STATE.status?.connected && res.status?.connected &&
       STATE.status.node_id !== res.status.node_id;
@@ -431,7 +597,7 @@ async function pollStatus() {
       return;
     }
     if (!STATE.daemonUp) {
-      const boot = await window.pywebview.api.get_bootstrap();
+      const boot = await host.get_bootstrap();
       if (!boot.ok || revision !== connectionRevision) return;
       STATE = {...STATE, ...boot};
       renderNodes();
@@ -453,7 +619,7 @@ async function pollStatus() {
     if (changed) renderNodes();
     if (newChecked && newChecked !== prevChecked) {
       // Refresh node row pings when auto-probe completes
-      const nr = await window.pywebview.api.get_nodes();
+      const nr = await host.get_nodes();
       if (nr.ok && revision === connectionRevision) {
         STATE.nodes = nr.nodes;
         renderNodes();
@@ -466,7 +632,7 @@ async function pollStatus() {
 }
 
 async function refreshLogs() {
-  const lines = await window.pywebview.api.get_logs();
+  const lines = await host.get_logs();
   renderLogs(lines);
 }
 
@@ -510,17 +676,13 @@ function openGroupMenu(x, y, groupName) {
     ? "↓ Сортировать (убывание)"
     : (curSort === "desc" ? "✕ Сбросить сортировку" : "↑ Сортировать по пингу");
 
-  menu.innerHTML = `
-    <div class="ctx-title">${escapeHtml(groupName)} (${groupNodes.length})</div>
-    <button class="ctx-item" data-gact="ping">Замерить пинг группы</button>
-    <button class="ctx-item" data-gact="fastest">Подключить самый быстрый</button>
-    <button class="ctx-item" data-gact="sort">${sortLabel}</button>
-    <button class="ctx-item" data-gact="toggle">${isCollapsed ? "▸ Развернуть группу" : "▾ Свернуть группу"}</button>
-    ${hasSub ? `<button class="ctx-item" data-gact="refresh">↻ Обновить подписку</button>` : ""}
-    <div class="ctx-sep"></div>
-    <button class="ctx-item" data-gact="rename">Переименовать группу</button>
-    <button class="ctx-item danger" data-gact="delete">Удалить группу</button>
-  `;
+  const item = (action, text) => element("button", "ctx-item" + (action === "delete" ? " danger" : ""),
+    text, {"data-gact":action});
+  menu.replaceChildren(element("div","ctx-title",groupName + " (" + groupNodes.length + ")"),
+    item("ping","Замерить пинг группы"), item("fastest","Подключить самый быстрый"),
+    item("sort",sortLabel), item("toggle",isCollapsed ? "▸ Развернуть группу" : "▾ Свернуть группу"),
+    ...(hasSub ? [item("refresh","↻ Обновить подписку")] : []), box("ctx-sep",[]),
+    item("rename","Переименовать группу"), item("delete","Удалить группу"));
 
   positionMenu(menu, x, y);
   menu.querySelectorAll(".ctx-item").forEach(btn => {
@@ -532,7 +694,7 @@ function openGroupMenu(x, y, groupName) {
       if (act === "ping") {
         showProbeBar(`HTTP 204 по группе «${groupName}» (${ids.length} нод)…`);
         try {
-          const res = await window.pywebview.api.probe_group(ids, false);
+          const res = await host.probe_group(ids, false);
           if (!res.ok) return toast(res.error || "Ошибка пинга", true);
           STATE.nodes = res.nodes;
           STATE.status = res.status;
@@ -566,7 +728,7 @@ function openGroupMenu(x, y, groupName) {
         renderNodes();
       } else if (act === "refresh") {
         toast(`Обновляю подписку «${groupName}»…`);
-        const res = await window.pywebview.api.refresh_group(groupName);
+        const res = await host.refresh_group(groupName);
         if (!res.ok) return toast(res.error || "Ошибка обновления", true);
         STATE.nodes = res.nodes;
         STATE.subs = res.subs;
@@ -577,7 +739,7 @@ function openGroupMenu(x, y, groupName) {
         openRenameModal(groupName);
       } else if (act === "delete") {
         if (!confirm(`Удалить группу «${groupName}» и все ${groupNodes.length} сервер(ов) в ней?`)) return;
-        const res = await window.pywebview.api.delete_group(groupName);
+        const res = await host.delete_group(groupName);
         if (!res.ok) return toast(res.error || "Ошибка удаления", true);
         STATE.nodes = res.nodes;
         STATE.subs = res.subs;
@@ -592,13 +754,10 @@ function openGroupMenu(x, y, groupName) {
 
 async function init() {
   document.querySelectorAll("[data-win]").forEach(b => {
-    b.onclick = () => window.pywebview.api.window_action(b.dataset.win);
-  });
-  document.querySelectorAll(".pywebview-drag-region").forEach(el => {
-    el.ondblclick = () => window.pywebview.api.window_action("zoom");
+    b.onclick = () => host.window_action(b.dataset.win);
   });
   $("resize").onmousedown = e => {
-    if (e.button === 0) window.pywebview.api.window_action("resize");
+    if (e.button === 0) host.window_action("resize");
   };
   await initArcade();
   switchPanel("nodes");
@@ -629,7 +788,7 @@ async function init() {
 
   document.getElementById("sortPingBtn").onclick = (e) => {
     STATE.globalSort = STATE.globalSort === "none" ? "asc" : (STATE.globalSort === "asc" ? "desc" : "none");
-    STATE.groupSort = {};
+    STATE.groupSort = Object.create(null);
     e.target.classList.toggle("active", STATE.globalSort !== "none");
     e.target.textContent = STATE.globalSort === "asc" ? "↑ По пингу" : (STATE.globalSort === "desc" ? "↓ По пингу" : "↕ По пингу");
     renderNodes();
@@ -652,7 +811,7 @@ async function init() {
     btn.disabled = true;
     showProbeBar(`HTTP 204 по всем ${STATE.nodes.length} нодам (без двойного VPN)…`);
     try {
-      const res = await window.pywebview.api.probe_all(false, false);
+      const res = await host.probe_all(false, false);
       if (!res.ok) {
         sharedCue("Oh shit, I'm sorry!", "sorry");
         return toast(res.error || "Ошибка", true);
@@ -679,7 +838,7 @@ async function init() {
     btn.disabled = true;
     showProbeBar("Проверяю сервисы и скорость (GPT, Gemini, DeepSeek, YouTube, Steam)…");
     try {
-      const res = await window.pywebview.api.probe_node(id);
+      const res = await host.probe_node(id);
       if (!res.ok) {
         sharedCue("Oh shit, I'm sorry!", "sorry");
         return toast(res.error || "Ошибка", true);
@@ -703,7 +862,7 @@ async function init() {
   document.getElementById("doImportBtn").onclick = async () => {
     const txt = document.getElementById("importText").value;
     const grp = document.getElementById("importGroup").value;
-    const res = await window.pywebview.api.import_input(txt, grp);
+    const res = await host.import_input(txt, grp);
     if (!res.ok) return toast(res.error, true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
@@ -721,7 +880,7 @@ async function init() {
   };
 
   document.getElementById("refreshSubsBtn").onclick = async () => {
-    const res = await window.pywebview.api.refresh_subs();
+    const res = await host.refresh_subs();
     if (!res.ok) return toast(res.error, true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
@@ -731,7 +890,7 @@ async function init() {
   };
 
   document.getElementById("pickExeBtn").onclick = async () => {
-    const res = await window.pywebview.api.pick_exe_file();
+    const res = await host.pick_exe_file();
     if (res.ok && res.path) {
       const box = document.getElementById("stProcPaths");
       box.value = (box.value.trim() ? box.value.trim() + "\n" : "") + res.path;
@@ -757,7 +916,7 @@ async function init() {
       process_path_regex: STATE.split_tun.process_path_regex || [],
       proxy_override_domains: linesToArr(document.getElementById("stOverride").value),
     };
-    const res = await window.pywebview.api.save_split_tun(payload);
+    const res = await host.save_split_tun(payload);
     if (!res.ok) return toast(res.error || "Не удалось сохранить правила", true);
     if (res.ok) {
       STATE.split_tun = res.split_tun;
@@ -767,7 +926,7 @@ async function init() {
 
   document.getElementById("saveAutoBtn").onclick = async () => {
     const req = [...document.querySelectorAll("#reqSvcChips .chip.active")].map(c => c.dataset.sid);
-    const res = await window.pywebview.api.save_settings({
+    const res = await host.save_settings({
       auto_switch: {
         enabled: document.getElementById("asEnabled").checked,
         mode: BALANCER_MODES[linked ? fighter : 0],
@@ -788,7 +947,7 @@ async function init() {
   };
 
   document.getElementById("runBalancerBtn").onclick = async () => {
-    const res = await window.pywebview.api.run_balancer(true);
+    const res = await host.run_balancer(true);
     if (!res.ok) return toast(res.error || "Не удалось запустить балансер", true);
     toast("Балансер запущен в фоне — можно спокойно сворачивать");
   };
@@ -821,7 +980,7 @@ async function init() {
     }
     const oldName = _renameTarget;
     closeRenameModal();
-    const res = await window.pywebview.api.rename_group(oldName, newName);
+    const res = await host.rename_group(oldName, newName);
     if (!res.ok) return toast(res.error || "Ошибка переименования", true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
@@ -837,7 +996,7 @@ async function init() {
     if (e.key === "Enter") document.getElementById("renameSaveBtn").click();
   });
 
-  const boot = await window.pywebview.api.get_bootstrap();
+  const boot = await host.get_bootstrap();
   if (!boot.ok) {
     STATE.daemonUp = false;
     renderHero();
@@ -852,7 +1011,11 @@ async function init() {
     renderLogs(boot.logs);
   }
 
-  setInterval(pollStatus, 3000);
+  return setInterval(pollStatus, 3000);
 }
 
-window.addEventListener("pywebviewready", init);
+
+export async function mount(client) {
+  host = client;
+  return init();
+}

@@ -5,7 +5,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import requests
 
@@ -87,15 +87,59 @@ class BalancerTests(unittest.TestCase):
     def test_fail_threshold_and_no_eligible_server(self):
         self.online()
         self.auto.update(cooldown_sec=0, fail_threshold=2, mode="services")
+        self.sup._last_deep_ts = float("-inf")
         self.sup.start = Mock()
         self.sup._run_probe = Mock(return_value={"a": probe(), "b": probe()})
         self.tick()
         self.assertEqual(self.sup._run_probe.call_count, 1)
         self.tick()
-        self.assertEqual(self.sup._run_probe.call_count, 3)
+        self.assertEqual(self.sup._run_probe.call_count, 4)
         self.sup.start.assert_not_called()
         self.assertTrue(self.sup.is_running())
         self.assertEqual(self.sup._balancer_state, "degraded")
+
+    def test_healthy_ticks_are_light_until_five_minutes(self):
+        self.online()
+        self.sup._last_deep_ts = self.sup._last_switch_ts = 0
+        self.auto.update(mode="services", require_services=["gpt"])
+        self.sup._run_probe = Mock(return_value={"a": probe(services=[{"id": "gpt", "ok": True}])})
+        with patch("core.supervisor.time.monotonic", return_value=45) as clock:
+            self.tick()
+            self.assertEqual(self.sup._balancer_state, "ok")
+            clock.return_value = 300
+            self.tick()
+            clock.return_value = 345
+            self.tick()
+        light = call(["a"], full_services=False, perf_check=False)
+        self.assertEqual(self.sup._run_probe.call_args_list, [
+            light, call(["a"], full_services=True, perf_check=True), light,
+        ])
+
+    def test_first_rotation_when_system_just_booted(self):
+        self.online()
+        self.auto.update(mode="rotate", perf_check=False)
+        self.sup.start = Mock(return_value={"ok": True})
+        self.sup._run_probe = Mock(return_value={"a": probe(), "b": probe()})
+        with patch("core.supervisor.time.monotonic", return_value=2):
+            self.tick()
+        self.sup.start.assert_called_once_with("b")
+        for sample in self.sup._run_probe.call_args_list:
+            self.assertFalse(sample.kwargs["perf_check"])
+
+    def test_service_scan_tries_next_batch_only_if_needed(self):
+        self.auto.update(mode="services", require_services=["gpt"])
+        self.sup.start = Mock(return_value={"ok": True})
+        self.sup._run_probe = Mock(side_effect=[
+            {k: probe(i) for i, k in enumerate("cbda", 1)},
+            {k: probe() for k in "cbd"},
+            {"a": probe(services=[{"id":"gpt", "ok":True}])},
+        ])
+        self.sup._balance_once(self.sup._generation, True, True)
+        self.assertEqual(self.sup._run_probe.call_args_list[1:], [
+            call(list("cbd"), full_services=True, perf_check=True),
+            call(["a"], full_services=True, perf_check=True),
+        ])
+        self.sup.start.assert_called_once_with("a")
 
     def test_stop_during_probe_cancels_idle_connect(self):
         self.sup.start = Mock()
@@ -139,7 +183,10 @@ class BalancerTests(unittest.TestCase):
         self.assertTrue(response.json()["ok"])
         self.assertTrue(done.wait(2))
         self.sup.start.assert_called_once_with("b")
-        self.sup._run_probe.assert_called_once()
+        self.assertEqual(self.sup._run_probe.call_args_list, [
+            call(list("abcd"), full_services=False, perf_check=False),
+            call(["b", "a"], full_services=False, perf_check=True),
+        ])
 
     def test_watchdog_survives_cold_restart_and_reads_new_mode(self):
         sup = self.sup
@@ -180,15 +227,26 @@ class PerformanceTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows launcher")
 class PortableTests(unittest.TestCase):
-    def test_move_install_refreshes_token_preserves_prefs(self):
-        from launcher import prepare_skathi
+    def test_token_is_only_in_child_environment(self):
+        from launcher import gui_environment
         with tempfile.TemporaryDirectory() as root:
-            gui = Path(root) / ".ga4ivpn"
-            for name in ("first", "Другая папка"):
-                data = Path(root) / name
-                data.mkdir()
-                (data / "api_token.txt").write_text(name, encoding="utf-8")
-                (data / "arcade.json").write_text(name, encoding="utf-8")
-                prepare_skathi(data, gui)
-                self.assertEqual((gui / "api_token.txt").read_text(encoding="utf-8"), name)
-                self.assertEqual((gui / "arcade.json").read_text(), "first")
+            data = Path(root)
+            previous = os.environ.get("GA4I_TOKEN")
+            (data / "api_token.txt").write_text("per-installation")
+            self.assertEqual(gui_environment(data)["GA4I_TOKEN"], "per-installation")
+            self.assertEqual(os.environ.get("GA4I_TOKEN"), previous)
+            self.assertEqual([p.name for p in data.iterdir()], ["api_token.txt"])
+
+    def test_preferences_are_local_and_validated(self):
+        from core import store
+        with tempfile.TemporaryDirectory() as root, patch.object(store, "ensure_dirs"):
+            for fighter in (0, 2):
+                directory = Path(root) / str(fighter)
+                directory.mkdir()
+                with patch.object(store, "DATA_DIR", directory):
+                    current = store.Store()
+                    self.assertEqual(current.get_prefs()["fighter"], 0)
+                    current.save_prefs(dict(fighter=fighter, sound=False, linked=True))
+                    with self.assertRaises(ValueError):
+                        current.save_prefs(dict(fighter=3, sound=True, linked=True))
+                    self.assertEqual(current.get_prefs()["fighter"], fighter)

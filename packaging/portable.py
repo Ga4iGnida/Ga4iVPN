@@ -42,7 +42,7 @@ def assemble(root):
         shutil.copyfile(Path(sys.argv[2]) / name, gui / name)
     for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md",
                  "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
-                 "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
+                 "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
                  "packaging/portable.lock.json", "web/voices/sources.json",
                  "web/fonts/pressstart2p-OFL.txt", "web/fonts/russoone-OFL.txt"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -53,8 +53,6 @@ def assemble(root):
         if name == "py314.zip" or name.endswith(".whl"):
             with ZipFile(source) as archive:
                 archive.extractall(runtime)
-        elif name == "WebView2Setup.exe":
-            shutil.copyfile(source, runtime / name)
         elif name.endswith("-source.zip"):
             shutil.copyfile(source, root / "packaging" / name)
         else:

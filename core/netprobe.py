@@ -3,7 +3,6 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
-import re
 import socket
 import subprocess
 import threading
@@ -14,13 +13,7 @@ from typing import Any
 import requests
 
 from .builders import write_runtime_json
-
-IGNORE_IFACE_RE = re.compile(
-    r"loopback|singbox|ga4ivpn|wintun|tailscale|radmin|zerotier|hamachi|tun|tap|vethernet|wsl|docker",
-    re.I,
-)
-
-CREATION_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+from .platform import CREATION_NO_WINDOW, detect_interface as _detect_interface
 
 HTTP_204_URLS = [
     "https://cp.cloudflare.com/generate_204",
@@ -47,47 +40,6 @@ def detect_physical_interface() -> dict[str, str]:
             _interface = _detect_interface()
             _interface_until = time.monotonic() + (30 if _interface.get("ip") else 3)
         return _interface.copy()
-
-
-def _detect_interface() -> dict[str, str]:
-    """Detect real physical IPv4 interface alias & IP to bypass any active TUN."""
-    fallback = {"alias": "", "ip": "", "gateway": ""}
-    if os.name != "nt":
-        return fallback
-    ps = r"""
-$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric
-$ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
-$out = @()
-foreach ($r in $routes) {
-  $ip = ($ips | Where-Object { $_.InterfaceIndex -eq $r.InterfaceIndex } | Select-Object -First 1).IPAddress
-  if ($ip) {
-    $out += [PSCustomObject]@{ alias=$r.InterfaceAlias; ip=$ip; gateway=$r.NextHop; metric=$r.RouteMetric }
-  }
-}
-$out | ConvertTo-Json -Compress
-"""
-    try:
-        raw = subprocess.check_output(
-            [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
-             "-NoProfile", "-NonInteractive", "-Command", ps],
-            text=True,
-            timeout=6,
-            creationflags=CREATION_NO_WINDOW,
-        ).strip()
-        if not raw:
-            return fallback
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            data = [data]
-        for row in data:
-            alias = str(row.get("alias", ""))
-            if not IGNORE_IFACE_RE.search(alias):
-                return {"alias": alias, "ip": str(row.get("ip", "")), "gateway": str(row.get("gateway", ""))}
-        if data:
-            return {"alias": str(data[0].get("alias", "")), "ip": str(data[0].get("ip", "")), "gateway": str(data[0].get("gateway", ""))}
-    except Exception:
-        pass
-    return fallback
 
 
 def _wait_port(port: int, timeout: float = 4.0) -> bool:

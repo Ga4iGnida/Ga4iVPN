@@ -1,0 +1,31 @@
+let audio: AudioContext | undefined;
+let current: AudioBufferSourceNode | undefined;
+let revision = 0;
+const cache = new Map<string, AudioBuffer>();
+const shared = new Set(["wrong_door", "boss", "five", "import", "shift", "sorry"]);
+
+export async function playVoice(actor: string, cue: string): Promise<boolean> {
+  const id = ++revision;
+  current?.stop();
+  current = undefined;
+  if (cue === "stop") return true;
+  if (!shared.has(cue) && (!["billy","van","ricardo"].includes(actor) ||
+      !["select","connect","disconnect","probe"].includes(cue))) return false;
+  const name = shared.has(cue) ? cue : actor + "-" + cue;
+  const ctx = audio ??= new AudioContext();
+  let buffer = cache.get(name);
+  if (!buffer) {
+    const res = await fetch("web/voices/" + name + ".wav");
+    if (!res.ok) return false;
+    buffer = await ctx.decodeAudioData(await res.arrayBuffer());
+    cache.set(name, buffer);
+  }
+  if (id !== revision) return true;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  source.onended = () => { if (current === source) current = undefined; };
+  current = source;
+  source.start();
+  return true;
+}

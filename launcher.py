@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from tempfile import NamedTemporaryFile
+import os
 import urllib.request
 
 from core.rpc import DAEMON_URL, api_request
@@ -21,7 +21,7 @@ enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
 
 def find_gui(pid=None, visible=False):
-    """Explorer and WebView2 can expose proxy windows with identical titles."""
+    """Only restore the actual desktop window."""
     matches = []
 
     @enum_proc
@@ -32,7 +32,7 @@ def find_gui(pid=None, visible=False):
         if buf.value != title:
             return True
         ui.GetClassNameW(hwnd, buf, len(buf))
-        if buf.value != "Zed::Window" and not buf.value.startswith("WindowsForms10.Window."):
+        if buf.value != "Zed::Window":
             return True
         owner = wt.DWORD()
         ui.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
@@ -108,7 +108,7 @@ def request_services():
             logging.info("Reusing elevated daemon")
             return True
     logging.info("Requesting elevation")
-    # Elevate the service launcher only. Keep WebView and imported links at user level.
+    # Elevate the service launcher only. Keep the client and imported links at user level.
     class ExecuteInfo(ctypes.Structure):
         _fields_ = [
             ("cbSize", wt.DWORD), ("fMask", wt.ULONG), ("hwnd", wt.HWND),
@@ -140,40 +140,14 @@ def request_services():
     return True
 
 
-def ensure_webview():
-    import winreg
-    setup = ROOT / "runtime" / "WebView2Setup.exe"
-    if not setup.exists():
-        return
-    key = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        try:
-            with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_32KEY) as reg:
-                if winreg.QueryValueEx(reg, "pv")[0] not in ("", "0.0.0.0"):
-                    return
-        except OSError:
-            pass
-    if ui.MessageBoxW(None, "Для окна нужен Microsoft WebView2. Скачать и установить его сейчас?", title, 0x24) != 6:
-        raise SystemExit(0)
-    subprocess.run([str(setup), "/silent", "/install"], check=True)
-
-
 SKATHI_EXE = ROOT / "skathi" / "dist" / "release" / "Ga4iVPN.exe"
 
 
-def prepare_skathi(data: Path, client_dir: Path) -> None:
-    """Expose only the GUI files to Skathi, independent of the install path."""
-    client_dir.mkdir(parents=True, exist_ok=True)
-    prefs = client_dir / "arcade.json"
-    legacy = data / "arcade.json"
-    if legacy.exists() and not prefs.exists():
-        prefs.write_bytes(legacy.read_bytes())
+def gui_environment(data: Path):
     token = (data / "api_token.txt").read_text(encoding="utf-8").strip()
     if not token:
         raise RuntimeError("Пустой токен API")
-    with NamedTemporaryFile(dir=client_dir, delete=False) as tmp:
-        tmp.write(token.encode("utf-8"))
-    Path(tmp.name).replace(client_dir / "api_token.txt")
+    return dict(os.environ, GA4I_TOKEN=token)
 
 
 def show_gui():
@@ -185,9 +159,8 @@ def show_gui():
         ui.ShowWindowAsync(wt.HWND(handle), 9)
         ui.ShowWindowAsync(wt.HWND(handle), 5)
     elif SKATHI_EXE.exists():
-        prepare_skathi(ROOT / "data", Path.home() / ".ga4ivpn")
         logging.info("Starting Skathi client: %s", SKATHI_EXE)
-        proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent)
+        proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent, env=gui_environment(ROOT / "data"))
         pid = proc.pid
         handle = None
         for _ in range(100):
@@ -201,12 +174,7 @@ def show_gui():
         if not handle:
             raise RuntimeError("Окно Skathi Ga4iVPN не открылось.")
     else:
-        logging.info("Starting legacy pywebview client")
-        launch("app", lambda pid: find_gui(pid, visible=True))
-        existing = find_gui(visible=True)
-        if not existing:
-            raise RuntimeError("Окно приложения закрылось при запуске.")
-        handle, pid = existing
+        raise RuntimeError("Отсутствует Ga4iVPN.exe. Распакуйте весь архив или соберите Skathi.")
     for _ in range(50):
         time.sleep(.1)
         if find_gui(pid, visible=True):
@@ -226,7 +194,6 @@ if __name__ == "__main__":
         else:
             from core.store import verify_binaries
             verify_binaries()
-            ensure_webview()
             if request_services():
                 show_gui()
     except Exception as exc:

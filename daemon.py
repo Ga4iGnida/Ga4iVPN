@@ -17,7 +17,8 @@ from core.subscriptions import sync_nodes
 from core.parsers import fetch_subscription, parse_text_or_config
 from core.rpc import DAEMON_HOST, DAEMON_PORT, PROBE_URL, api_request, get_or_create_token, is_service_up, sanitize_node
 from core.store import COUNTRY_PRESETS, Store
-from core.supervisor import Supervisor, is_admin
+from core.supervisor import Supervisor
+from core.platform import is_admin
 
 TOKEN = get_or_create_token()
 STORE = Store()
@@ -28,11 +29,14 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
     with SUP.lock:
         for nid, res in results.items():
             prev = SUP.last_probe_map.get(nid, {})
+            merged = dict(res)
             if keep_services_on_quick and not res.get("services") and prev.get("services"):
-                merged = {**prev, **res, "services": prev["services"]}
-                SUP.last_probe_map[nid] = merged
-            else:
-                SUP.last_probe_map[nid] = res
+                merged["services"] = prev["services"]
+            if res.get("perf_ok") is None:
+                for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
+                    if key in prev:
+                        merged[key] = prev[key]
+            SUP.last_probe_map[nid] = merged
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
 
@@ -72,8 +76,15 @@ def _trigger_auto_probe(node_id: str) -> None:
     def _worker() -> None:
         # Small pause so newly connected core finishes stabilizing routes before check
         time.sleep(1.0)
-        SUP._log(f"Auto-probe health+perf after connect -> {node_id}")
-        res = run_probe_via_service([node_id], full_services=True, perf_check=True)
+        if not SUP.is_running() or SUP.active_node_id != node_id:
+            return
+        auto = STORE.get_settings()["auto_switch"]
+        last = SUP.last_probe_map.get(node_id, {})
+        fresh = time.time() - last.get("checked_at", 0) < 30
+        perf = bool(auto.get("perf_check", True)) and not (fresh and last.get("perf_ok"))
+        if fresh and last.get("services") and not perf:
+            return
+        res = run_probe_via_service([node_id], full_services=True, perf_check=perf)
         if res.get("ok"):
             p = (res.get("results") or {}).get(node_id, {})
             SUP._log(f"Auto-probe done: {p.get('summary', 'OK')}")
@@ -135,6 +146,9 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return self._send(401, {"ok": False, "error": "unauthorized"})
 
+        if path == "/api/prefs":
+            return self._send(200, {"ok": True, "prefs": STORE.get_prefs()})
+
         if path == "/api/bootstrap":
             return self._send(
                 200,
@@ -171,6 +185,14 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return self._send(401, {"ok": False, "error": "unauthorized"})
         body = self._read_json()
+
+        if path == "/api/prefs":
+            try:
+                with SUP.lock:
+                    STORE.save_prefs(body)
+            except ValueError as exc:
+                return self._send(400, {"ok": False, "error": str(exc)})
+            return self._send(200, {"ok": True})
 
         if path == "/api/connect":
             nid = body.get("node_id")
@@ -363,6 +385,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/shutdown":
             SUP.shutdown()
+            api_request(PROBE_URL, "POST", "/shutdown", {}, timeout=1)
             threading.Thread(target=lambda: (time.sleep(0.2), self.server.shutdown()), daemon=True).start()
             return self._send(200, {"ok": True})
 
