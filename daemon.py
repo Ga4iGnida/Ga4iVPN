@@ -5,6 +5,7 @@ Closing GUI or tray NEVER stops this daemon or the active VPN!
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import platform
 import re
@@ -72,10 +73,10 @@ def _update_hourly_stats(buckets: list[dict[str, int]], *, ok: bool, ms: int | N
     u24, m24, n24 = _window(24)
     u7, m7, n7 = _window(168)
     return out, {
-        "uptime_24h": u24,
+        "success_rate_24h": u24,
         "avg_ms_24h": m24,
         "samples_24h": n24,
-        "uptime_7d": u7,
+        "success_rate_7d": u7,
         "avg_ms_7d": m7,
         "samples_7d": n7,
     }
@@ -166,9 +167,18 @@ _REDACT_VPN_URI_RE = re.compile(r"\b(?:vless|vmess|trojan|tuic|hysteria2|hy2|ss)
 _REDACT_URL_RE = re.compile(r"\bhttps?://[^\s\"'<>]+", re.I)
 _REDACT_QUERY_SECRET_RE = re.compile(r"([?&](?:token|key|secret|password|pass|auth|pbk|sid|sni|uuid|api_key)=)[^&\s\"'<>]+", re.I)
 _REDACT_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
-_REDACT_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_REDACT_IPV6_RE = re.compile(r"\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|::1\b|fe80::[0-9a-f:%]*", re.I)
+_REDACT_IP_CANDIDATE_RE = re.compile(r"(?<![0-9a-zA-Z])(?:[0-9a-fA-F]*:[0-9a-fA-F:.%]*(?:[0-9a-fA-F]|::?)|(?:\d{1,3}\.){3}\d{1,3})(?![0-9a-zA-Z])")
 _REDACT_WINUSER_RE = re.compile(r"([A-Za-z]:\\Users\\)[^\\/\s\"'<>:]+", re.I)
+
+
+def _replace_ip(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    base = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(base)
+    except ValueError:
+        return raw
+    return "<ipv6>" if addr.version == 6 else "<ip>"
 
 
 def _redact(text: str) -> str:
@@ -177,18 +187,19 @@ def _redact(text: str) -> str:
     text = _REDACT_QUERY_SECRET_RE.sub(r"\1<redacted>", text)
     text = _REDACT_URL_RE.sub("<url>", text)
     text = _REDACT_UUID_RE.sub("<uuid>", text)
-    text = _REDACT_IPV4_RE.sub("<ip>", text)
-    text = _REDACT_IPV6_RE.sub("<ipv6>", text)
+    text = _REDACT_IP_CANDIDATE_RE.sub(_replace_ip, text)
     return _REDACT_WINUSER_RE.sub(r"\1<user>", text)
 
 
+_PROFILE_SCHEMA = "ga4ivpn-profile-v1"
+_PROFILE_TOP_KEYS = {"schema", "version", "settings", "split_tun"}
 _EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu")
 
 
 def _export_profile() -> dict[str, Any]:
     s = STORE.get_settings()
     profile = {
-        "schema": "ga4ivpn-profile-v1",
+        "schema": _PROFILE_SCHEMA,
         "version": get_current_version(),
         "settings": {k: s[k] for k in _EXPORT_SETTINGS_KEYS if k in s},
         "split_tun": STORE.get_split_tun(),
@@ -198,6 +209,51 @@ def _export_profile() -> dict[str, Any]:
     path = out_dir / f"ga4ivpn-profile-{time.strftime('%Y%m%d-%H%M%S')}.json"
     path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"ok": True, "path": str(path), "profile": profile}
+
+
+def _validate_and_import_profile(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    if body.get("schema") != _PROFILE_SCHEMA:
+        return 400, {"ok": False, "error": f"Неверная схема профиля (ожидалась {_PROFILE_SCHEMA})"}
+    unknown_top = set(body.keys()) - _PROFILE_TOP_KEYS
+    if unknown_top:
+        return 400, {"ok": False, "error": f"Неизвестные поля профиля: {', '.join(sorted(unknown_top))}"}
+    if "version" in body and (not isinstance(body["version"], str) or not body["version"].strip()):
+        return 400, {"ok": False, "error": "Поле version должно быть непустой строкой"}
+    has_settings = "settings" in body
+    has_split = "split_tun" in body
+    if not has_settings and not has_split:
+        return 400, {"ok": False, "error": "Профиль пуст: нужен раздел settings или split_tun"}
+    raw_settings = body.get("settings")
+    raw_split = body.get("split_tun")
+    if has_settings:
+        if not isinstance(raw_settings, dict):
+            return 400, {"ok": False, "error": "settings должен быть объектом"}
+        unknown_settings = set(raw_settings.keys()) - set(_EXPORT_SETTINGS_KEYS)
+        if unknown_settings:
+            return 400, {"ok": False, "error": f"Недопустимые ключи в settings: {', '.join(sorted(unknown_settings))}"}
+    if has_split and not isinstance(raw_split, dict):
+        return 400, {"ok": False, "error": "split_tun должен быть объектом"}
+    with SUP.lock:
+        prev_split = STORE.get_split_tun()
+        prev_settings = STORE.get_settings()
+        try:
+            if has_settings:
+                SUP.save_settings(raw_settings)
+            if has_split:
+                STORE.save_split_tun(raw_split)
+        except ValueError as exc:
+            STORE.save_split_tun(prev_split)
+            SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
+            return 400, {"ok": False, "error": str(exc)}
+        reloaded = False
+        if SUP.is_running():
+            res = SUP.reload_active()
+            reloaded = bool(res.get("ok"))
+            if not reloaded:
+                STORE.save_split_tun(prev_split)
+                SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
+                return 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"}
+    return 200, {"ok": True, "settings": _public_settings(), "split_tun": STORE.get_split_tun(), "reloaded": reloaded}
 
 
 def _export_diagnostics() -> dict[str, Any]:
@@ -698,38 +754,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200 if res.get("ok") else 400, res)
 
         if path == "/api/config/import":
-            raw_settings = body.get("settings")
-            raw_split = body.get("split_tun")
-            if raw_settings is not None and not isinstance(raw_settings, dict):
-                return send_json(self, 400, {"ok": False, "error": "settings должен быть объектом"})
-            if raw_split is not None and not isinstance(raw_split, dict):
-                return send_json(self, 400, {"ok": False, "error": "split_tun должен быть объектом"})
-            with SUP.lock:
-                prev_split = STORE.get_split_tun()
-                prev_settings = STORE.get_settings()
-                try:
-                    if isinstance(raw_settings, dict):
-                        safe_patch = {k: v for k, v in raw_settings.items() if k in _EXPORT_SETTINGS_KEYS}
-                        SUP.save_settings(safe_patch)
-                    if isinstance(raw_split, dict):
-                        STORE.save_split_tun(raw_split)
-                except ValueError as exc:
-                    STORE.save_split_tun(prev_split)
-                    SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
-                    return send_json(self, 400, {"ok": False, "error": str(exc)})
-                reloaded = False
-                if SUP.is_running():
-                    res = SUP.reload_active()
-                    reloaded = bool(res.get("ok"))
-                    if not reloaded:
-                        STORE.save_split_tun(prev_split)
-                        SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
-                        return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"})
-            return send_json(
-                self,
-                200,
-                {"ok": True, "settings": _public_settings(), "split_tun": STORE.get_split_tun(), "reloaded": reloaded},
-            )
+            code, payload = _validate_and_import_profile(body)
+            return send_json(self, code, payload)
 
         if path == "/api/shutdown":
             SUP.shutdown()

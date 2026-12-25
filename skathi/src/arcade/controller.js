@@ -345,8 +345,8 @@ function renderHero() {
   if (typeof probe?.jitter_ms === "number") perfParts.push("jitter " + probe.jitter_ms + " мс");
   if (typeof probe?.perf_score === "number" && probe.perf_score > 0) perfParts.push("score " + probe.perf_score);
   if (probe?.stability?.samples >= 2) perfParts.push(`stab ${Math.round(probe.stability.success_rate * 100)}%`);
-  if (typeof probe?.stability?.uptime_24h === "number") perfParts.push(`24ч ${probe.stability.uptime_24h}%`);
-  if (typeof probe?.stability?.uptime_7d === "number") perfParts.push(`7д ${probe.stability.uptime_7d}%`);
+  if (typeof probe?.stability?.success_rate_24h === "number") perfParts.push(`пробы 24ч ${probe.stability.success_rate_24h}%`);
+  if (typeof probe?.stability?.success_rate_7d === "number") perfParts.push(`пробы 7д ${probe.stability.success_rate_7d}%`);
   $("currentPing").title = perfParts.length ? "HTTP 204 · " + perfParts.join(" · ") : "HTTP 204";
   const bal = st.balancer || {};
   const balEl = $("balancerState");
@@ -450,8 +450,8 @@ function renderNodes() {
       const stab = p.stability || {};
       const pingTip = [
         "HTTP 204",
-        ...(typeof stab.uptime_24h === "number" ? [`24ч: ${stab.uptime_24h}%` + (typeof stab.avg_ms_24h === "number" ? ` (${stab.avg_ms_24h} мс)` : "")] : []),
-        ...(typeof stab.uptime_7d === "number" ? [`7д: ${stab.uptime_7d}%` + (typeof stab.avg_ms_7d === "number" ? ` (${stab.avg_ms_7d} мс)` : "")] : []),
+        ...(typeof stab.success_rate_24h === "number" ? [`пробы 24ч: ${stab.success_rate_24h}%` + (typeof stab.avg_ms_24h === "number" ? ` (${stab.avg_ms_24h} мс)` : "")] : []),
+        ...(typeof stab.success_rate_7d === "number" ? [`пробы 7д: ${stab.success_rate_7d}%` + (typeof stab.avg_ms_7d === "number" ? ` (${stab.avg_ms_7d} мс)` : "")] : []),
       ].join(" · ");
       return box("happ-row" + (isSelected ? " selected" : ""), [
         box("row-title", [element("span", "dot " + dotCls, isSelected ? "▶" : ""), element("span", "row-name", n.name)]),
@@ -1145,6 +1145,12 @@ async function init() {
     if (!picked.ok || !picked.text) return;
     let parsed;
     try { parsed = JSON.parse(picked.text); } catch { return toast("Некорректный JSON профиля", true); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.schema !== "ga4ivpn-profile-v1") {
+      return toast("Неподдерживаемая схема профиля (ожидалась ga4ivpn-profile-v1)", true);
+    }
+    if (!("settings" in parsed) && !("split_tun" in parsed)) {
+      return toast("Профиль пуст: нет settings или split_tun", true);
+    }
     const res = await host.import_profile(parsed);
     if (!res.ok) return toast(res.error || "Ошибка импорта профиля", true);
     if (res.settings) STATE.settings = res.settings;
