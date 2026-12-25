@@ -195,6 +195,7 @@ def compute_perf_score(
     speed_mbps: float | None,
     services: list[dict[str, Any]],
     ttfb_ms: int | None = None,
+    stability_rate: float | None = None,
 ) -> int:
     if not http204_ok or http204_ms is None:
         return 0
@@ -211,6 +212,8 @@ def compute_perf_score(
     if services:
         ratio = sum(1 for s in services if s.get("ok")) / len(services)
         base *= (0.4 + 0.6 * ratio)
+    if isinstance(stability_rate, (int, float)):
+        base *= (0.65 + 0.35 * max(0.0, min(1.0, float(stability_rate))))
     return max(0, min(100, int(round(base))))
 
 

@@ -155,6 +155,8 @@ def build_singbox_config(
     proxy_outbounds: list[dict[str, Any]] = []
 
     sb_nodes = [n for n in nodes if n.get("supports_singbox", True) and n.get("outbound_sb")]
+    dpi = settings.get("dpi") or {}
+    dpi_on = bool(tun_mode and dpi.get("enabled"))
     for n in sb_nodes:
         tag = _safe_tag(n["name"], used_tags)
         ob = json.loads(json.dumps(n["outbound_sb"]))
@@ -163,6 +165,9 @@ def build_singbox_config(
         ob["tag"] = tag
         if bind_interface:
             ob["bind_interface"] = bind_interface
+        if dpi_on and isinstance(ob.get("tls"), dict) and ob["tls"].get("enabled"):
+            ob["tls"]["fragment"] = True
+            ob["tls"].setdefault("fragment_fallback_delay", "500ms")
         proxy_outbounds.append(ob)
         node_tag_map[n["id"]] = tag
 
@@ -413,11 +418,38 @@ def build_xray_config(
             }
         )
 
+    extra_outbounds: list[dict[str, Any]] = []
+    dpi = settings.get("dpi") or {}
+    stream = ob.get("streamSettings")
+    if (
+        tun_mode
+        and dpi.get("enabled")
+        and isinstance(stream, dict)
+        and str(stream.get("network") or "tcp").lower() in ("tcp", "raw", "")
+        and str(stream.get("security") or "").lower() in ("tls", "reality")
+    ):
+        frag_ob: dict[str, Any] = {
+            "tag": "fragment",
+            "protocol": "freedom",
+            "settings": {
+                "fragment": {
+                    "packets": str(dpi.get("packets") or "tlshello"),
+                    "length": str(dpi.get("length") or "100-200"),
+                    "interval": str(dpi.get("interval") or "10-20"),
+                }
+            },
+            "streamSettings": {"sockopt": {"tcpNoDelay": True}},
+        }
+        if bind_ip:
+            frag_ob["sendThrough"] = bind_ip
+        stream.setdefault("sockopt", {})["dialerProxy"] = "fragment"
+        extra_outbounds.append(frag_ob)
+
     return {
         "log": {"loglevel": "warning"},
         "dns": _build_xray_dns(split) if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]},
         "inbounds": inbounds,
-        "outbounds": [ob, direct_ob, {"tag": "block", "protocol": "blackhole"}],
+        "outbounds": [ob, direct_ob, *extra_outbounds, {"tag": "block", "protocol": "blackhole"}],
         "routing": {
             "domainStrategy": "IPIfNonMatch",
             "rules": _build_xray_split_rules(split) if tun_mode else [],

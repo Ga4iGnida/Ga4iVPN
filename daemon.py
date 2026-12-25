@@ -5,15 +5,20 @@ Closing GUI or tray NEVER stops this daemon or the active VPN!
 """
 from __future__ import annotations
 
+import json
+import platform
+import re
+import statistics
 import sys
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from core.parsers import fetch_subscription, parse_text_or_config
-from core.platform import harden_data_dir, is_admin
+from core.platform import get_autostart, harden_data_dir, is_admin, set_autostart
 from core.rpc import (
     DAEMON_HOST,
     DAEMON_PORT,
@@ -27,10 +32,10 @@ from core.rpc import (
     sanitize_node,
     send_json,
 )
-from core.store import COUNTRY_PRESETS, DATA_DIR, Store
+from core.store import DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
-from core.updates import check_for_update, get_current_version
+from core.updates import check_for_update, download_and_verify_update, get_current_version
 
 TOKEN = get_or_create_token()
 STORE = Store()
@@ -41,6 +46,8 @@ _AUTO_PROBE_LOCK = threading.Lock()
 def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> None:
     with SUP.lock:
         updated = dict(SUP.last_probe_map)
+        hist = dict(SUP.probe_history)
+        now = int(time.time())
         for nid, res in results.items():
             prev = updated.get(nid, {})
             merged = dict(res)
@@ -50,9 +57,110 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
                 for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
                     if key in prev:
                         merged[key] = prev[key]
+            # Sliding stability history (last 10 samples)
+            samples = list(hist.get(nid) or [])
+            ok = bool(res.get("http204_ok"))
+            ms = res.get("http204_ms") if isinstance(res.get("http204_ms"), int) else None
+            samples.append({"ok": ok, "ms": ms, "ts": int(res.get("checked_at") or now)})
+            samples = samples[-10:]
+            hist[nid] = samples
+            ok_ms = [s["ms"] for s in samples if s.get("ok") and isinstance(s.get("ms"), int)]
+            rate = sum(1 for s in samples if s.get("ok")) / len(samples)
+            merged["stability"] = {
+                "success_rate": round(rate, 2),
+                "median_ms": int(statistics.median(ok_ms)) if ok_ms else None,
+                "samples": len(samples),
+            }
+            if len(samples) >= 3 and ok and isinstance(merged.get("perf_score"), int):
+                merged["perf_score"] = max(0, min(100, int(round(merged["perf_score"] * (0.65 + 0.35 * rate)))))
             updated[nid] = merged
         SUP.last_probe_map = updated
+        SUP.probe_history = hist
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
+
+
+def _scheduled_sub_refresh() -> None:
+    hours = int(STORE.get_settings().get("sub_refresh_hours") or 0)
+    if hours <= 0:
+        return
+    cutoff = time.time() - hours * 3600
+    due = [s for s in STORE.get_subs() if float(s.get("updated_at") or 0) < cutoff]
+    if not due:
+        return
+    for s in due:
+        url = s["url"]
+        name = s.get("name", "")
+        try:
+            _, parsed = fetch_subscription(url, group=name)
+            with SUP.lock:
+                subs = STORE.get_subs()
+                nodes = STORE.get_nodes()
+                target = next((item for item in subs if item.get("url") == url), None)
+                if not target:
+                    continue
+                added = sync_nodes(nodes, target, parsed)
+                STORE.save_nodes(nodes)
+                STORE.save_subs(subs)
+                SUP.sb_tag_map = {}
+                diff = target.get("last_diff") or {}
+                SUP._log(f"Sub auto-refresh '{target['name']}': +{added} -{diff.get('removed', 0)} ~{diff.get('updated', 0)}")
+        except Exception as exc:
+            with SUP.lock:
+                subs = STORE.get_subs()
+                target = next((item for item in subs if item.get("url") == url), None)
+                if target:
+                    target["last_error"] = str(exc)[:200]
+                    hist = list(target.get("history") or [])
+                    hist.append({"ts": int(time.time()), "added": 0, "removed": 0, "updated": 0, "error": str(exc)[:200]})
+                    target["history"] = hist[-5:]
+                    STORE.save_subs(subs)
+            SUP._log(f"Sub auto-refresh failed '{name}': {exc}")
+
+
+_REDACT_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.I)
+_REDACT_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+_REDACT_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _redact(text: str) -> str:
+    text = _REDACT_BEARER_RE.sub(r"\1<redacted>", text)
+    text = _REDACT_UUID_RE.sub("<uuid>", text)
+    return _REDACT_IPV4_RE.sub("<ip>", text)
+
+
+def _export_diagnostics() -> dict[str, Any]:
+    out_dir = DATA_DIR / "diagnostics"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    zip_path = out_dir / f"ga4ivpn-diag-{ts}.zip"
+    s = _public_settings()
+    summary = {
+        "version": get_current_version(),
+        "os": platform.platform(),
+        "python": sys.version,
+        "is_admin": is_admin(),
+        "connected": SUP.is_running(),
+        "engine": SUP.active_engine,
+        "probe_service_up": is_service_up(PROBE_URL, 0.8),
+        "nodes_count": len(STORE.get_nodes()),
+        "subs_count": len(STORE.get_subs()),
+        "settings": s,
+    }
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("summary.json", json.dumps(summary, ensure_ascii=False, indent=2))
+        for fname in ("ga4ivpn.log", "core.log", "core.log.1", "launcher.log", "daemon-startup.log", "probe_service-startup.log"):
+            fpath = LOGS_DIR / fname
+            if fpath.is_file():
+                tail = "\n".join(fpath.read_text(encoding="utf-8", errors="ignore").splitlines()[-400:])
+                zf.writestr(f"logs/{fname}", _redact(tail))
+    return {"ok": True, "path": str(zip_path)}
+
+
+def _autostart_command() -> str:
+    bat = ROOT_DIR / "start.bat"
+    if bat.is_file():
+        return f'cmd.exe /c "{bat}" --minimized'
+    return f'"{sys.executable}" "{ROOT_DIR / "launcher.py"}" --minimized'
 
 
 def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False) -> dict[str, Any]:
@@ -109,6 +217,7 @@ def _trigger_auto_probe(node_id: str) -> None:
 
 # Wire supervisor hook so EVERY connect/switch (UI, tray, CLI, auto-switch) triggers auto-probe
 SUP.on_connected_hook = _trigger_auto_probe
+SUP.on_sub_refresh_hook = _scheduled_sub_refresh
 SUP.external_probe_fn = lambda node_ids, full_services, perf_check=False: run_probe_via_service(
     node_ids, full_services=full_services, perf_check=perf_check
 )
@@ -122,6 +231,9 @@ def _public_settings() -> dict[str, Any]:
     s = STORE.get_settings()
     return {
         "auto_switch": s.get("auto_switch", {}),
+        "auto_recovery": bool(s.get("auto_recovery", True)),
+        "sub_refresh_hours": int(s.get("sub_refresh_hours", 0)),
+        "dpi": s.get("dpi", {}),
         "ping_timeout_sec": s.get("ping_timeout_sec", 5.0),
         "services": s.get("services", []),
         "sing_box_path": s.get("sing_box_path", ""),
@@ -159,6 +271,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "split_tun": STORE.get_split_tun(),
                     "country_presets": COUNTRY_PRESETS,
                     "settings": _public_settings(),
+                    "autostart": get_autostart(),
                     "is_admin": is_admin(),
                     "logs": SUP.get_log_tail(80),
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
@@ -242,6 +355,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 nodes = [n for n in STORE.get_nodes() if n["id"] != nid]
                 STORE.save_nodes(nodes)
                 SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k != nid}
+                SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k != nid}
                 SUP.sb_tag_map = {}
                 if SUP.active_node_id == nid and SUP.is_running():
                     SUP.stop()
@@ -294,6 +408,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 subs = [s for s in STORE.get_subs() if s.get("name") != gname]
                 STORE.save_subs(subs)
                 SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k not in removed_ids}
+                SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k not in removed_ids}
                 SUP.sb_tag_map = {}
                 if SUP.active_node_id in removed_ids:
                     SUP.stop()
@@ -485,7 +600,26 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 SUP.save_settings(body)
             except ValueError as exc:
                 return send_json(self, 400, {"ok": False, "error": str(exc)})
+            if int(body.get("sub_refresh_hours") or 0) > 0:
+                SUP.start_background_balancer()
             return send_json(self, 200, {"ok": True, "settings": _public_settings()})
+
+        if path == "/api/autostart":
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                return send_json(self, 400, {"ok": False, "error": "enabled должен быть bool"})
+            ok = set_autostart(enabled, _autostart_command())
+            return send_json(self, 200 if ok else 500, {"ok": ok, "autostart": get_autostart(), **({} if ok else {"error": "Не удалось обновить автозапуск"})})
+
+        if path == "/api/diagnostics":
+            try:
+                return send_json(self, 200, _export_diagnostics())
+            except Exception as exc:
+                return send_json(self, 500, {"ok": False, "error": f"Ошибка экспорта диагностики: {exc}"})
+
+        if path == "/api/update/download":
+            res = download_and_verify_update(DATA_DIR / "downloads")
+            return send_json(self, 200 if res.get("ok") else 400, res)
 
         if path == "/api/shutdown":
             SUP.shutdown()
@@ -502,7 +636,8 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not harden_data_dir(DATA_DIR):
         raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
-    if (STORE.get_settings().get("auto_switch") or {}).get("enabled"):
+    st = STORE.get_settings()
+    if (st.get("auto_switch") or {}).get("enabled") or int(st.get("sub_refresh_hours") or 0) > 0:
         SUP.start_background_balancer()
     server = ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)
     if sys.stdout:

@@ -24,7 +24,10 @@ export interface HostClient {
   refresh_subs(): Promise<ApiResult>;
   save_split_tun(data: Record<string, unknown>): Promise<ApiResult>;
   save_settings(data: Record<string, unknown>): Promise<ApiResult>;
+  set_autostart(enabled: boolean): Promise<ApiResult>;
+  export_diagnostics(): Promise<ApiResult>;
   check_update(force?: boolean): Promise<ApiResult>;
+  download_update(): Promise<ApiResult>;
   get_logs(): Promise<unknown[]>;
   pick_exe_file(): Promise<{ ok: boolean; path: string; name?: string }>;
 }

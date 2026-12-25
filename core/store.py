@@ -110,6 +110,14 @@ def default_settings() -> dict[str, Any]:
             "allow_cross_engine": True,
         },
         "ping_timeout_sec": 5.0,
+        "auto_recovery": True,
+        "sub_refresh_hours": 0,
+        "dpi": {
+            "enabled": False,
+            "packets": "tlshello",
+            "length": "100-200",
+            "interval": "10-20",
+        },
         "services": DEFAULT_SERVICES,
         "srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set",
         "geoip_srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set",
@@ -246,6 +254,19 @@ def _validate_https_url(value: Any, label: str) -> str:
 
 
 _DOMAIN_RE = re.compile(r"^[a-z0-9._-]+$", re.I)
+_RANGE_RE = re.compile(r"^(\d+)(?:-(\d+))?$")
+
+
+def _validate_range(value: Any, lo: int, hi: int, label: str) -> str:
+    s = str(value).strip()
+    m = _RANGE_RE.match(s)
+    if not m:
+        raise ValueError(f"Неверный диапазон для {label}")
+    a = int(m.group(1))
+    b = int(m.group(2)) if m.group(2) is not None else a
+    if not (lo <= a <= b <= hi):
+        raise ValueError(f"{label}: допустимо {lo}..{hi}")
+    return s
 
 
 def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
@@ -291,6 +312,31 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
             cur[k] = _clamp_int(v, 1280, 9000, k)
         elif k == "ping_timeout_sec":
             cur[k] = _clamp_float(v, 1.0, 30.0, k)
+        elif k == "auto_recovery":
+            if not isinstance(v, bool):
+                raise ValueError("auto_recovery должен быть bool")
+            cur[k] = v
+        elif k == "sub_refresh_hours":
+            cur[k] = _clamp_int(v, 0, 168, "sub_refresh_hours")
+        elif k == "dpi":
+            if not isinstance(v, dict):
+                raise ValueError("dpi должен быть объектом")
+            nxt_dpi = dict(cur.get("dpi") or default_settings()["dpi"])
+            for dk, dv in v.items():
+                if dk == "enabled":
+                    if not isinstance(dv, bool):
+                        raise ValueError("dpi.enabled должен быть bool")
+                    nxt_dpi[dk] = dv
+                elif dk == "packets":
+                    ps = str(dv).strip().lower()
+                    if ps != "tlshello":
+                        ps = _validate_range(ps, 1, 10, "dpi.packets")
+                    nxt_dpi[dk] = ps
+                elif dk == "length":
+                    nxt_dpi[dk] = _validate_range(dv, 1, 1500, "dpi.length")
+                elif dk == "interval":
+                    nxt_dpi[dk] = _validate_range(dv, 0, 500, "dpi.interval")
+            cur["dpi"] = nxt_dpi
         elif k in ("srs_base_url", "geoip_srs_base_url"):
             cur[k] = _validate_https_url(v, k)
         elif k == "tun_interface":
@@ -341,6 +387,8 @@ class Store:
         merged = {**base, **{k: v for k, v in cur.items() if k not in CORE_FILES}}
         if isinstance(cur.get("auto_switch"), dict):
             merged["auto_switch"] = {**base["auto_switch"], **cur["auto_switch"]}
+        if isinstance(cur.get("dpi"), dict):
+            merged["dpi"] = {**base["dpi"], **cur["dpi"]}
         if not cur.get("services"):
             merged["services"] = base["services"]
         return merged

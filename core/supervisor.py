@@ -34,6 +34,16 @@ class Supervisor:
         self._active_env: dict[str, str] | None = None
         self._active_tun_mode = True
         self._core_log_thread: threading.Thread | None = None
+        self._should_be_connected = False
+        self._last_phys_sig: tuple[str, str, str] = ("", "", "")
+        self._last_hb_wall = time.time()
+        self._last_hb_mono = time.monotonic()
+        self._last_balance_mono = time.monotonic()
+        self._last_net_check_mono = 0.0
+        self._last_sub_check_mono = 0.0
+        self._crash_restarts = 0
+        self._last_crash_mono = 0.0
+        self._connected_since_mono = 0.0
         self._cleanup_orphan_core()
 
         # Background balancer / watchdog state
@@ -51,13 +61,17 @@ class Supervisor:
         self._last_deep_ts = time.monotonic()
         self.last_status_msg = "RESTING IN LOCKER ROOM"
         self.last_probe_map: dict[str, dict[str, Any]] = {}
+        self.probe_history: dict[str, list[dict[str, Any]]] = {}
         self.on_connected_hook: Callable[[str], None] | None = None
+        self.on_sub_refresh_hook: Callable[[], None] | None = None
         self.external_probe_fn: Callable[..., dict[str, Any]] | None = None
 
-        # Load cached probes
+        # Load cached probes & stability history
         state = self.store.get_state()
         if isinstance(state.get("last_probe"), dict):
             self.last_probe_map = state["last_probe"]
+        if isinstance(state.get("probe_history"), dict):
+            self.probe_history = state["probe_history"]
 
     def _cleanup_orphan_core(self) -> None:
         if not CORE_PID_FILE.exists():
@@ -344,6 +358,9 @@ class Supervisor:
             self._active_cmd = list(cmd)
             self._active_env = dict(env)
             self._active_tun_mode = tun_mode
+            self._should_be_connected = True
+            self._last_phys_sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
+            self._connected_since_mono = time.monotonic()
             self._last_switch_ts = self._last_deep_ts = time.monotonic()
             self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
             self._save_state(connected=True, node_id=node["id"], engine=engine)
@@ -469,6 +486,8 @@ class Supervisor:
             except Exception:
                 pass
             if not silent:
+                self._should_be_connected = False
+                self._crash_restarts = 0
                 self._cleanup_active_configs()
                 self._active_cmd = None
                 self._active_env = None
@@ -493,6 +512,7 @@ class Supervisor:
         st["selected_node_id"] = node_id
         st["active_engine"] = engine
         st["last_probe"] = self.last_probe_map
+        st["probe_history"] = self.probe_history
         self.store.save_state(st)
 
     def _cancel_scan(self) -> None:
@@ -613,14 +633,80 @@ class Supervisor:
         healthy.sort(key=lambda pair: (pair[1]["http204_ms"], -(pair[1].get("perf_score") or 0)))
         return healthy[0][0]
 
+    def _recovery_tick(self) -> None:
+        """Handle crash auto-restart, sleep/resume, network change, and scheduled sub refresh."""
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        wall_delta = now_wall - self._last_hb_wall
+        mono_delta = now_mono - self._last_hb_mono
+        woke_from_sleep = wall_delta > max(60.0, mono_delta + 30.0)
+        self._last_hb_wall = now_wall
+        self._last_hb_mono = now_mono
+
+        settings = self.store.get_settings()
+        # Scheduled subscription refresh (runs in background even when disconnected)
+        sub_hours = int(settings.get("sub_refresh_hours") or 0)
+        if sub_hours > 0 and self.on_sub_refresh_hook and now_mono - self._last_sub_check_mono >= 60.0:
+            self._last_sub_check_mono = now_mono
+            try:
+                self.on_sub_refresh_hook()
+            except Exception as exc:
+                self._log(f"Scheduled sub refresh error: {exc}")
+
+        if not settings.get("auto_recovery", True):
+            return
+
+        with self.lock:
+            if not self._should_be_connected or not self.active_node_id or self._stop_watchdog.is_set():
+                return
+            running = self.is_running()
+            nid = self.active_node_id
+            prev_sig = self._last_phys_sig
+            if running and now_mono - self._connected_since_mono >= 120.0:
+                self._crash_restarts = 0
+
+        if not running:
+            backoff = min(60.0, float(2 ** min(self._crash_restarts, 6)))
+            if self._crash_restarts >= 5:
+                with self.lock:
+                    self._should_be_connected = False
+                    self.last_status_msg = "JABRONI CRASH ♂"
+                    self._log("Auto-recovery gave up after 5 consecutive crashes.")
+                    self._emit_status()
+                return
+            if now_mono - self._last_crash_mono < backoff:
+                return
+            self._crash_restarts += 1
+            self._last_crash_mono = now_mono
+            self._log(f"Core stopped unexpectedly; auto-restarting ({self._crash_restarts}/5) -> {nid}")
+            res = self.start(nid, force_cold=True)
+            if not res.get("ok"):
+                self._log(f"Auto-recovery restart failed: {res.get('error', '')}")
+            return
+
+        if woke_from_sleep or now_mono - self._last_net_check_mono >= 15.0:
+            self._last_net_check_mono = now_mono
+            phys = detect_physical_interface()
+            sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
+            if woke_from_sleep:
+                self._log("System wake detected; checking active tunnel.")
+            if sig != ("", "", "") and prev_sig != ("", "", "") and sig != prev_sig:
+                self._log(f"Network interface changed ({prev_sig[0]} -> {sig[0]}); reloading active core.")
+                self.reload_active()
+            elif woke_from_sleep:
+                self.reload_active()
+
     def _watchdog_loop(self) -> None:
         while not self._stop_watchdog.is_set():
-            auto = self.store.get_settings().get("auto_switch") or {}
+            settings = self.store.get_settings()
+            auto = settings.get("auto_switch") or {}
             try:
                 interval = min(threading.TIMEOUT_MAX, max(15, int(auto.get("interval_sec", 45))))
             except (TypeError, ValueError, OverflowError):
                 interval = 45
-            woke = self._balancer_wake.wait(interval)
+            sub_hours = int(settings.get("sub_refresh_hours") or 0)
+            wait_sec = 5.0 if (self._should_be_connected or sub_hours > 0) else interval
+            woke = self._balancer_wake.wait(min(wait_sec, interval))
             with self.lock:
                 self._balancer_wake.clear()
                 if self._stop_watchdog.is_set():
@@ -629,8 +715,17 @@ class Supervisor:
                 connect_if_idle = self._balancer_connect_if_idle
                 self._balancer_force = self._balancer_connect_if_idle = False
                 if woke and not force:  # Settings changed. Restart the timer only.
+                    self._last_balance_mono = time.monotonic()
                     continue
                 generation = self._generation
+            if not force:
+                try:
+                    self._recovery_tick()
+                except Exception as exc:
+                    self._log(f"Recovery error: {exc}")
+                if not auto.get("enabled") or time.monotonic() - self._last_balance_mono < interval:
+                    continue
+            self._last_balance_mono = time.monotonic()
             try:
                 self._balance_once(generation, force, connect_if_idle)
             except Exception as exc:
@@ -729,6 +824,16 @@ class Supervisor:
                     break
             results = measured
         best = self._pick_candidate(scan, results, auto, nid)
+        # Hysteresis: in fastest mode, don't flap from a healthy active node for tiny ping gains.
+        if best and nid and best["id"] != nid and mode == "fastest" and nid in results:
+            cur_p = results[nid]
+            best_p = results[best["id"]]
+            if not self._is_degraded(cur_p, auto)[0]:
+                cur_ms = cur_p.get("http204_ms")
+                best_ms = best_p.get("http204_ms")
+                if isinstance(cur_ms, int) and isinstance(best_ms, int):
+                    if not (best_ms < cur_ms * 0.85 and (cur_ms - best_ms) >= 20):
+                        best = next((n for n in scan if n["id"] == nid), best)
         with self.lock:
             if generation != self._generation:
                 return

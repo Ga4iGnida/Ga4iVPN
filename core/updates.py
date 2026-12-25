@@ -1,6 +1,7 @@
 """Check GitHub Releases for newer Ga4iVPN versions (read-only, never auto-executes)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -12,8 +13,9 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.2.4"
+FALLBACK_VERSION = "2.3.0"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
+MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
 GITHUB_REPO = "Ga4iGnida/Ga4iVPN"
 REPO_WEB_PREFIX = f"https://github.com/{GITHUB_REPO}/"
@@ -133,3 +135,54 @@ def check_for_update(current: str | None = None, timeout: float = 8.0, *, force:
     with _CACHE_LOCK:
         _cache = (time.monotonic(), cur, dict(result))
     return result
+
+
+def download_and_verify_update(target_dir: Path, timeout: float = 30.0) -> dict[str, Any]:
+    """Download latest release zip and verify SHA-256 checksum (never auto-executes)."""
+    info = check_for_update(force=True)
+    if not info.get("ok"):
+        return {"ok": False, "error": info.get("error") or "Не удалось проверить обновления"}
+    if not info.get("available"):
+        return {"ok": False, "error": "Новых обновлений нет"}
+    asset_url = str(info.get("asset_url") or "")
+    sha_url = str(info.get("sha256_url") or "")
+    asset_name = Path(str(info.get("asset_name") or "")).name
+    if not asset_name or not asset_url.startswith(DOWNLOAD_PREFIX) or not sha_url.startswith(DOWNLOAD_PREFIX):
+        return {"ok": False, "error": "В релизе отсутствуют проверенные файлы архива или .sha256"}
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / asset_name
+    part = target_dir / f".{asset_name}.part"
+    try:
+        with requests.Session() as sess:
+            sess.trust_env = False
+            with sess.get(sha_url, timeout=timeout, stream=True) as sr:
+                sr.raise_for_status()
+                raw_sha = sr.raw.read(4096).decode("ascii", errors="ignore")
+            m = re.search(r"\b([0-9a-fA-F]{64})\b", raw_sha)
+            if not m:
+                return {"ok": False, "error": "Некорректный формат файла .sha256"}
+            expected = m.group(1).lower()
+
+            hasher = hashlib.sha256()
+            total = 0
+            with sess.get(asset_url, timeout=timeout, stream=True) as resp:
+                resp.raise_for_status()
+                with part.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=131072):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_UPDATE_ZIP_BYTES:
+                            raise ValueError("Размер архива превышает лимит 250 МБ")
+                        hasher.update(chunk)
+                        fh.write(chunk)
+            actual = hasher.hexdigest()
+            if actual != expected:
+                part.unlink(missing_ok=True)
+                return {"ok": False, "error": f"SHA-256 не совпадает (ожидался {expected[:12]}…, получен {actual[:12]}…). Файл удалён."}
+            part.replace(dest)
+            return {"ok": True, "path": str(dest), "sha256": actual, "version": info.get("latest"), "verified": True}
+    except Exception as exc:
+        part.unlink(missing_ok=True)
+        return {"ok": False, "error": f"Ошибка загрузки обновления: {exc}"}

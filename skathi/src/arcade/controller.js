@@ -344,6 +344,7 @@ function renderHero() {
   if (typeof probe?.speed_mbps === "number") perfParts.push(probe.speed_mbps + " Mbps");
   if (typeof probe?.jitter_ms === "number") perfParts.push("jitter " + probe.jitter_ms + " мс");
   if (typeof probe?.perf_score === "number" && probe.perf_score > 0) perfParts.push("score " + probe.perf_score);
+  if (probe?.stability?.samples >= 2) perfParts.push(`stab ${Math.round(probe.stability.success_rate * 100)}%`);
   $("currentPing").title = perfParts.length ? "HTTP 204 · " + perfParts.join(" · ") : "HTTP 204";
   const bal = st.balancer || {};
   const balEl = $("balancerState");
@@ -592,14 +593,21 @@ function renderSplitTun() {
 
 function renderSubs() {
   const wrap = document.getElementById("subsList");
+  if ($("subRefreshHours")) $("subRefreshHours").value = String(STATE.settings?.sub_refresh_hours ?? 0);
   if (!STATE.subs.length) {
     wrap.replaceChildren(element("span","hint","Пока нет подписок."));
     return;
   }
-  wrap.replaceChildren(...STATE.subs.map(s => box("sub-item", [
-    box("", [element("b","",s.name),element("div","hint",s.url)]),
-    element("span","",(s.count || 0) + " нод")
-  ])));
+  wrap.replaceChildren(...STATE.subs.map(s => {
+    const parts = [];
+    if (s.updated_at) parts.push(new Date(s.updated_at * 1000).toLocaleString());
+    if (s.last_diff) parts.push(`+${s.last_diff.added || 0} / -${s.last_diff.removed || 0} / ~${s.last_diff.updated || 0}`);
+    if (s.last_error) parts.push("Ошибка: " + s.last_error);
+    return box("sub-item", [
+      box("", [element("b","",s.name), element("div","hint",s.url), ...(parts.length ? [element("div","hint",parts.join(" · "))] : [])]),
+      element("span","",(s.count || 0) + " нод")
+    ]);
+  }));
 }
 
 function renderAuto() {
@@ -613,6 +621,13 @@ function renderAuto() {
   document.getElementById("asFailCount").value = a.fail_threshold || 2;
   document.getElementById("asCooldown").value = a.cooldown_sec || 150;
   document.getElementById("asCrossEngine").checked = a.allow_cross_engine !== false;
+  if ($("asRecovery")) $("asRecovery").checked = STATE.settings?.auto_recovery !== false;
+  if ($("asAutostart")) $("asAutostart").checked = !!STATE.autostart;
+  const dpi = (STATE.settings || {}).dpi || {};
+  if ($("dpiEnabled")) $("dpiEnabled").checked = !!dpi.enabled;
+  if ($("dpiPackets")) $("dpiPackets").value = dpi.packets || "tlshello";
+  if ($("dpiLength")) $("dpiLength").value = dpi.length || "100-200";
+  if ($("dpiInterval")) $("dpiInterval").value = dpi.interval || "10-20";
 
   const req = new Set(a.require_services || []);
   const wrap = document.getElementById("reqSvcChips");
@@ -669,6 +684,7 @@ async function checkUpdate(silent = false) {
       }
       if (statusEl) statusEl.textContent = `Доступна ${res.latest} (проверьте SHA-256)`;
       if (copyBtn) copyBtn.classList.toggle("hidden", !lastUpdateUrl);
+      if ($("downloadUpdateBtn")) $("downloadUpdateBtn").classList.toggle("hidden", !res.asset_url || !res.sha256_url);
       toast(`Доступно обновление Ga4iVPN ${res.latest}`);
     } else {
       lastUpdateUrl = "";
@@ -678,6 +694,7 @@ async function checkUpdate(silent = false) {
         badge.title = (res.message || `Актуальная версия ${res.current}`) + " · Нажмите для проверки";
       }
       if (copyBtn) copyBtn.classList.add("hidden");
+      if ($("downloadUpdateBtn")) $("downloadUpdateBtn").classList.add("hidden");
       if (statusEl) statusEl.textContent = res.message || `Актуальная (${res.current})`;
       if (!silent) toast(`Установлена актуальная версия ${res.current}`);
     }
@@ -1075,6 +1092,55 @@ async function init() {
     }
   });
 
+  if ($("saveSubScheduleBtn")) $("saveSubScheduleBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const hrs = Math.min(168, Math.max(0, Math.round(Number($("subRefreshHours").value) || 0)));
+    const res = await host.save_settings({ sub_refresh_hours: hrs });
+    if (!res.ok) return toast(res.error || "Ошибка сохранения расписания", true);
+    STATE.settings = res.settings;
+    toast(hrs > 0 ? `Автообновление подписок: каждые ${hrs} ч` : "Автообновление подписок выключено");
+  });
+
+  if ($("asAutostart")) $("asAutostart").onchange = async (e) => {
+    const want = e.target.checked;
+    const res = await host.set_autostart(want);
+    if (!res.ok) {
+      e.target.checked = !want;
+      return toast(res.error || "Не удалось обновить автозапуск", true);
+    }
+    STATE.autostart = !!res.autostart;
+    toast(STATE.autostart ? "Автозапуск с Windows включён" : "Автозапуск выключен");
+  };
+
+  if ($("saveDpiBtn")) $("saveDpiBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const res = await host.save_settings({
+      dpi: {
+        enabled: $("dpiEnabled").checked,
+        packets: $("dpiPackets").value.trim() || "tlshello",
+        length: $("dpiLength").value.trim() || "100-200",
+        interval: $("dpiInterval").value.trim() || "10-20",
+      },
+    });
+    if (!res.ok) return toast(res.error || "Ошибка сохранения DPI-профиля", true);
+    STATE.settings = res.settings;
+    toast("DPI-профиль сохранён (применится при следующем переподключении)");
+  });
+
+  if ($("exportDiagBtn")) $("exportDiagBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const res = await host.export_diagnostics();
+    if (!res.ok) return toast(res.error || "Ошибка экспорта диагностики", true);
+    try { await copyText(res.path); } catch {}
+    toast(`Диагностика сохранена (путь скопирован): ${res.path}`);
+  });
+
+  if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    toast("Скачиваю обновление и проверяю SHA-256…");
+    const res = await host.download_update();
+    if (!res.ok) return toast(res.error || "Ошибка загрузки обновления", true);
+    if ($("updateStatus")) $("updateStatus").textContent = `Проверено (SHA-256 OK): ${res.path}`;
+    try { await copyText(res.path); } catch {}
+    toast(`Обновление ${res.version} скачано и проверено (SHA-256 OK)`);
+  });
+
   document.getElementById("saveAutoBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const clamp = (val, lo, hi, fallback) => {
       const n = Number(val);
@@ -1082,6 +1148,7 @@ async function init() {
     };
     const req = [...document.querySelectorAll("#reqSvcChips .chip.active")].map(c => c.dataset.sid);
     const res = await host.save_settings({
+      auto_recovery: $("asRecovery") ? $("asRecovery").checked : true,
       auto_switch: {
         enabled: document.getElementById("asEnabled").checked,
         mode: BALANCER_MODES[linked ? fighter : 0],

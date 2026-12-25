@@ -12,14 +12,15 @@ const kernel = dlopen("kernel", {
   SetEnvironmentVariableW: { args: ["wstring", "wstring"], returns: "bool" },
 });
 
-function takeToken(): string {
+function takeEnv(name: string): string {
   const buf = new Uint16Array(128);
-  const size = kernel.symbols.GetEnvironmentVariableW("GA4I_TOKEN", buf, buf.length);
-  kernel.symbols.SetEnvironmentVariableW("GA4I_TOKEN", null);
+  const size = kernel.symbols.GetEnvironmentVariableW(name, buf, buf.length);
+  kernel.symbols.SetEnvironmentVariableW(name, null);
   return size > 0 && size < buf.length ? String.fromCharCode(...buf.subarray(0, size)) : "";
 }
 
-const token = takeToken();
+const token = takeEnv("GA4I_TOKEN");
+const startMinimized = takeEnv("GA4I_MINIMIZED") === "1";
 let trayIcons: { on?: string; off?: string; down?: string } = {};
 let lastTrayKey = "";
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -167,7 +168,10 @@ const host = {
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
   save_split_tun: (data: Record<string,unknown>) => daemonCall("POST", "/api/split-tun", data, 20000),
   save_settings: (data: Record<string,unknown>) => daemonCall("POST", "/api/settings", data, 5000),
+  set_autostart: (enabled: boolean) => daemonCall("POST", "/api/autostart", { enabled }, 5000),
+  export_diagnostics: () => daemonCall("POST", "/api/diagnostics", {}, 15000),
   check_update: (force = false) => daemonCall("GET", force ? "/api/update?force=1" : "/api/update", undefined, 12000),
+  download_update: () => daemonCall("POST", "/api/update/download", {}, 180000),
   async get_logs() {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];
@@ -197,6 +201,7 @@ onMounted(async () => {
   await loadTrayIcons();
   if (unmounted) return;
   renderTray(false, false, "");
+  if (startMinimized) hideToTray();
   const timer = await mount(host);
   if (unmounted) clearInterval(timer);
   else pollTimer = timer;

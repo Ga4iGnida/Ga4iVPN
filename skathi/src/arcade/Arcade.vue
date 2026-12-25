@@ -70,6 +70,11 @@
         </div>
         <div class="card">
           <h3>Подписки</h3>
+          <div class="row">
+            <label class="field-label" for="subRefreshHours">Автообновление (часов, 0 = выкл.):</label>
+            <input type="number" id="subRefreshHours" class="input" style="max-width:100px" min="0" max="168" />
+            <button class="btn" id="saveSubScheduleBtn">Сохранить</button>
+          </div>
           <div id="subsList" class="subs-list"></div>
         </div>
       </section>
@@ -136,12 +141,41 @@
             <span class="hint">При сохранении активное подключение перезапустится.</span>
           </div>
         </div>
+        <div class="card">
+          <div class="row space-between">
+            <h3>DPI Toolkit (TLS Fragment)</h3>
+            <label class="switch">
+              <input type="checkbox" id="dpiEnabled" />
+              <span>Включено</span>
+            </label>
+          </div>
+          <p class="hint">Опциональная фрагментация TLS ClientHello для обхода DPI (включает <code>tls.fragment</code> в sing-box и <code>freedom.fragment</code> в Xray). По умолчанию выключено.</p>
+          <div class="grid-2">
+            <label class="field-block">
+              <span class="field-label">Packets (<code>tlshello</code> или <code>1-3</code>):</span>
+              <input type="text" id="dpiPackets" class="input" placeholder="tlshello" />
+            </label>
+            <label class="field-block">
+              <span class="field-label">Length (байт, напр. <code>100-200</code>):</span>
+              <input type="text" id="dpiLength" class="input" placeholder="100-200" />
+            </label>
+            <label class="field-block">
+              <span class="field-label">Interval (мс, напр. <code>10-20</code>):</span>
+              <input type="text" id="dpiInterval" class="input" placeholder="10-20" />
+            </label>
+          </div>
+          <div class="row">
+            <button class="btn" id="saveDpiBtn">Сохранить DPI-профиль</button>
+          </div>
+        </div>
       </section>
 
       <!-- TAB: AUTO-SWITCH -->
       <section class="tab" id="tab-auto">
         <div class="card">
           <label class="switch"><input type="checkbox" id="compactMode" /> Компактный классический вид (без аркадной темы и озвучки)</label>
+          <label class="switch"><input type="checkbox" id="asRecovery" checked /> Автовосстановление соединения (после краша ядра, сна и смены сети)</label>
+          <label class="switch"><input type="checkbox" id="asAutostart" /> Автозапуск с Windows (свёрнутым в трей)</label>
           <label class="switch"><input type="checkbox" id="linkProfile" checked /> Менять режим балансера вместе с бойцом</label>
           <div class="hint">Билли — минимальный пинг (Health + RTT). Ван — проверка критичных сервисов + лучший Performance Score (скорость, TTFB, джиттер). Рикардо — плавная ротация топ-3 здоровых серверов в пределах лимита пинга.</div>
           <div class="hint">Балансер работает полностью в фоне в <code>daemon.py</code>. Нажмите кнопку с молнией или включите переключатель ниже — клиент сам будет следить за здоровьем и скоростью, без блокирующих окон.</div>
@@ -204,6 +238,7 @@
           <div class="kv"><span>обновления:</span><code id="updateStatus">Не проверялось</code></div>
           <div class="row">
             <button class="btn" id="checkUpdateBtn">Проверить обновления</button>
+            <button class="btn btn-gold hidden" id="downloadUpdateBtn">Скачать и проверить SHA-256</button>
             <button class="btn hidden" id="copyUpdateUrlBtn">Скопировать ссылку</button>
           </div>
           <div class="kv"><span>daemon API:</span><code>http://127.0.0.1:17777</code></div>
@@ -219,7 +254,10 @@
         <div class="card">
           <div class="row space-between">
             <h2>Журнал событий</h2>
-            <button class="btn" id="refreshLogsBtn">Обновить</button>
+            <div class="row">
+              <button class="btn" id="exportDiagBtn">Экспорт диагностики</button>
+              <button class="btn" id="refreshLogsBtn">Обновить</button>
+            </div>
           </div>
           <div class="systems"><span id="daemonBadge"></span><span id="probeBadge"></span><span id="adminBadge"></span></div><pre id="logsBox" class="logs-box"></pre>
         </div>

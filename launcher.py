@@ -161,23 +161,30 @@ def request_services():
 SKATHI_EXE = ROOT / "skathi" / "dist" / "release" / "Ga4iVPN.exe"
 
 
-def gui_environment(data: Path):
+def gui_environment(data: Path, *, minimized: bool = False):
     token = (data / "api_token.txt").read_text(encoding="utf-8").strip()
     if not token:
         raise RuntimeError("Пустой токен API")
-    return dict(os.environ, GA4I_TOKEN=token)
+    env = dict(os.environ, GA4I_TOKEN=token)
+    if minimized:
+        env["GA4I_MINIMIZED"] = "1"
+    return env
 
 
-def show_gui():
+def show_gui(minimized: bool = False):
     existing = find_gui()
     if existing:
+        if minimized:
+            return
         handle, pid = existing
         logging.info("Restoring PID %s", pid)
         ui.ShowWindowAsync(wt.HWND(handle), 9)
         ui.ShowWindowAsync(wt.HWND(handle), 5)
     elif SKATHI_EXE.exists():
-        logging.info("Starting Skathi client: %s", SKATHI_EXE)
-        proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent, env=gui_environment(DATA_DIR))
+        logging.info("Starting Skathi client: %s (minimized=%s)", SKATHI_EXE, minimized)
+        proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent, env=gui_environment(DATA_DIR, minimized=minimized))
+        if minimized:
+            return
         pid = proc.pid
         handle = None
         for _ in range(100):
@@ -218,7 +225,7 @@ if __name__ == "__main__":
             if not harden_data_dir(DATA_DIR):
                 raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
             if request_services():
-                show_gui()
+                show_gui(minimized="--minimized" in sys.argv[1:])
     except Exception as exc:
         logging.exception("Launch failed")
         ui.MessageBoxW(None, str(exc), "Ga4iVPN", 16)
