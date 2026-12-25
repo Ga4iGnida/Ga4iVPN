@@ -4,6 +4,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import socket
 import urllib.parse
 from typing import Any
 
@@ -21,18 +22,29 @@ def _valid_port(val: Any) -> int:
     return port
 
 
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+
+
 def _is_safe_sub_url(url: str) -> bool:
     u = urllib.parse.urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname:
         return False
-    host = u.hostname.strip().lower()
-    if host in ("localhost",):
+    host = u.hostname.strip().lower().rstrip(".")
+    if not host or host in ("localhost", "localhost.localdomain"):
         return False
+    # Handle standard IPv4/IPv6 literals (including IPv4-mapped IPv6).
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_loopback or ip.is_link_local:
-            return False
+        return not _is_blocked_ip(ipaddress.ip_address(host))
     except ValueError:
+        pass
+    # Handle legacy decimal/octal/hex IPv4 forms such as 2130706433 or 0x7f000001.
+    try:
+        packed = socket.inet_aton(host)
+        return not _is_blocked_ip(ipaddress.IPv4Address(packed))
+    except OSError:
         pass
     return True
 

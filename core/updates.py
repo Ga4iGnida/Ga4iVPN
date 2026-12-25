@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +12,17 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.2.0"
+FALLBACK_VERSION = "2.2.1"
 
 GITHUB_REPO = "Ga4iGnida/Ga4iVPN"
 REPO_WEB_PREFIX = f"https://github.com/{GITHUB_REPO}/"
 DOWNLOAD_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"
 RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL_SEC = 300.0
+_FORCE_COOLDOWN_SEC = 15.0
+_cache: tuple[float, str, dict[str, Any]] | None = None
 
 
 def get_current_version() -> str:
@@ -35,8 +42,15 @@ def parse_version(tag: str) -> tuple[int, ...]:
     return tuple(int(n) for n in nums) if nums else (0,)
 
 
-def check_for_update(current: str | None = None, timeout: float = 8.0) -> dict[str, Any]:
+def check_for_update(current: str | None = None, timeout: float = 8.0, *, force: bool = False) -> dict[str, Any]:
+    global _cache
     cur = (current or get_current_version()).strip()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _cache is not None and _cache[1] == cur:
+            age = now - _cache[0]
+            if age < (_FORCE_COOLDOWN_SEC if force else _CACHE_TTL_SEC):
+                return dict(_cache[2])
     try:
         with requests.get(
             RELEASE_API_URL,
@@ -92,7 +106,7 @@ def check_for_update(current: str | None = None, timeout: float = 8.0) -> dict[s
             asset_size = int(asset.get("size") or 0)
 
     body = str(data.get("body") or "").strip()
-    return {
+    result = {
         "ok": True,
         "current": cur,
         "latest": latest,
@@ -105,3 +119,6 @@ def check_for_update(current: str | None = None, timeout: float = 8.0) -> dict[s
         "published_at": str(data.get("published_at") or ""),
         "notes": body[:400],
     }
+    with _CACHE_LOCK:
+        _cache = (time.monotonic(), cur, dict(result))
+    return result

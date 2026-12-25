@@ -73,7 +73,6 @@ def default_settings() -> dict[str, Any]:
         "tun_mtu": 1500,
         "clash_api_listen": "127.0.0.1:9091",
         "clash_api_secret": secrets.token_hex(16),
-        "xray_api_listen": "127.0.0.1:10001",
         "local_socks_port": 10808,
         "local_mixed_port": 10809,
         "auto_switch": {
@@ -246,7 +245,7 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                         raise ValueError("require_services должен быть списком")
                     nxt[ak] = [s for s in av if isinstance(s, str) and s in allowed_service_ids]
             cur["auto_switch"] = nxt
-        elif k in ("clash_api_listen", "xray_api_listen"):
+        elif k == "clash_api_listen":
             cur[k] = _validate_loopback_listen(v, k)
         elif k in ("local_socks_port", "local_mixed_port"):
             cur[k] = _clamp_int(v, 1024, 65535, k)
@@ -363,7 +362,6 @@ class Store:
                 "active_engine": None,
                 "connected": False,
                 "last_probe": {},
-                "history": [],
             },
         )
 

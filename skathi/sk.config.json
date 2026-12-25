@@ -2,7 +2,7 @@
   "$schema": "./node_modules/@skathi-native/runtime/sk.config.schema.json",
   "name": "ga4ivpn",
   "productName": "Ga4iVPN",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "id": "ga4ivpn.desktop",
   "platforms": [
     "windows"

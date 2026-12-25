@@ -10,7 +10,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from core.parsers import fetch_subscription, parse_text_or_config
 from core.platform import is_admin
@@ -174,7 +174,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/logs":
             return send_json(self, 200, {"ok": True, "logs": SUP.get_log_tail(150)})
         if path == "/api/update":
-            return send_json(self, 200, check_for_update())
+            force = parse_qs(urlparse(self.path).query).get("force") == ["1"]
+            return send_json(self, 200, check_for_update(force=force))
         send_json(self, 404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:

@@ -2,7 +2,7 @@ let audio: AudioContext | undefined;
 let current: AudioBufferSourceNode | undefined;
 let revision = 0;
 const cache = new Map<string, AudioBuffer>();
-const shared = new Set(["wrong_door", "boss", "five", "import", "shift", "sorry"]);
+const shared = new Set(["wrong_door", "five", "import", "shift", "sorry"]);
 
 export async function playVoice(actor: string, cue: string): Promise<boolean> {
   const id = ++revision;

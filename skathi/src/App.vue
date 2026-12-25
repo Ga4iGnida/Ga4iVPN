@@ -157,7 +157,7 @@ const host = {
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
   save_split_tun: (data: Record<string,unknown>) => daemonCall("POST", "/api/split-tun", data, 20000),
   save_settings: (data: Record<string,unknown>) => daemonCall("POST", "/api/settings", data, 5000),
-  check_update: () => daemonCall("GET", "/api/update", undefined, 12000),
+  check_update: (force = false) => daemonCall("GET", force ? "/api/update?force=1" : "/api/update", undefined, 12000),
   async get_logs() {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];

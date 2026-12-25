@@ -4,7 +4,7 @@ const voiceTimes = {
   van: {select: 1740, connect: 3380, disconnect: 3240, probe: 534},
   ricardo: {select: 1091, connect: 1190, disconnect: 731, probe: 1486}
 };
-const sharedVoiceTimes = {wrong_door: 4122, boss: 2798, five: 1036, import: 1685, shift: 1043, sorry: 1331};
+const sharedVoiceTimes = {wrong_door: 4122, five: 1036, import: 1685, shift: 1043, sorry: 1331};
 const BALANCER_MODES = ["fastest", "services", "rotate"];
 // Local arcade dialogue. Every line matches its original voice clip word-for-word.
 const fighters = [
@@ -605,7 +605,7 @@ async function checkUpdate(silent = false) {
   }
   if (!silent && statusEl) statusEl.textContent = "Проверяю GitHub Releases…";
   try {
-    const res = await host.check_update();
+    const res = await host.check_update(!silent);
     updateChecked = true;
     if (!res?.ok) {
       if (badge) {
