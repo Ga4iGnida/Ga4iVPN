@@ -12,7 +12,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.2.3"
+FALLBACK_VERSION = "2.2.4"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 
 GITHUB_REPO = "Ga4iGnida/Ga4iVPN"

@@ -17,8 +17,9 @@ import sys
 import requests
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-TOKEN_FILE = ROOT / "data" / "api_token.txt"
+from core.store import DATA_DIR
+
+TOKEN_FILE = DATA_DIR / "api_token.txt"
 DAEMON_URL = "http://127.0.0.1:17777"
 
 

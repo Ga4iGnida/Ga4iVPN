@@ -15,7 +15,7 @@ from core.rpc import DAEMON_URL, api_request
 from core.store import DATA_DIR, rotate_log
 
 ROOT = Path(__file__).resolve().parent
-LOGS = ROOT / "data" / "logs"
+LOGS = DATA_DIR / "logs"
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ui = ctypes.WinDLL("user32")
 title = "Ga4iVPN ♂ Dungeon Arcade"
@@ -177,7 +177,7 @@ def show_gui():
         ui.ShowWindowAsync(wt.HWND(handle), 5)
     elif SKATHI_EXE.exists():
         logging.info("Starting Skathi client: %s", SKATHI_EXE)
-        proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent, env=gui_environment(ROOT / "data"))
+        proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent, env=gui_environment(DATA_DIR))
         pid = proc.pid
         handle = None
         for _ in range(100):
@@ -215,7 +215,8 @@ if __name__ == "__main__":
             from core.store import verify_binaries
             verify_binaries()
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            harden_data_dir(DATA_DIR)
+            if not harden_data_dir(DATA_DIR):
+                raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
             if request_services():
                 show_gui()
     except Exception as exc:

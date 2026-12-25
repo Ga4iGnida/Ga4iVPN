@@ -30,6 +30,10 @@ class Supervisor:
         self.lock = threading.RLock()
         self.log_file = LOGS_DIR / "ga4ivpn.log"
         self.core_log_file = LOGS_DIR / "core.log"
+        self._active_cmd: list[str] | None = None
+        self._active_env: dict[str, str] | None = None
+        self._active_tun_mode = True
+        self._core_log_thread: threading.Thread | None = None
         self._cleanup_orphan_core()
 
         # Background balancer / watchdog state
@@ -216,6 +220,35 @@ class Supervisor:
             phys = detect_physical_interface()
             env = os.environ.copy()
 
+            # Snapshot current session BEFORE overwriting active_*.json so rollback restores the working config.
+            prev_engine = self.active_engine
+            prev_node_id = self.active_node_id
+            prev_tag_map = dict(self.sb_tag_map)
+            prev_cmd = list(self._active_cmd) if self._active_cmd else None
+            prev_env = dict(self._active_env) if self._active_env is not None else None
+            prev_tun = self._active_tun_mode
+            prev_status = self.last_status_msg
+            prev_backup: Path | None = None
+            was_running = self.is_running()
+            if was_running and prev_engine in ("sing-box", "xray"):
+                src_cfg = RUNTIME_DIR / ("active_singbox.json" if prev_engine == "sing-box" else "active_xray.json")
+                if src_cfg.is_file():
+                    prev_backup = RUNTIME_DIR / f".rollback_{prev_engine}.json"
+                    try:
+                        prev_backup.write_bytes(src_cfg.read_bytes())
+                    except OSError:
+                        prev_backup = None
+
+            def _restore_backup_and_abort(error_msg: str) -> dict[str, Any]:
+                if prev_backup and prev_backup.is_file():
+                    restore_path = RUNTIME_DIR / ("active_singbox.json" if prev_engine == "sing-box" else "active_xray.json")
+                    try:
+                        restore_path.write_bytes(prev_backup.read_bytes())
+                    except OSError:
+                        pass
+                    prev_backup.unlink(missing_ok=True)
+                return {"ok": False, "error": error_msg}
+
             # Build and validate BEFORE stopping an existing working VPN connection.
             if engine == "sing-box":
                 cfg, tag_map = build_singbox_config(
@@ -230,7 +263,7 @@ class Supervisor:
                 ok, err = self.validate_config("sing-box", cfg_path)
                 if not ok:
                     self._log(f"sing-box config check failed: {err}")
-                    return {"ok": False, "error": f"Ошибка конфига sing-box: {err}"}
+                    return _restore_backup_and_abort(f"Ошибка конфига sing-box: {err}")
                 cmd = [settings["sing_box_path"], "run", "-c", str(cfg_path)]
             else:
                 cfg = build_xray_config(
@@ -245,14 +278,12 @@ class Supervisor:
                 ok, err = self.validate_config("xray", cfg_path)
                 if not ok:
                     self._log(f"xray config check failed: {err}")
-                    return {"ok": False, "error": f"Ошибка конфига xray: {err}"}
+                    return _restore_backup_and_abort(f"Ошибка конфига xray: {err}")
                 tag_map = {}
                 env["XRAY_LOCATION_ASSET"] = str(Path(settings["geoip_dat_path"]).parent)
                 cmd = [settings["xray_path"], "run", "-c", str(cfg_path)]
 
             # Need cold start / engine switch — ensure previous wintun adapter is fully released
-            prev_engine = self.active_engine
-            was_running = self.is_running()
             self.stop(silent=True)
             if was_running:
                 time.sleep(0.9 if prev_engine != engine else 0.4)
@@ -274,13 +305,45 @@ class Supervisor:
                 ok, err = self.validate_config("sing-box", cfg_path)
                 if ok:
                     self.sb_tag_map = tag_map
-                    res = self._spawn_core(engine, [settings["sing_box_path"], "run", "-c", str(cfg_path)], env, tun_mode=tun_mode)
+                    cmd = [settings["sing_box_path"], "run", "-c", str(cfg_path)]
+                    res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
 
             if not res["ok"]:
-                return {"ok": False, "error": res["error"]}
+                rolled_back = False
+                if was_running and prev_engine and prev_cmd and prev_env is not None and prev_backup and prev_backup.is_file():
+                    restore_path = RUNTIME_DIR / ("active_singbox.json" if prev_engine == "sing-box" else "active_xray.json")
+                    try:
+                        restore_path.write_bytes(prev_backup.read_bytes())
+                        self._log(f"Rolling back to {prev_engine} ({prev_node_id}) after failed start.")
+                        time.sleep(0.4)
+                        rb = self._spawn_core(prev_engine, prev_cmd, prev_env, tun_mode=prev_tun)
+                        if rb["ok"]:
+                            self.active_engine = prev_engine
+                            self.active_node_id = prev_node_id
+                            self.sb_tag_map = prev_tag_map
+                            self._active_cmd = prev_cmd
+                            self._active_env = prev_env
+                            self._active_tun_mode = prev_tun
+                            self.last_status_msg = prev_status
+                            self._save_state(connected=True, node_id=prev_node_id, engine=prev_engine)
+                            self._ensure_watchdog()
+                            self._emit_status()
+                            rolled_back = True
+                    except OSError as exc:
+                        self._log(f"Rollback restore failed: {exc}")
+                if prev_backup:
+                    prev_backup.unlink(missing_ok=True)
+                if not rolled_back:
+                    self._cleanup_active_configs()
+                return {"ok": False, "rolled_back": rolled_back, "error": res["error"]}
 
+            if prev_backup:
+                prev_backup.unlink(missing_ok=True)
             self.active_engine = engine
             self.active_node_id = node["id"]
+            self._active_cmd = list(cmd)
+            self._active_env = dict(env)
+            self._active_tun_mode = tun_mode
             self._last_switch_ts = self._last_deep_ts = time.monotonic()
             self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
             self._save_state(connected=True, node_id=node["id"], engine=engine)
@@ -291,6 +354,28 @@ class Supervisor:
             self._emit_status()
             return {"ok": True, "hot": False, "status": self.get_status()}
 
+    def _pump_core_log(self, proc: subprocess.Popen) -> None:
+        max_bytes = 1_000_000
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            for raw in iter(stream.readline, b""):
+                if not raw or not isinstance(raw, (bytes, bytearray)):
+                    break
+                try:
+                    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                    rotate_log(self.core_log_file, max_bytes=max_bytes, backups=2)
+                    with self.core_log_file.open("ab") as fh:
+                        fh.write(raw)
+                except OSError:
+                    pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
     def _spawn_core(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool) -> dict[str, Any]:
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -300,14 +385,15 @@ class Supervisor:
                 except OSError:
                     pass
             self.core_log_file.write_text("", encoding="utf-8")
-            with self.core_log_file.open("a", encoding="utf-8") as log_fh:
-                self.proc = subprocess.Popen(
-                    cmd,
-                    stdout=log_fh,
-                    stderr=log_fh,
-                    env=env,
-                    creationflags=CREATION_NO_WINDOW,
-                )
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=CREATION_NO_WINDOW,
+            )
+            self._core_log_thread = threading.Thread(target=self._pump_core_log, args=(self.proc,), daemon=True)
+            self._core_log_thread.start()
             CORE_PID_FILE.write_text(str(self.proc.pid), encoding="utf-8")
         except Exception as exc:
             self._log(f"Failed to start {engine}: {exc}")
@@ -327,6 +413,8 @@ class Supervisor:
 
         code = self.proc.returncode
         self.proc = None
+        if self._core_log_thread:
+            self._core_log_thread.join(timeout=0.5)
         try:
             CORE_PID_FILE.unlink(missing_ok=True)
         except OSError:
@@ -356,7 +444,7 @@ class Supervisor:
             return False
 
     def _cleanup_active_configs(self) -> None:
-        for fname in ("active_singbox.json", "active_xray.json"):
+        for fname in ("active_singbox.json", "active_xray.json", ".rollback_sing-box.json", ".rollback_xray.json"):
             try:
                 (RUNTIME_DIR / fname).unlink(missing_ok=True)
             except OSError:
@@ -382,6 +470,8 @@ class Supervisor:
                 pass
             if not silent:
                 self._cleanup_active_configs()
+                self._active_cmd = None
+                self._active_env = None
             self.active_engine = None
             self.sb_tag_map = {}
             self.last_status_msg = "RESTING IN LOCKER ROOM"

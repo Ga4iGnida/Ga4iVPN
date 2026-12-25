@@ -231,7 +231,7 @@ def build_singbox_config(
         }
 
     cfg: dict[str, Any] = {
-        "log": {"level": "info", "timestamp": True},
+        "log": {"level": "warn", "timestamp": True},
         "dns": _build_sb_dns(split, rs_tags),
         "inbounds": inbounds,
         "outbounds": outbounds,

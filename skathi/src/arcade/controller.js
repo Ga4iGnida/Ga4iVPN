@@ -19,7 +19,7 @@ const fighters = [
    label:"По кругу", hint:"Фоновый балансер: ротация топ-3 здоровых серверов"}
 ];
 
-let fighter = 0, soundOn = true, linked = true;
+let fighter = 0, soundOn = true, linked = true, compactMode = false;
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
 let voiceQueue = Promise.resolve();
 const reduced = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
@@ -55,7 +55,13 @@ function sendArcade(method, ...args) {
   return voiceQueue;
 }
 function saveArcade() {
-  sendArcade("arcade_save", fighter, soundOn, linked);
+  sendArcade("arcade_save", fighter, soundOn, linked, compactMode);
+}
+function applyCompact() {
+  $("hero")?.classList.toggle("compact", compactMode);
+  const el = $("compactMode");
+  if (el) el.checked = compactMode;
+  if (compactMode) stopSpeech();
 }
 function syncBalancerMode(trigger = false) {
   if (!STATE.daemonUp) return;
@@ -85,7 +91,7 @@ function line(text, cue = "") {
   box.title = text + (cue ? " · Повторить" : "");
   const actor = fighters[fighter].name.toLowerCase();
   const dur = cue ? (sharedVoiceTimes[cue] || voiceTimes[actor]?.[cue] || 0) : 0;
-  if (cue && soundOn && dur) {
+  if (cue && soundOn && !compactMode && dur) {
     sendArcade("arcade_voice", actor, cue);
     box.classList.add("speaking");
     talkTimer = setTimeout(() => box.classList.remove("speaking"), dur);
@@ -140,9 +146,16 @@ async function initArcade() {
   try { prefs = await host.arcade_preferences(); } catch {}
   soundOn = prefs.sound !== false;
   linked = prefs.linked !== false;
+  compactMode = prefs.compact === true;
   showSound();
+  applyCompact();
   chooseFighter(Number.isInteger(prefs.fighter) && fighters[prefs.fighter] ? prefs.fighter : 0, false);
   $("fighter").onclick = $("selectFighter").onclick = () => chooseFighter(fighter + 1);
+  if ($("compactMode")) $("compactMode").onchange = e => {
+    compactMode = e.target.checked;
+    applyCompact();
+    saveArcade();
+  };
   $("linkProfile").onchange = e => {
     linked = e.target.checked;
     updateProfile();

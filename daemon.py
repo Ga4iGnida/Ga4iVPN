@@ -500,7 +500,8 @@ def main() -> None:
     from core.store import verify_binaries
     verify_binaries()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    harden_data_dir(DATA_DIR)
+    if not harden_data_dir(DATA_DIR):
+        raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
     if (STORE.get_settings().get("auto_switch") or {}).get("enabled"):
         SUP.start_background_balancer()
     server = ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)

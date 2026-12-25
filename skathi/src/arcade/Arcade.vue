@@ -141,6 +141,7 @@
       <!-- TAB: AUTO-SWITCH -->
       <section class="tab" id="tab-auto">
         <div class="card">
+          <label class="switch"><input type="checkbox" id="compactMode" /> Компактный классический вид (без аркадной темы и озвучки)</label>
           <label class="switch"><input type="checkbox" id="linkProfile" checked /> Менять режим балансера вместе с бойцом</label>
           <div class="hint">Билли — минимальный пинг (Health + RTT). Ван — проверка критичных сервисов + лучший Performance Score (скорость, TTFB, джиттер). Рикардо — плавная ротация топ-3 здоровых серверов в пределах лимита пинга.</div>
           <div class="hint">Балансер работает полностью в фоне в <code>daemon.py</code>. Нажмите кнопку с молнией или включите переключатель ниже — клиент сам будет следить за здоровьем и скоростью, без блокирующих окон.</div>
@@ -482,4 +483,11 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #balancerState{color:#99dca1}
 #resize{cursor:nwse-resize;color:#919498}
 @media(max-width:870px){footer{gap:6px}footer nav button{padding-inline:7px}footer #home{font-size:14px}#statusCount{display:none}}
+#hero.compact{--shell:#1d2025;--face:#2b3038;--border:#343942;--screen:#121417;--white:#e8edf2;--blue:#60a5fa;--muted:#9aa3ae;--red:#f87171;--green:#4ade80}
+#hero.compact .deck{grid-template-columns:minmax(0,1fr) clamp(186px,24vw,300px);--size:clamp(88px,15vh,106px)}
+#hero.compact #fighter,#hero.compact #dialogue,#hero.compact #selectFighter,#hero.compact #sound,#hero.compact .vents{display:none}
+#hero.compact #activeNodeName,#hero.compact .state,#hero.compact .keys button,#hero.compact .btn-gold,#hero.compact #home,#hero.compact .panel-top{font-family:"Segoe UI",sans-serif;font-style:normal}
+#hero.compact .happ-row.selected{background:#2563eb;color:#f8fafc}
+#hero.compact #connectBtn,#hero.compact .btn-gold{color:#0b1220;background:#60a5fa;box-shadow:inset 1px 1px #93c5fd,inset -1px -2px #2563eb,0 2px #0f172a}
+#hero.compact.connected #connectBtn{color:#f8fafc;background:#dc2626;box-shadow:inset 1px 1px #f87171,inset -1px -2px #991b1b,0 2px #0f172a}
 </style>

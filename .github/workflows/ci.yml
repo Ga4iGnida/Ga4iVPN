@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Compile Python modules
+        run: python -m py_compile cli.py daemon.py launcher.py probe_service.py packaging/portable.py core/*.py
+
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Validate portable.lock.json
+        shell: pwsh
+        run: |
+          python -c "import json, re; lock=json.load(open('packaging/portable.lock.json',encoding='utf-8')); assert lock; assert all(re.fullmatch(r'[0-9a-f]{64}', v['sha256']) and ('url' in v or 'package' in v) for v in lock.values()); print(f'OK: {len(lock)} pinned artifacts')"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Node tests
+        run: node --test tests/arcade.test.cjs
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install Skathi dependencies
+        working-directory: skathi
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck and check Skathi app
+        working-directory: skathi
+        run: |
+          bun run typecheck
+          bun run check

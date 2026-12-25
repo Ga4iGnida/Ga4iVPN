@@ -200,7 +200,9 @@ class BalancerTests(unittest.TestCase):
         sup.start_background_balancer()
         thread = sup._watchdog_thread
         self.assertTrue(sup.start("a", tun_mode=False)["ok"])
-        self.assertTrue(popen.call_args.kwargs["stdout"].closed)
+        import subprocess
+        self.assertEqual(popen.call_args.kwargs["stdout"], subprocess.PIPE)
+        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.STDOUT)
         sup.stop()
         done = threading.Event()
         sup.start = Mock(side_effect=lambda node: done.set() or {"ok": True})

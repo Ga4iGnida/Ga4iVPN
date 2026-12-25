@@ -14,7 +14,22 @@ from typing import Any
 from urllib.parse import urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT_DIR / "data"
+
+
+def _resolve_data_dir() -> Path:
+    if os.name == "nt":
+        pf = os.environ.get("ProgramFiles")
+        local = os.environ.get("LOCALAPPDATA")
+        if pf and local:
+            try:
+                if ROOT_DIR.resolve().is_relative_to(Path(pf).resolve()):
+                    return Path(local) / "Ga4iVPN" / "data"
+            except OSError:
+                pass
+    return ROOT_DIR / "data"
+
+
+DATA_DIR = _resolve_data_dir()
 RUNTIME_DIR = DATA_DIR / "runtime"
 LOGS_DIR = DATA_DIR / "logs"
 
@@ -301,15 +316,22 @@ class Store:
         self.lock = _STORE_LOCK
 
     def get_prefs(self) -> dict[str, Any]:
-        return load_json(DATA_DIR / "arcade.json", {"fighter": 0, "linked": True, "sound": True})
+        prefs = load_json(DATA_DIR / "arcade.json", {"fighter": 0, "linked": True, "sound": True, "compact": False})
+        if type(prefs.get("compact")) is not bool:
+            prefs["compact"] = False
+        return prefs
 
     def save_prefs(self, prefs: dict[str, Any]) -> None:
         fighter = prefs.get("fighter")
-        if type(fighter) is not int or fighter not in range(3) or any(
+        compact = prefs.get("compact", False)
+        if type(fighter) is not int or fighter not in range(3) or type(compact) is not bool or any(
             type(prefs.get(key)) is not bool for key in ("linked", "sound")
         ):
             raise ValueError("Неверные настройки бойца")
-        save_json(DATA_DIR / "arcade.json", {key: prefs[key] for key in ("fighter", "sound", "linked")})
+        save_json(
+            DATA_DIR / "arcade.json",
+            {"fighter": fighter, "sound": prefs["sound"], "linked": prefs["linked"], "compact": compact},
+        )
 
     def get_settings(self) -> dict[str, Any]:
         base = default_settings()
