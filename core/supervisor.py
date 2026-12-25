@@ -62,6 +62,7 @@ class Supervisor:
         self.last_status_msg = "RESTING IN LOCKER ROOM"
         self.last_probe_map: dict[str, dict[str, Any]] = {}
         self.probe_history: dict[str, list[dict[str, Any]]] = {}
+        self.probe_stats: dict[str, list[dict[str, int]]] = {}
         self.on_connected_hook: Callable[[str], None] | None = None
         self.on_sub_refresh_hook: Callable[[], None] | None = None
         self.external_probe_fn: Callable[..., dict[str, Any]] | None = None
@@ -72,6 +73,8 @@ class Supervisor:
             self.last_probe_map = state["last_probe"]
         if isinstance(state.get("probe_history"), dict):
             self.probe_history = state["probe_history"]
+        if isinstance(state.get("probe_stats"), dict):
+            self.probe_stats = state["probe_stats"]
 
     def _cleanup_orphan_core(self) -> None:
         if not CORE_PID_FILE.exists():
@@ -513,6 +516,7 @@ class Supervisor:
         st["active_engine"] = engine
         st["last_probe"] = self.last_probe_map
         st["probe_history"] = self.probe_history
+        st["probe_stats"] = self.probe_stats
         self.store.save_state(st)
 
     def _cancel_scan(self) -> None:

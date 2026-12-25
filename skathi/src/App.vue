@@ -168,6 +168,8 @@ const host = {
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
   save_split_tun: (data: Record<string,unknown>) => daemonCall("POST", "/api/split-tun", data, 20000),
   save_settings: (data: Record<string,unknown>) => daemonCall("POST", "/api/settings", data, 5000),
+  export_profile: () => daemonCall("GET", "/api/config/export", undefined, 10000),
+  import_profile: (data: Record<string,unknown>) => daemonCall("POST", "/api/config/import", data, 20000),
   set_autostart: (enabled: boolean) => daemonCall("POST", "/api/autostart", { enabled }, 5000),
   export_diagnostics: () => daemonCall("POST", "/api/diagnostics", {}, 15000),
   check_update: (force = false) => daemonCall("GET", force ? "/api/update?force=1" : "/api/update", undefined, 12000),
@@ -175,6 +177,19 @@ const host = {
   async get_logs() {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];
+  },
+  async pick_json_file() {
+    try {
+      const [handle] = await showOpenFilePicker({
+        multiple: false,
+        types: [{description:"JSON (*.json)", accept:{"application/json":[".json"]}}],
+      });
+      if (handle) {
+        const text = await (await handle.getFile()).text();
+        return { ok:true, text };
+      }
+    } catch { /* dismissed */ }
+    return { ok:false, text:"" };
   },
   async pick_exe_file() {
     try {

@@ -43,10 +43,49 @@ SUP = Supervisor(STORE)
 _AUTO_PROBE_LOCK = threading.Lock()
 
 
+def _update_hourly_stats(buckets: list[dict[str, int]], *, ok: bool, ms: int | None, ts: int) -> tuple[list[dict[str, int]], dict[str, Any]]:
+    hour = ts // 3600
+    out = [dict(b) for b in buckets if isinstance(b, dict) and isinstance(b.get("h"), int) and hour - b["h"] < 168]
+    if out and out[-1]["h"] == hour:
+        cur = out[-1]
+    else:
+        cur = {"h": hour, "ok": 0, "fail": 0, "ms_sum": 0}
+        out.append(cur)
+    if ok:
+        cur["ok"] = int(cur.get("ok", 0)) + 1
+        if isinstance(ms, int) and ms >= 0:
+            cur["ms_sum"] = int(cur.get("ms_sum", 0)) + ms
+    else:
+        cur["fail"] = int(cur.get("fail", 0)) + 1
+    out = out[-168:]
+
+    def _window(hours: int) -> tuple[float | None, int | None, int]:
+        sel = [b for b in out if hour - b["h"] < hours]
+        ok_n = sum(int(b.get("ok", 0)) for b in sel)
+        fail_n = sum(int(b.get("fail", 0)) for b in sel)
+        total = ok_n + fail_n
+        if not total:
+            return None, None, 0
+        avg_ms = int(round(sum(int(b.get("ms_sum", 0)) for b in sel) / ok_n)) if ok_n else None
+        return round((ok_n / total) * 100.0, 1), avg_ms, total
+
+    u24, m24, n24 = _window(24)
+    u7, m7, n7 = _window(168)
+    return out, {
+        "uptime_24h": u24,
+        "avg_ms_24h": m24,
+        "samples_24h": n24,
+        "uptime_7d": u7,
+        "avg_ms_7d": m7,
+        "samples_7d": n7,
+    }
+
+
 def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> None:
     with SUP.lock:
         updated = dict(SUP.last_probe_map)
         hist = dict(SUP.probe_history)
+        stats = dict(SUP.probe_stats)
         now = int(time.time())
         for nid, res in results.items():
             prev = updated.get(nid, {})
@@ -57,25 +96,30 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
                 for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
                     if key in prev:
                         merged[key] = prev[key]
-            # Sliding stability history (last 10 samples)
+            # Sliding stability history (last 10 samples) + 24h/7d hourly rollup
+            ts = int(res.get("checked_at") or now)
             samples = list(hist.get(nid) or [])
             ok = bool(res.get("http204_ok"))
             ms = res.get("http204_ms") if isinstance(res.get("http204_ms"), int) else None
-            samples.append({"ok": ok, "ms": ms, "ts": int(res.get("checked_at") or now)})
+            samples.append({"ok": ok, "ms": ms, "ts": ts})
             samples = samples[-10:]
             hist[nid] = samples
             ok_ms = [s["ms"] for s in samples if s.get("ok") and isinstance(s.get("ms"), int)]
             rate = sum(1 for s in samples if s.get("ok")) / len(samples)
+            new_buckets, rollup = _update_hourly_stats(stats.get(nid) or [], ok=ok, ms=ms, ts=ts)
+            stats[nid] = new_buckets
             merged["stability"] = {
                 "success_rate": round(rate, 2),
                 "median_ms": int(statistics.median(ok_ms)) if ok_ms else None,
                 "samples": len(samples),
+                **rollup,
             }
             if len(samples) >= 3 and ok and isinstance(merged.get("perf_score"), int):
                 merged["perf_score"] = max(0, min(100, int(round(merged["perf_score"] * (0.65 + 0.35 * rate)))))
             updated[nid] = merged
         SUP.last_probe_map = updated
         SUP.probe_history = hist
+        SUP.probe_stats = stats
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
 
@@ -118,14 +162,42 @@ def _scheduled_sub_refresh() -> None:
 
 
 _REDACT_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.I)
+_REDACT_VPN_URI_RE = re.compile(r"\b(?:vless|vmess|trojan|tuic|hysteria2|hy2|ss)://[^\s\"'<>]+", re.I)
+_REDACT_URL_RE = re.compile(r"\bhttps?://[^\s\"'<>]+", re.I)
+_REDACT_QUERY_SECRET_RE = re.compile(r"([?&](?:token|key|secret|password|pass|auth|pbk|sid|sni|uuid|api_key)=)[^&\s\"'<>]+", re.I)
 _REDACT_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _REDACT_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_REDACT_IPV6_RE = re.compile(r"\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|::1\b|fe80::[0-9a-f:%]*", re.I)
+_REDACT_WINUSER_RE = re.compile(r"([A-Za-z]:\\Users\\)[^\\/\s\"'<>:]+", re.I)
 
 
 def _redact(text: str) -> str:
     text = _REDACT_BEARER_RE.sub(r"\1<redacted>", text)
+    text = _REDACT_VPN_URI_RE.sub("<vpn-uri>", text)
+    text = _REDACT_QUERY_SECRET_RE.sub(r"\1<redacted>", text)
+    text = _REDACT_URL_RE.sub("<url>", text)
     text = _REDACT_UUID_RE.sub("<uuid>", text)
-    return _REDACT_IPV4_RE.sub("<ip>", text)
+    text = _REDACT_IPV4_RE.sub("<ip>", text)
+    text = _REDACT_IPV6_RE.sub("<ipv6>", text)
+    return _REDACT_WINUSER_RE.sub(r"\1<user>", text)
+
+
+_EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu")
+
+
+def _export_profile() -> dict[str, Any]:
+    s = STORE.get_settings()
+    profile = {
+        "schema": "ga4ivpn-profile-v1",
+        "version": get_current_version(),
+        "settings": {k: s[k] for k in _EXPORT_SETTINGS_KEYS if k in s},
+        "split_tun": STORE.get_split_tun(),
+    }
+    out_dir = DATA_DIR / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"ga4ivpn-profile-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "path": str(path), "profile": profile}
 
 
 def _export_diagnostics() -> dict[str, Any]:
@@ -294,6 +366,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/update":
             force = parse_qs(urlparse(self.path).query).get("force") == ["1"]
             return send_json(self, 200, check_for_update(force=force))
+        if path == "/api/config/export":
+            return send_json(self, 200, _export_profile())
         send_json(self, 404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
@@ -356,6 +430,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_nodes(nodes)
                 SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k != nid}
                 SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k != nid}
+                SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k != nid}
                 SUP.sb_tag_map = {}
                 if SUP.active_node_id == nid and SUP.is_running():
                     SUP.stop()
@@ -409,6 +484,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_subs(subs)
                 SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k not in removed_ids}
                 SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k not in removed_ids}
+                SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k not in removed_ids}
                 SUP.sb_tag_map = {}
                 if SUP.active_node_id in removed_ids:
                     SUP.stop()
@@ -620,6 +696,40 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/update/download":
             res = download_and_verify_update(DATA_DIR / "downloads")
             return send_json(self, 200 if res.get("ok") else 400, res)
+
+        if path == "/api/config/import":
+            raw_settings = body.get("settings")
+            raw_split = body.get("split_tun")
+            if raw_settings is not None and not isinstance(raw_settings, dict):
+                return send_json(self, 400, {"ok": False, "error": "settings должен быть объектом"})
+            if raw_split is not None and not isinstance(raw_split, dict):
+                return send_json(self, 400, {"ok": False, "error": "split_tun должен быть объектом"})
+            with SUP.lock:
+                prev_split = STORE.get_split_tun()
+                prev_settings = STORE.get_settings()
+                try:
+                    if isinstance(raw_settings, dict):
+                        safe_patch = {k: v for k, v in raw_settings.items() if k in _EXPORT_SETTINGS_KEYS}
+                        SUP.save_settings(safe_patch)
+                    if isinstance(raw_split, dict):
+                        STORE.save_split_tun(raw_split)
+                except ValueError as exc:
+                    STORE.save_split_tun(prev_split)
+                    SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
+                    return send_json(self, 400, {"ok": False, "error": str(exc)})
+                reloaded = False
+                if SUP.is_running():
+                    res = SUP.reload_active()
+                    reloaded = bool(res.get("ok"))
+                    if not reloaded:
+                        STORE.save_split_tun(prev_split)
+                        SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
+                        return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"})
+            return send_json(
+                self,
+                200,
+                {"ok": True, "settings": _public_settings(), "split_tun": STORE.get_split_tun(), "reloaded": reloaded},
+            )
 
         if path == "/api/shutdown":
             SUP.shutdown()

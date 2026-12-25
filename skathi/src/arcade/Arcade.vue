@@ -229,6 +229,8 @@
           <div class="row mt">
             <button class="btn btn-gold" id="saveAutoBtn">Сохранить настройки</button>
             <button class="btn" id="runBalancerBtn">Проверить сейчас в фоне</button>
+            <button class="btn" id="exportProfileBtn">Экспорт профиля</button>
+            <button class="btn" id="importProfileBtn">Импорт профиля</button>
           </div>
         </div>
 

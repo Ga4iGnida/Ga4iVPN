@@ -345,6 +345,8 @@ function renderHero() {
   if (typeof probe?.jitter_ms === "number") perfParts.push("jitter " + probe.jitter_ms + " мс");
   if (typeof probe?.perf_score === "number" && probe.perf_score > 0) perfParts.push("score " + probe.perf_score);
   if (probe?.stability?.samples >= 2) perfParts.push(`stab ${Math.round(probe.stability.success_rate * 100)}%`);
+  if (typeof probe?.stability?.uptime_24h === "number") perfParts.push(`24ч ${probe.stability.uptime_24h}%`);
+  if (typeof probe?.stability?.uptime_7d === "number") perfParts.push(`7д ${probe.stability.uptime_7d}%`);
   $("currentPing").title = perfParts.length ? "HTTP 204 · " + perfParts.join(" · ") : "HTTP 204";
   const bal = st.balancer || {};
   const balEl = $("balancerState");
@@ -445,12 +447,18 @@ function renderNodes() {
       const addr = n.server + ":" + (n.server_port || "");
       const meter = element("span", "meter");
       meter.style.setProperty("--bars", String(bars));
+      const stab = p.stability || {};
+      const pingTip = [
+        "HTTP 204",
+        ...(typeof stab.uptime_24h === "number" ? [`24ч: ${stab.uptime_24h}%` + (typeof stab.avg_ms_24h === "number" ? ` (${stab.avg_ms_24h} мс)` : "")] : []),
+        ...(typeof stab.uptime_7d === "number" ? [`7д: ${stab.uptime_7d}%` + (typeof stab.avg_ms_7d === "number" ? ` (${stab.avg_ms_7d} мс)` : "")] : []),
+      ].join(" · ");
       return box("happ-row" + (isSelected ? " selected" : ""), [
         box("row-title", [element("span", "dot " + dotCls, isSelected ? "▶" : ""), element("span", "row-name", n.name)]),
         element("div", "row-addr", addr, {title:addr}),
         element("span", "engine", n.engine),
         element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
-        box("row-ping " + pingCls, [meter, element("span", "", pingText)], {title:"HTTP 204"}),
+        box("row-ping " + pingCls, [meter, element("span", "", pingText)], {title:pingTip}),
         box("row-actions", [
           element("button", "", "↻", {"data-act":"probe","data-id":n.id,title:"Пинг и пять сервисов"}),
           element("button", "", "•••", {"data-act":"options","data-id":n.id,title:"Действия с сервером"})
@@ -1123,6 +1131,27 @@ async function init() {
     if (!res.ok) return toast(res.error || "Ошибка сохранения DPI-профиля", true);
     STATE.settings = res.settings;
     toast("DPI-профиль сохранён (применится при следующем переподключении)");
+  });
+
+  if ($("exportProfileBtn")) $("exportProfileBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const res = await host.export_profile();
+    if (!res.ok) return toast(res.error || "Ошибка экспорта профиля", true);
+    try { await copyText(res.path); } catch {}
+    toast(`Профиль сохранён (без секретов): ${res.path}`);
+  });
+
+  if ($("importProfileBtn")) $("importProfileBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const picked = await host.pick_json_file();
+    if (!picked.ok || !picked.text) return;
+    let parsed;
+    try { parsed = JSON.parse(picked.text); } catch { return toast("Некорректный JSON профиля", true); }
+    const res = await host.import_profile(parsed);
+    if (!res.ok) return toast(res.error || "Ошибка импорта профиля", true);
+    if (res.settings) STATE.settings = res.settings;
+    if (res.split_tun) STATE.split_tun = res.split_tun;
+    renderAuto();
+    renderSplitTun();
+    toast(res.reloaded ? "Профиль импортирован и применён" : "Профиль импортирован");
   });
 
   if ($("exportDiagBtn")) $("exportDiagBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
