@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -376,6 +378,16 @@ class Supervisor:
                     prev_backup.unlink(missing_ok=True)
                 return {"ok": False, "error": error_msg}
 
+            def _pin_error(eng: str, exc: BaseException) -> dict[str, Any]:
+                self._log(f"Kill Switch pin failed ({eng}): {exc}")
+                if isinstance(exc, socket.gaierror):
+                    msg = "Kill Switch: не удалось разрешить адрес сервера (DNS заблокирован защитой) — отключите VPN для смены"
+                elif isinstance(exc, ValueError) and str(exc).startswith("Kill Switch:"):
+                    msg = str(exc)
+                else:
+                    msg = f"Kill Switch: {exc}"
+                return _restore_backup_and_abort(msg)
+
             # Build and validate BEFORE stopping an existing working VPN connection.
             endpoint = None
             previous_endpoint = self._guard_endpoint
@@ -400,7 +412,7 @@ class Supervisor:
                             raise ValueError("Kill Switch: имя TUN занято другим адаптером")
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     if protected:
-                        return _restore_backup_and_abort("Kill Switch: проверьте адрес сервера и имя TUN")
+                        return _pin_error("sing-box", exc)
                     self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
                     self._emit_status()
                     return _restore_backup_and_abort(str(exc))
@@ -429,7 +441,7 @@ class Supervisor:
                             raise ValueError("Kill Switch: имя TUN занято другим адаптером")
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     if protected:
-                        return _restore_backup_and_abort("Kill Switch: проверьте адрес сервера и имя TUN")
+                        return _pin_error("xray", exc)
                     self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
                     self._emit_status()
                     return _restore_backup_and_abort(str(exc))
@@ -1113,6 +1125,8 @@ class Supervisor:
             else:
                 scan = [n for n in self.store.get_nodes()
                         if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]
+                if self.guard.active:
+                    scan = [n for n in scan if self._can_pin_offline(n)]
             if not scan:
                 self._balancer_state = "idle"
                 self._balancer_last_action = "Нет серверов"
@@ -1222,6 +1236,21 @@ class Supervisor:
             else:
                 self._balancer_state = "idle"
             self._emit_status()
+
+    def _can_pin_offline(self, node: dict[str, Any]) -> bool:
+        ob = node.get("outbound_sb") if (node.get("engine") or "sing-box") == "sing-box" and node.get("outbound_sb") else node.get("outbound_xr")
+        if not isinstance(ob, dict):
+            return False
+        raw = str(ob.get("server") or (ob.get("settings") or {}).get("address") or "").strip("[]")
+        if not raw:
+            return False
+        if raw in self._pinned:
+            return True
+        try:
+            ipaddress.ip_address(raw)
+            return True
+        except ValueError:
+            return False
 
     @staticmethod
     def _metric(p: dict[str, Any]) -> str:
