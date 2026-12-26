@@ -59,7 +59,7 @@ function Stop-RunningGa4iVPN {
 Stop-RunningGa4iVPN -TargetDir $InstallDir -SourceDir $src
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$copyItems = @("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md", "LICENSE", "core", "deps", "packaging", "skathi\sk.config.json", "skathi\dist\release", "web\voices\sources.json", "web\fonts")
+$copyItems = @("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md", "README.en.md", "docs\images", "LICENSE", "core", "deps", "packaging", "skathi\sk.config.json", "skathi\dist\release", "web\voices\sources.json", "web\fonts")
 if (Test-Path (Join-Path $src "runtime")) { $copyItems += "runtime" }
 
 foreach ($item in $copyItems) {
@@ -94,7 +94,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Не удалось выставить ACL на $InstallDir"
 }
 
-$version = "2.4.0"
+$version = "2.6.1"
 try {
     $cfg = Get-Content -Raw -Encoding UTF8 (Join-Path $InstallDir "skathi\sk.config.json") | ConvertFrom-Json
     if ($cfg.version) { $version = [string]$cfg.version }

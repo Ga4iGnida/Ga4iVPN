@@ -6,8 +6,8 @@
 Подключайте свои серверы, сравнивайте задержку и собирайте маршруты через два узла.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip"><strong>⬇ Скачать для Windows x64 · 2.6.0 · ZIP, 116 МБ</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip.sha256">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip"><strong>⬇ Скачать для Windows x64 · 2.6.1 · ZIP, 116 МБ</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip.sha256">SHA-256</a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">Все релизы</a>
 </p>
 
@@ -21,7 +21,7 @@
 
 ## Установка
 
-1. Скачайте архив по ссылке выше. На странице релиза выбирайте `Ga4iVPN-2.6.0-win-x64.zip` в разделе **Assets**. В архивах **Source code** лежат исходники.
+1. Скачайте архив по ссылке выше. На странице релиза выбирайте `Ga4iVPN-2.6.1-win-x64.zip` в разделе **Assets**. В архивах **Source code** лежат исходники.
 2. Сверьте SHA-256 перед запуском. Распакуйте ZIP полностью в личную папку, где другие пользователи не могут изменять файлы.
 3. **Для быстрого старта** дважды щёлкните `start.bat`. Подтвердите запрос Windows на запуск сетевой службы с правами администратора. Откроется окно клиента.
 
@@ -31,10 +31,10 @@
 Откройте PowerShell в папке с ZIP и выполните команду.
 
 ```powershell
-Get-FileHash .\Ga4iVPN-2.6.0-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Ga4iVPN-2.6.1-win-x64.zip -Algorithm SHA256
 ```
 
-Сравните поле `Hash` с [контрольной суммой релиза](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip.sha256). Регистр букв не важен. Если значения отличаются, не запускайте файлы. У приложения нет подписи Authenticode.
+Сравните поле `Hash` с [контрольной суммой релиза](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip.sha256). Регистр букв не важен. Если значения отличаются, не запускайте файлы. У приложения нет подписи Authenticode.
 
 </details>
 
@@ -90,7 +90,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\install.ps1
 3. Для первого запуска оставьте **Весь трафик через RU Relay** и MTU **1400**. Нажмите **Сохранить режим**.
 4. Вернитесь в **Серверы** и нажмите **Helsinki**. Именно выбранный здесь сервер станет выходом. Проверьте, что вверху видны `Moscow → Helsinki` и статус **VPN подключён**.
 
-Для части трафика можно выбрать прямой маршрут к российским ресурсам или собственные правила Split-TUN. При автоподборе проверьте, какой выход выбран. Балансер исключает сам Relay, но может выбрать любой другой совместимый узел.
+Для части трафика можно выбрать прямой маршрут к российским ресурсам или собственные правила Split-TUN. При автоподборе проверьте, какой выход выбран. Пометьте доверенные выходы как **[EXIT]** в меню **•••**. Если есть хотя бы одна такая метка, балансер в RU Relay выбирает только из отмеченных выходов. Иначе он перебирает совместимые узлы, кроме самого Relay и серверов с меткой **[RELAY]**. Страну сервера проверяйте у провайдера.
 
 <details>
 <summary>Показать настройки RU Relay</summary>
@@ -150,7 +150,7 @@ cd ..
 python packaging/portable.py C:\BuildCache\Ga4iVPN skathi/dist/release
 ```
 
-[CI](.github/workflows/ci.yml) проверяет код и структуру конфигураций RU Relay для обоих ядер. На реальной сети отдельно проверяются смена ядра и выхода, обрывы Relay и Exit, DNS и IPv6, сон Windows, Wi-Fi ↔ Ethernet, TLS-фрагментация и восстановление после ошибки Split-TUN.
+[CI](.github/workflows/ci.yml) проверяет конфигурации и запускает оба ядра на локальных портах. Тесты проверяют путь DNS, IPv4 и IPv6 через цепочку, отказ каждого узла и восстановление без изменения системных маршрутов. На реальной сети отдельно проверяются смена ядра и выхода, обрывы Relay и Exit, DNS и IPv6, сон Windows, Wi-Fi ↔ Ethernet, TLS-фрагментация и восстановление после ошибки Split-TUN.
 
 </details>
 

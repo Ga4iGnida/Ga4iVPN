@@ -135,7 +135,6 @@ def default_settings() -> dict[str, Any]:
         "routing_profile": "ru_direct",
         "ru_relay": {
             "relay_node_id": None,
-            "exit_node_id": None,
             "split_mode": "full_tunnel",
             "chain_mtu": 1400,
         },
@@ -386,7 +385,9 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                 raise ValueError("ru_relay должен быть объектом")
             nxt_rr = dict(cur.get("ru_relay") or default_settings()["ru_relay"])
             for rk, rv in v.items():
-                if rk in ("relay_node_id", "exit_node_id"):
+                if rk == "exit_node_id":  # ignored in 2.6.0, Exit is the selected node
+                    continue
+                if rk == "relay_node_id":
                     if rv is None or rv == "":
                         nxt_rr[rk] = None
                     elif isinstance(rv, str):
@@ -456,6 +457,7 @@ class Store:
             merged["dpi"] = {**base["dpi"], **cur["dpi"]}
         if isinstance(cur.get("ru_relay"), dict):
             merged["ru_relay"] = {**base["ru_relay"], **cur["ru_relay"]}
+            merged["ru_relay"].pop("exit_node_id", None)
         if not cur.get("services"):
             merged["services"] = base["services"]
         return merged

@@ -23,6 +23,17 @@ ROUTE_EXCLUDE_PRIVATE = [
 COUNTRY_MAP = {c["code"]: c for c in COUNTRY_PRESETS}
 
 
+def relay_engine(relay: dict[str, Any] | None, exit_node: dict[str, Any]) -> str | None:
+    """Use one engine decision for selection, probes and connection."""
+    if not relay or not relay.get("id") or not exit_node.get("id") or relay["id"] == exit_node["id"]:
+        return None
+    sb = all(n.get("supports_singbox", True) and n.get("outbound_sb") for n in (relay, exit_node))
+    xr = bool(relay.get("outbound_xr") and exit_node.get("outbound_xr"))
+    if sb and (exit_node.get("engine") != "xray" or not xr):
+        return "sing-box"
+    return "xray" if xr else None
+
+
 def _safe_tag(tag: str, used: set[str]) -> str:
     clean = re.sub(r"[\r\n\t]+", " ", tag).strip() or "node"
     base = clean
@@ -197,6 +208,8 @@ def build_singbox_config(
         if not relay_node or not relay_node.get("supports_singbox", True) or not relay_node.get("outbound_sb"):
             raise ValueError("RU Relay требует выбранного sing-box сервера в качестве промежуточного узла")
         relay_id = str(relay_node.get("id") or "")
+        if not relay_id:
+            raise ValueError("Нет идентификатора Relay")
         relay_ob = json.loads(json.dumps(relay_node["outbound_sb"]))
         for forbidden in _SB_STRIP_KEYS:
             relay_ob.pop(forbidden, None)
@@ -337,8 +350,8 @@ def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
     rules: list[dict[str, Any]] = [
         {"type": "field", "inboundTag": ["tun-in"], "port": 53, "outboundTag": "dns-out"},
     ]
-    if not split.get("enabled", True) or mode == "blacklist":
-        rules.append({"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "proxy"})
+    # Built-in DoH must precede every split rule, including whitelist default-direct.
+    rules.append({"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "proxy"})
     rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"})
     if not split.get("enabled", True):
         return rules
@@ -599,10 +612,16 @@ def build_xray_config(
         extra_outbounds.append(frag_ob)
 
     dns_cfg = {**_build_xray_dns(effective_split), "tag": "dns-internal"} if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]}
+    if tun_mode and is_relay:
+        # Never retry a failed DoH lookup on a domain-specific system resolver.
+        dns_cfg["disableFallbackIfMatch"] = True
+        for server in dns_cfg["servers"]:
+            if isinstance(server, dict) and server.get("domains"):
+                server["skipFallback"] = True
     if tun_mode and is_relay and relay_host and not _is_ip_literal(relay_host):
         # Bootstrap Relay's own domain locally to prevent DNS loops inside the chain.
         servers = list(dns_cfg.get("servers") or [])
-        servers.insert(0, {"address": "localhost", "domains": [f"full:{relay_host.lower()}"]})
+        servers.insert(0, {"address": "localhost", "domains": [f"full:{relay_host.lower()}"], "skipFallback": True})
         dns_cfg["servers"] = servers
     return {
         "log": {"loglevel": "warning"},

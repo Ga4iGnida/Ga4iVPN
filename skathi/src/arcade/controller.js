@@ -430,10 +430,11 @@ function renderHero() {
   $("currentPing").textContent = typeof ms === "number"
     ? (typeof stab24 === "number" && stab24n >= 2 ? `${ms} мс · ${Math.round(stab24)}%` : `${ms} мс`)
     : "— мс";
-  if (typeof rMs === "number") {
+  let chainTitle = "";
+  if (isRelayMode) {
     const rState = st.relay_status === "error" ? "сбой" : (st.relay_status === "ok" ? "OK" : st.relay_status || "");
     const eState = st.exit_status === "error" ? "сбой" : (st.exit_status === "ok" ? "OK" : st.exit_status || "");
-    $("currentPing").title = `Relay: ${rMs} мс (${rState}) → Exit: ${typeof ms === "number" ? ms + " мс" : "—"} (${eState})`;
+    chainTitle = `Relay: ${typeof rMs === "number" ? rMs + " мс" : "—"} (${rState}) → Exit: ${typeof ms === "number" ? ms + " мс" : "—"} (${eState})`;
   }
   const upEl = $("sessionUptime");
   if (upEl) upEl.textContent = online && st.connected_since ? formatDuration(st.connected_since) : "";
@@ -444,7 +445,7 @@ function renderHero() {
   if (probe?.stability?.samples >= 2) perfParts.push(`stab ${Math.round(probe.stability.success_rate * 100)}%`);
   if (typeof probe?.stability?.success_rate_24h === "number") perfParts.push(`пробы 24ч ${probe.stability.success_rate_24h}%`);
   if (typeof probe?.stability?.success_rate_7d === "number") perfParts.push(`пробы 7д ${probe.stability.success_rate_7d}%`);
-  $("currentPing").title = perfParts.length ? "HTTP 204 · " + perfParts.join(" · ") : "HTTP 204";
+  $("currentPing").title = [chainTitle, "HTTP 204", ...perfParts].filter(Boolean).join(" · ");
   const bal = st.balancer || {};
   const balEl = $("balancerState");
   if (balEl) {
@@ -1379,7 +1380,7 @@ async function init() {
     STATE.settings = res.settings;
     if (res.status) STATE.status = res.status;
     renderRoutingMode();
-    renderStatus();
+    renderHero();
     toast(res.reloaded ? "Режим маршрутизации сохранён и применён" : "Режим маршрутизации сохранён");
   });
 

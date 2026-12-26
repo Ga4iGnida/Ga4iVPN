@@ -42,3 +42,22 @@ test("fighter change alone does not force a scan", () => {
   vm.runInContext("fighter = 1; syncBalancerMode(false)", context);
   assert.deepEqual(calls, [["set_balancer_mode", "services", undefined, false]]);
 });
+
+test("saving RU Relay refreshes the header and keeps both hop metrics", async () => {
+  const status = {routing_profile:"ru_relay", connected:true, node_id:"a",
+    relay_probe:{http204_ms:12}, active_probe:{http204_ms:70, jitter_ms:3}};
+  const {context, calls, errors} = setup(() => ({ok:true, settings:{}, status}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  for (const [id, value] of Object.entries({routingProfile:"ru_relay", relayNodeSelect:"r",
+    relayChainMtu:"1400", relaySplitMode:"full_tunnel"})) fields[id] = {value};
+  const start = code.indexOf('if ($("saveRoutingBtn"))');
+  const end = code.indexOf('if ($("saveDpiBtn"))', start);
+  assert.ok(start > 0 && end > start);
+  vm.runInContext("renderRoutingMode = renderServicesStrip = () => {}; withBusy = (_, fn) => fn();" +
+    code.slice(start, end), context);
+  await fields.saveRoutingBtn.onclick({});
+  assert.equal(calls[0][1].ru_relay.relay_node_id, "r");
+  assert.match(fields.currentPing.title, /Relay: 12.*Exit: 70.*jitter 3/);
+  assert.deepEqual(errors, []);
+});

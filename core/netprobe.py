@@ -13,7 +13,7 @@ from typing import Any
 
 import requests
 
-from .builders import normalize_xray_outbound, write_runtime_json
+from .builders import relay_engine, normalize_xray_outbound, write_runtime_json
 from .platform import (
     CREATION_NO_WINDOW,
     assign_pid_to_job,
@@ -316,7 +316,9 @@ def _build_temp_sb_probe(
     relay_port: int | None = None
     relay_id: str | None = None
 
-    if relay_node and relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb"):
+    if relay_node is not None:
+        if not (relay_node.get("id") and relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb")):
+            raise ValueError("Нет совместимого Relay для sing-box")
         relay_id = str(relay_node.get("id") or "")
         r_ob = json.loads(json.dumps(relay_node["outbound_sb"]))
         for forbidden in ("detour", "bind_interface", "routing_mark", "inet4_bind_address", "inet6_bind_address", "domain_resolver", "domain_strategy"):
@@ -373,7 +375,7 @@ def _build_temp_sb_probe(
         "dns": {"servers": dns_servers, "strategy": "prefer_ipv4"},
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"},
+        "route": {"rules": rules, "final": "ru-relay" if relay_id else "direct", "default_domain_resolver": "local"},
     }
     return cfg, port_map, relay_port
 
@@ -454,7 +456,9 @@ def _probe_xray_node(
             for f in ("dialerProxy", "interface", "mark"):
                 rs["sockopt"].pop(f, None)
 
-    if relay_node and relay_node.get("outbound_xr"):
+    if relay_node is not None:
+        if not relay_node.get("id") or not relay_node.get("outbound_xr"):
+            raise ValueError("Нет совместимого Relay для Xray")
         r_ob = normalize_xray_outbound(relay_node["outbound_xr"])
         _strip(r_ob)
         r_ob["tag"] = "ru-relay"
@@ -638,6 +642,10 @@ def probe_nodes(
     relay_result: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Pure HTTP 204 + optional performance & 5-service probe, bound to physical interface."""
+    if settings.get("routing_profile") == "ru_relay":
+        expected = (settings.get("ru_relay") or {}).get("relay_node_id")
+        if not expected or not relay_node or relay_node.get("id") != expected:
+            raise ValueError("Нельзя проверять Exit в обход выбранного RU Relay")
     phys = detect_physical_interface()
     services = settings.get("services") or []
     timeout = float(settings.get("ping_timeout_sec", 5.0))
@@ -649,11 +657,15 @@ def probe_nodes(
     relay_can_sb = bool(relay_node and relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb"))
     relay_can_xr = bool(relay_node and relay_node.get("outbound_xr"))
     for n in nodes:
-        if relay_node and n["id"] == relay_node["id"]:
-            continue
-        if n.get("supports_singbox", True) and n.get("outbound_sb") and (not relay_node or relay_can_sb):
+        if relay_node is not None:
+            engine = relay_engine(relay_node, n)
+            if engine == "sing-box":
+                sb_nodes.append(n)
+            elif engine == "xray":
+                xr_only_nodes.append(n)
+        elif n.get("supports_singbox", True) and n.get("outbound_sb"):
             sb_nodes.append(n)
-        elif n.get("outbound_xr") and (not relay_node or relay_can_xr):
+        elif n.get("outbound_xr"):
             xr_only_nodes.append(n)
     phys_missing = not bool(phys.get("ip"))
 

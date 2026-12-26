@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -8,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .builders import build_singbox_config, build_xray_config, write_runtime_json
+from .builders import relay_engine, build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import detect_physical_interface
 from .platform import (
     CREATE_NEW_PROCESS_GROUP,
@@ -267,19 +268,11 @@ class Supervisor:
                     self._exit_status = "error"
                     self._emit_status()
                     return {"ok": False, "error": "RU Relay и зарубежный Exit не могут быть одним и тем же сервером."}
-                relay_sb = bool(relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb"))
-                exit_sb = bool(node.get("supports_singbox", True) and node.get("outbound_sb"))
-                relay_xr = bool(relay_node.get("outbound_xr"))
-                exit_xr = bool(node.get("outbound_xr"))
-                # Prefer sing-box for cleaner detour/DNS/hot-switch; fall back to Xray only when required and both support Xray.
-                if relay_sb and exit_sb and (node.get("engine") != "xray" or not (relay_xr and exit_xr)):
-                    engine = "sing-box"
-                elif relay_xr and exit_xr:
-                    engine = "xray"
-                else:
+                engine = relay_engine(relay_node, node)
+                if not engine:
                     self._chain_error = "Несовместимые ядра Relay и Exit"
-                    self._relay_status = "error" if not (relay_sb or relay_xr) else "idle"
-                    self._exit_status = "error" if not (exit_sb or exit_xr) else "idle"
+                    self._relay_status = "idle"
+                    self._exit_status = "error"
                     self._emit_status()
                     return {"ok": False, "error": "Выбранные RU Relay и Exit не имеют общего поддерживаемого ядра (оба должны поддерживать sing-box или оба — Xray)."}
             else:
@@ -298,6 +291,7 @@ class Supervisor:
                 and self.is_running()
                 and self.active_engine == "sing-box"
                 and engine == "sing-box"
+                and self._active_tun_mode == tun_mode
                 and self._active_profile == routing_profile
                 and self._active_relay_id == relay_id
                 and self._active_split_mode == split_mode
@@ -307,6 +301,8 @@ class Supervisor:
                 if self._clash_switch(tag, selector_tag):
                     self.active_node_id = node["id"]
                     self._chain_error = ""
+                    if relay_id:
+                        self._exit_status = "checking"
                     self._cancel_scan()
                     self._last_switch_ts = self._last_deep_ts = time.monotonic()
                     self.last_status_msg = (
@@ -462,12 +458,23 @@ class Supervisor:
                 # Fail-closed: NEVER roll back from ru_relay onto a direct/non-relay session or different relay.
                 rollback_allowed = (
                     routing_profile != "ru_relay"
-                    or (prev_profile == "ru_relay" and prev_relay_id == relay_id)
+                    or (prev_profile == "ru_relay" and prev_relay_id == relay_id
+                        and prev_split_mode == split_mode and prev_tun == tun_mode)
                 )
                 if rollback_allowed and was_running and prev_engine and prev_cmd and prev_env is not None and prev_backup and prev_backup.is_file():
                     restore_path = RUNTIME_DIR / ("active_singbox.json" if prev_engine == "sing-box" else "active_xray.json")
                     try:
-                        restore_path.write_bytes(prev_backup.read_bytes())
+                        backup = prev_backup.read_bytes()
+                        # A hot selection exists only in Clash memory. Restore that Exit,
+                        # not the selector default from the original cold start.
+                        if prev_engine == "sing-box" and prev_node_id in prev_tag_map:
+                            cfg = json.loads(backup)
+                            selector = next((ob for ob in cfg["outbounds"] if ob["tag"] == prev_selector), None)
+                            if not selector or prev_tag_map[prev_node_id] not in selector["outbounds"]:
+                                raise ValueError("Missing previous Exit")
+                            selector["default"] = prev_tag_map[prev_node_id]
+                            backup = json.dumps(cfg).encode()
+                        restore_path.write_bytes(backup)
                         self._log(f"Rolling back to {prev_engine} ({prev_node_id}) after failed start.")
                         time.sleep(0.4)
                         rb = self._spawn_core(prev_engine, prev_cmd, prev_env, tun_mode=prev_tun)
@@ -487,11 +494,14 @@ class Supervisor:
                             self._ensure_watchdog()
                             self._emit_status()
                             rolled_back = True
-                    except OSError as exc:
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
                         self._log(f"Rollback restore failed: {exc}")
                 if prev_backup:
                     prev_backup.unlink(missing_ok=True)
                 if not rolled_back:
+                    if was_running:
+                        # A failed switch isn't a crash. Never resurrect the old route.
+                        self._should_be_connected = False
                     self._cleanup_active_configs()
                     if routing_profile == "ru_relay":
                         self._relay_status = "error"
@@ -511,6 +521,8 @@ class Supervisor:
             self._active_relay_id = relay_id
             self._active_split_mode = split_mode
             self._active_selector_tag = selector_tag
+            if relay_id != prev_relay_id:
+                self.last_relay_probe = {}
             self._relay_status = "checking" if routing_profile == "ru_relay" else "idle"
             self._exit_status = "checking" if routing_profile == "ru_relay" else "idle"
             self._chain_error = ""
@@ -713,7 +725,7 @@ class Supervisor:
         with self.lock:
             if not self.is_running():
                 return {"ok": True, "reloaded": False}
-            return self.start(self.active_node_id, force_cold=True)
+            return self.start(self.active_node_id, tun_mode=self._active_tun_mode, force_cold=True)
 
     def _save_state(self, *, connected: bool, node_id: str | None, engine: str | None) -> None:
         st = self.store.get_state()
@@ -753,6 +765,10 @@ class Supervisor:
     def save_settings(self, patch: dict[str, Any]) -> None:
         with self.lock:
             self.store.save_settings(patch)
+            if "routing_profile" in patch or "ru_relay" in patch:
+                self._cancel_scan()
+                self.last_relay_probe = {}
+                self.last_probe_map = {}
             if "auto_switch" in patch:
                 self._cancel_scan()
                 if self.store.get_settings()["auto_switch"].get("enabled"):
@@ -911,7 +927,7 @@ class Supervisor:
                 self._crash_restarts += 1
                 self._last_crash_mono = now_mono
                 self._log(f"Core stopped unexpectedly; auto-restarting ({self._crash_restarts}/5) -> {nid}")
-                res = self.start(nid, force_cold=True)
+                res = self.start(nid, tun_mode=self._active_tun_mode, force_cold=True)
                 if not res.get("ok"):
                     self._log(f"Auto-recovery restart failed: {res.get('error', '')}")
             return
@@ -923,11 +939,12 @@ class Supervisor:
             except TypeError:
                 phys = detect_physical_interface()
             sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
+            if not phys.get("ip"):
+                self._net_was_offline = True
+                return
             if woke_from_sleep:
                 self._log(f"System wake detected (sleep ~{int(mono_delta - unbiased_delta)}s); reloading active tunnel.")
                 self.reload_active()
-            elif sig == ("", "", ""):
-                self._net_was_offline = True
             elif self._net_was_offline:
                 self._net_was_offline = False
                 self._log(f"Network restored ({sig[0]}); reloading active core.")
@@ -993,16 +1010,16 @@ class Supervisor:
             mode = auto.get("mode", "fastest")
             perf = bool(auto.get("perf_check", True))
             if is_relay_mode:
-                relay_obj = next((n for n in self.store.get_nodes() if n["id"] == relay_id_now), None)
-                can_sb = bool(relay_obj and relay_obj.get("supports_singbox", True) and relay_obj.get("outbound_sb"))
-                can_xr = bool(relay_obj and relay_obj.get("outbound_xr"))
-                scan = [
-                    n for n in self.store.get_nodes()
-                    if n.get("id") != relay_id_now and (
-                        (can_sb and n.get("supports_singbox", True) and n.get("outbound_sb"))
-                        or (can_xr and n.get("outbound_xr"))
-                    )
-                ]
+                nodes = self.store.get_nodes()
+                relay_obj = next((n for n in nodes if n["id"] == relay_id_now), None)
+                explicit = any(n.get("role") == "exit" for n in nodes)
+                scan = []
+                for n in nodes:
+                    if n.get("role") == "relay" or (explicit and n.get("role") != "exit"):
+                        continue
+                    engine = relay_engine(relay_obj, n)
+                    if engine and (not nid or auto.get("allow_cross_engine", True) or engine == self.active_engine):
+                        scan.append(n)
             else:
                 scan = [n for n in self.store.get_nodes()
                         if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]

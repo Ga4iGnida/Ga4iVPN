@@ -6,8 +6,8 @@
 Bring your own servers, compare latency and connect through one or two hops.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip"><strong>⬇ Download for Windows x64 · 2.6.0 · ZIP, 116 MiB</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip.sha256">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip"><strong>⬇ Download for Windows x64 · 2.6.1 · ZIP, 116 MiB</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip.sha256">SHA-256</a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">All releases</a>
 </p>
 
@@ -21,7 +21,7 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
 
 ## Installation
 
-1. Download the ZIP above. On the release page, look for `Ga4iVPN-2.6.0-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
+1. Download the ZIP above. On the release page, look for `Ga4iVPN-2.6.1-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
 2. Verify the SHA-256 checksum before running anything. Extract the entire archive to a personal folder where other users cannot modify the files.
 3. **For a portable launch**, double-click `start.bat`. Approve the Windows UAC prompt for the network service. The client window opens automatically.
 
@@ -31,10 +31,10 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
 Open PowerShell in the folder containing the ZIP and run the following command.
 
 ```powershell
-Get-FileHash .\Ga4iVPN-2.6.0-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Ga4iVPN-2.6.1-win-x64.zip -Algorithm SHA256
 ```
 
-Compare the `Hash` field with the [release checksum](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip.sha256), ignoring letter case. Stop if the values differ. The app has no Authenticode signature.
+Compare the `Hash` field with the [release checksum](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip.sha256), ignoring letter case. Stop if the values differ. The app has no Authenticode signature.
 
 </details>
 
@@ -90,7 +90,7 @@ For this example, use **Moscow** and **Helsinki**. You need two different server
 3. Start with **Весь трафик через RU Relay** (full tunnel) and MTU **1400**. Click **Сохранить режим** (save mode).
 4. Return to **Серверы** and click **Helsinki**. This selection determines the exit. Look for `Moscow → Helsinki` and **VPN подключён** (VPN connected) at the top.
 
-You can also route Russian destinations directly or use custom Split-TUN rules. If automatic selection is on, check the selected exit. The balancer excludes the relay itself but can choose any other compatible server.
+You can also route Russian destinations directly or use custom Split-TUN rules. If automatic selection is on, check the selected exit. Mark trusted exits as **[EXIT]** in the **•••** menu. If any exit is marked, RU Relay automatic selection is restricted to marked exits. Otherwise it considers compatible nodes except the selected relay and nodes marked **[RELAY]**. Verify server locations with your provider.
 
 <details>
 <summary>Show the RU Relay settings</summary>
@@ -150,7 +150,7 @@ cd ..
 python packaging/portable.py C:\BuildCache\Ga4iVPN skathi/dist/release
 ```
 
-[CI](.github/workflows/ci.yml) checks the code and generated RU Relay configurations for both cores. Live tests still need to cover core and exit switching, relay and exit outages, DNS and IPv6, Windows sleep, Wi-Fi ↔ Ethernet changes, TLS fragmentation and recovery after a failed Split-TUN change.
+[CI](.github/workflows/ci.yml) checks the configurations and runs both cores on loopback. Tests cover chained DNS, IPv4 and IPv6, failure of either hop and recovery without changing system routes. Live tests still need to cover core and exit switching, relay and exit outages, DNS and IPv6, Windows sleep, Wi-Fi ↔ Ethernet changes, TLS fragmentation and recovery after a failed Split-TUN change.
 
 </details>
 

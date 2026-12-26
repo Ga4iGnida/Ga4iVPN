@@ -62,6 +62,9 @@ class ProbeHandler(BaseHTTPRequestHandler):
             if relay_node_id is not None and not isinstance(relay_node_id, str):
                 return send_json(self, 400, {"ok": False, "error": "relay_node_id должен быть строкой"})
             settings = STORE.get_settings()
+            expected = (settings.get("ru_relay") or {}).get("relay_node_id")
+            if settings.get("routing_profile") == "ru_relay" and (not expected or relay_node_id != expected):
+                return send_json(self, 400, {"ok": False, "error": "Нужен выбранный RU Relay"})
             all_nodes = STORE.get_nodes()
             relay_node = None
             if relay_node_id:
@@ -78,6 +81,11 @@ class ProbeHandler(BaseHTTPRequestHandler):
                 return send_json(self, 429, {"ok": False, "error": "Служба замеров занята, повторите позже"})
             relay_probe: dict[str, Any] = {}
             try:
+                # The queue can hold a request across a settings change.
+                current = STORE.get_settings()
+                if (current.get("routing_profile") != settings.get("routing_profile")
+                        or current.get("ru_relay") != settings.get("ru_relay")):
+                    return send_json(self, 409, {"ok": False, "error": "Маршрут изменился до начала проверки"})
                 results = probe_nodes(
                     nodes,
                     settings,

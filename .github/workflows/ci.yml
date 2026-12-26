@@ -9,9 +9,9 @@ jobs:
   checks:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -20,6 +20,23 @@ jobs:
 
       - name: Compile Python modules
         run: python -m compileall -q cli.py daemon.py launcher.py probe_service.py packaging/portable.py core
+
+      - name: Prepare pinned Windows cores for loopback tests
+        shell: pwsh
+        run: |
+          $lock = Get-Content packaging/portable.lock.json -Raw | ConvertFrom-Json -AsHashtable
+          New-Item -ItemType Directory -Path deps
+          foreach ($name in @("sing-box-1.14.11-windows-amd64.zip", "Xray-windows-64.zip")) {
+            $archive = Join-Path $env:RUNNER_TEMP $name
+            Invoke-WebRequest $lock[$name].url -OutFile $archive
+            if ((Get-FileHash $archive).Hash -ne $lock[$name].sha256) { throw "Invalid digest for $name" }
+            $folder = "$archive.files"
+            Expand-Archive -LiteralPath $archive -DestinationPath $folder
+            Get-ChildItem $folder -Recurse -File | Where-Object {
+              $_.Name -in "sing-box.exe","xray.exe","libcronet.dll","wintun.dll","geoip.dat","geosite.dat"
+            } | Copy-Item -Destination deps
+          }
+          python -c "from core.store import verify_binaries; verify_binaries()"
 
       - name: Run Python unit tests
         run: python -m unittest discover -s tests -v
@@ -47,7 +64,7 @@ jobs:
           assert 'sendThrough' not in xobs['proxy'] and xobs['proxy']['streamSettings']['sockopt']['dialerProxy'] == 'ru-relay'
           assert xobs['ru-relay']['sendThrough'] == '192.0.2.10' and xobs['ru-relay']['streamSettings']['sockopt']['dialerProxy'] == 'fragment'
           assert xcfg['dns']['tag'] == 'dns-internal'
-          assert xcfg['dns']['servers'][0] == {'address': 'localhost', 'domains': ['full:ru.example.ru']}
+          assert xcfg['dns']['servers'][0] == {'address': 'localhost', 'domains': ['full:ru.example.ru'], 'skipFallback': True}
           print('OK: RU Relay invariants verified')
           "
 
@@ -56,7 +73,7 @@ jobs:
         run: |
           python -c "import json, re; lock=json.load(open('packaging/portable.lock.json',encoding='utf-8')); assert lock; assert all(re.fullmatch(r'[0-9a-f]{64}', v['sha256']) and ('url' in v or 'package' in v) for v in lock.values()); print(f'OK: {len(lock)} pinned artifacts')"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
 

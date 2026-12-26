@@ -96,6 +96,8 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
         now = int(time.time())
         for nid, res in results.items():
             prev = updated.get(nid, {})
+            if prev.get("via_relay_id") != res.get("via_relay_id"):
+                prev = {}
             merged = dict(res)
             if keep_services_on_quick and not res.get("services") and prev.get("services"):
                 merged["services"] = prev["services"]
@@ -142,6 +144,7 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
     """Prune orphaned probe history/stats and handle active node/relay removal after subscription refresh.
     Caller must hold SUP.lock.
     """
+    SUP._cancel_scan()
     valid_ids = {n["id"] for n in nodes}
     SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k in valid_ids}
     SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k in valid_ids}
@@ -154,7 +157,7 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
     if relay_removed:
         rr["relay_node_id"] = None
         STORE.save_settings({"ru_relay": rr})
-        if settings.get("routing_profile") == "ru_relay" and SUP.is_running():
+        if settings.get("routing_profile") == "ru_relay":
             SUP._log("Selected RU Relay was removed by subscription refresh; stopping tunnel (fail-closed).")
             SUP.stop()
             SUP._chain_error = "Выбранный RU Relay удалён обновлением подписки"
@@ -165,7 +168,7 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
 
     if SUP.active_node_id and SUP.active_node_id not in valid_ids:
         was_running = SUP.is_running()
-        if was_running:
+        if was_running or SUP._should_be_connected:
             SUP._log("Active node was removed by subscription refresh; stopping tunnel.")
             SUP.stop()
         SUP.active_node_id = None
@@ -369,6 +372,8 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
     settings = STORE.get_settings()
     profile = settings.get("routing_profile") or "ru_direct"
     relay_id = (settings.get("ru_relay") or {}).get("relay_node_id") if profile == "ru_relay" else None
+    if profile == "ru_relay" and not relay_id:
+        return {"ok": False, "results": {}, "error": "Выберите Relay перед проверкой Exit"}
     req_body: dict[str, Any] = {"node_ids": node_ids, "full_services": full_services, "perf_check": perf_check}
     if relay_id:
         req_body["relay_node_id"] = relay_id
@@ -379,35 +384,37 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
         req_body,
         timeout=120.0,
     )
-    if resp.get("ok"):
+    with SUP.lock:
+        current = STORE.get_settings()
+        if (current.get("routing_profile", "ru_direct") != profile
+                or current.get("ru_relay") != settings.get("ru_relay")):
+            return {"ok": False, "results": {}, "error": "Маршрут изменился во время проверки"}
+        if not resp.get("ok"):
+            return {"ok": False, "results": {}, "via": "probe_service",
+                    "error": resp.get("error") or "Ошибка службы замеров"}
         results = resp.get("results") or {}
+        if any(result.get("via_relay_id") != relay_id for result in results.values()):
+            return {"ok": False, "results": {}, "error": "Замер выполнен по другому маршруту"}
         relay_probe = resp.get("relay_probe")
         if relay_id and isinstance(relay_probe, dict):
-            with SUP.lock:
-                SUP.last_relay_probe = relay_probe
-                r_ok = bool(relay_probe.get("http204_ok"))
-                SUP._relay_status = "ok" if r_ok else "error"
-                active_res = results.get(SUP.active_node_id or "")
-                if active_res is not None:
-                    e_ok = bool(active_res.get("http204_ok"))
-                    SUP._exit_status = "ok" if e_ok else "error"
-                    if not r_ok:
-                        SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
-                    elif not e_ok:
-                        SUP._chain_error = f"Exit недоступен через Relay ({active_res.get('http204_reason') or 'ошибка'})"
-                    else:
-                        SUP._chain_error = ""
-                elif not r_ok:
+            SUP.last_relay_probe = relay_probe
+            r_ok = bool(relay_probe.get("http204_ok"))
+            SUP._relay_status = "ok" if r_ok else "error"
+            active_res = results.get(SUP.active_node_id or "")
+            if active_res is not None:
+                e_ok = bool(active_res.get("http204_ok"))
+                SUP._exit_status = "ok" if e_ok else "error"
+                if not r_ok:
                     SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
-                SUP._emit_status()
+                elif not e_ok:
+                    SUP._chain_error = f"Exit недоступен через Relay ({active_res.get('http204_reason') or 'ошибка'})"
+                else:
+                    SUP._chain_error = ""
+            elif not r_ok:
+                SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
+            SUP._emit_status()
         merged = _merge_probes(results, keep_services_on_quick=not full_services)
         return {"ok": True, "results": merged, "relay_probe": relay_probe, "via": "probe_service"}
-    return {
-        "ok": False,
-        "results": {},
-        "via": "probe_service",
-        "error": resp.get("error") or "Ошибка службы замеров",
-    }
 
 
 def _trigger_auto_probe(node_id: str) -> None:
@@ -612,6 +619,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 400, {"ok": False, "error": f"{(target.get('protocol') or 'протокол').upper()} не поддерживается Xray — только sing-box"})
                 if eng == "sing-box" and not target.get("supports_singbox", True):
                     return send_json(self, 400, {"ok": False, "error": "Эта нода требует Xray (постквантовый REALITY)"})
+                SUP._cancel_scan()
                 target["engine"] = eng
                 STORE.save_nodes(nodes)
                 SUP.sb_tag_map = {}
@@ -627,6 +635,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 target = next((n for n in nodes if n["id"] == nid), None)
                 if not target:
                     return send_json(self, 404, {"ok": False, "error": "Нода не найдена"})
+                SUP._cancel_scan()
                 target["role"] = role
                 STORE.save_nodes(nodes)
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
@@ -878,7 +887,17 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))
                     if not reloaded:
-                        if "routing_profile" not in body and "ru_relay" not in body:
+                        requested = STORE.get_settings()
+                        if requested["routing_profile"] == "ru_relay" and (
+                            prev_settings["routing_profile"] != "ru_relay"
+                            or requested["ru_relay"] != prev_settings["ru_relay"]
+                        ):
+                            # Validation can fail before the old process has stopped.
+                            SUP.stop()
+                            SUP._chain_error = res.get("error") or "Ошибка запуска RU Relay"
+                            SUP._relay_status = "error"
+                            SUP._emit_status()
+                        else:
                             SUP.save_settings({k: prev_settings[k] for k in core_keys if k in prev_settings})
                         return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить настройки ядра"})
             if int(body.get("sub_refresh_hours") or 0) > 0:
