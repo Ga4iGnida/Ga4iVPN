@@ -6,8 +6,7 @@
 Подключайте свои серверы, сравнивайте задержку и собирайте маршруты через два узла.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest"><strong>⬇ Скачать для Windows x64 · ZIP, 116 МБ</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest"><strong>⬇ Скачать для Windows x64 · ZIP</strong></a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">Все релизы</a>
 </p>
 

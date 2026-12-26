@@ -6,8 +6,7 @@
 Bring your own servers, compare latency and connect through one or two hops.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest"><strong>⬇ Download for Windows x64 · ZIP, 116 MiB</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest"><strong>⬇ Download for Windows x64 · ZIP</strong></a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">All releases</a>
 </p>
 
