@@ -1,4 +1,4 @@
-# Ga4iVPN ♂ Dungeon Arcade · 2.4.0
+# Ga4iVPN ♂ Dungeon Arcade · 2.4.1
 
 Специализированный Windows x64 VPN-клиент для **ваших собственных подписок и серверов** с акцентом на качество соединения, автоматический подбор и восстановление туннеля. Работает на нативном рендерере **Skathi 0.15** (без WebView2) поверх ядер **sing-box 1.14.11** и **Xray 26.12.22**.
 
@@ -23,7 +23,7 @@
 
 ## Установка и запуск
 
-1. Скачайте `Ga4iVPN-2.4.0-win-x64.zip` из [GitHub Releases](https://github.com/Ga4iGnida/Ga4iVPN/releases) и сверьте контрольную сумму `.sha256` **до запуска**.
+1. Скачайте `Ga4iVPN-2.4.1-win-x64.zip` из [GitHub Releases](https://github.com/Ga4iGnida/Ga4iVPN/releases) и сверьте контрольную сумму `.sha256` **до запуска**.
 2. **Рекомендуемый способ (разделение кода и данных)**: распакуйте архив и от администратора выполните:
    ```powershell
    powershell -ExecutionPolicy Bypass -File packaging\install.ps1

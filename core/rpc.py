@@ -124,8 +124,8 @@ def read_json_body(handler: BaseHTTPRequestHandler, max_bytes: int = MAX_JSON_BO
 def sanitize_node(n: dict[str, Any], probe: dict[str, Any] | None = None) -> dict[str, Any]:
     """Strip credentials before sending node metadata over API/UI."""
     return {
-        "id": n["id"],
-        "name": n["name"],
+        "id": n.get("id", ""),
+        "name": n.get("name") or n.get("id", "Без имени"),
         "group": n.get("group", "Imported"),
         "protocol": n.get("protocol", ""),
         "transport": n.get("transport", ""),

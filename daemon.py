@@ -15,6 +15,7 @@ import statistics
 import sys
 import threading
 import time
+import traceback
 import zipfile
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -449,6 +450,14 @@ class DaemonHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except Exception as exc:
+            traceback.print_exc()
+            SUP._log(f"HTTP GET error on {self.path}: {exc}")
+            send_json(self, 500, {"ok": False, "error": f"Внутренняя ошибка службы: {exc}"})
+
+    def _handle_get(self) -> None:
         if not host_ok(self.headers.get("Host"), self.server.server_port):
             return send_json(self, 403, {"ok": False, "error": "forbidden host"})
         path = urlparse(self.path).path
@@ -501,6 +510,14 @@ class DaemonHandler(BaseHTTPRequestHandler):
         send_json(self, 404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except Exception as exc:
+            traceback.print_exc()
+            SUP._log(f"HTTP POST error on {self.path}: {exc}")
+            send_json(self, 500, {"ok": False, "error": f"Внутренняя ошибка службы: {exc}"})
+
+    def _handle_post(self) -> None:
         if not host_ok(self.headers.get("Host"), self.server.server_port):
             return send_json(self, 403, {"ok": False, "error": "forbidden host"})
         path = urlparse(self.path).path
@@ -548,7 +565,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 if not target:
                     return send_json(self, 404, {"ok": False, "error": "Нода не найдена"})
                 if eng == "xray" and not target.get("outbound_xr"):
-                    return send_json(self, 400, {"ok": False, "error": f"{target['protocol'].upper()} не поддерживается Xray — только sing-box"})
+                    return send_json(self, 400, {"ok": False, "error": f"{(target.get('protocol') or 'протокол').upper()} не поддерживается Xray — только sing-box"})
                 if eng == "sing-box" and not target.get("supports_singbox", True):
                     return send_json(self, 400, {"ok": False, "error": "Эта нода требует Xray (постквантовый REALITY)"})
                 target["engine"] = eng

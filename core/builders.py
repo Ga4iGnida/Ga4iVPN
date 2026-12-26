@@ -158,7 +158,7 @@ def build_singbox_config(
     dpi = settings.get("dpi") or {}
     dpi_on = bool(tun_mode and dpi.get("enabled"))
     for n in sb_nodes:
-        tag = _safe_tag(n["name"], used_tags)
+        tag = _safe_tag(n.get("name") or n.get("id") or "node", used_tags)
         ob = json.loads(json.dumps(n["outbound_sb"]))
         for forbidden in ("detour", "bind_interface", "routing_mark", "inet4_bind_address", "inet6_bind_address"):
             ob.pop(forbidden, None)

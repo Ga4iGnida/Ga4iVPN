@@ -143,18 +143,18 @@ class Supervisor:
                 node = next((n for n in nodes if n["id"] == sel), None)
             if not node and not running and nodes:
                 node = nodes[0]
-            node_id = node["id"] if node else (self.active_node_id if running else None)
-            node_name = node["name"] if node else ("Удалённый сервер" if running else "Нет нод")
+            node_id = node.get("id") if node else (self.active_node_id if running else None)
+            node_name = (node.get("name") or node_id or "Без имени") if node else ("Удалённый сервер" if running else "Нет нод")
             active_probe = dict(self.last_probe_map.get(node_id, {})) if node_id else {}
             auto = self.store.get_settings().get("auto_switch") or {}
             return {
                 "connected": running,
                 "connected_since": self._connected_since_wall if running else 0,
-                "engine": self.active_engine if running else (node["engine"] if node else None),
+                "engine": self.active_engine if running else (node.get("engine") if node else None),
                 "node_id": node_id,
                 "node_name": node_name,
-                "node_group": node["group"] if node else "",
-                "node_protocol": node["protocol"] if node else "",
+                "node_group": (node.get("group") or "Imported") if node else "",
+                "node_protocol": (node.get("protocol") or "") if node else "",
                 "status_msg": self.last_status_msg,
                 "is_admin": is_admin(),
                 "active_probe": active_probe,
