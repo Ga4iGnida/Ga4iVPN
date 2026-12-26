@@ -191,43 +191,15 @@ class Guard:
 
 def pin_server(cfg, engine, relay, cache):
     """Resolve just the first hop before locking. Keep TLS identity and WS host."""
-    import socket
+    from .builders import pin_first_hop
 
     out = {o["tag"]: o for o in cfg["outbounds"]}
     sb = engine == "sing-box"
     tag = "ru-relay" if relay else (out["Imported"]["default"] if sb else "proxy")
     ob = out[tag]
-    data = ob if sb else ob["settings"]
-    key = "server" if sb else "address"
-    host = data[key].strip("[]")
-    port = int(data["server_port" if sb else "port"])
-    if port in (53, 853) or not 1 <= port <= 65535:
+    ip, port = pin_first_hop(ob, sb, cache)
+    if port in (53, 853):
         raise ValueError("Kill Switch: выберите сервер с другим портом")
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        if host not in cache:
-            answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            ips = [ipaddress.ip_address(a[4][0]) for a in answers]
-            cache[host] = min(ips, key=lambda a: a.version)
-        ip = cache[host]
-        if sb:
-            if ob.get("tls", {}).get("enabled") and not ob["tls"].get("server_name"):
-                ob["tls"]["server_name"] = host
-            tr = ob.get("transport", {})
-            if tr.get("type") == "ws":
-                tr.setdefault("headers", {}).setdefault("Host", host)
-        else:
-            stream = ob.get("streamSettings", {})
-            if stream.get("security") == "tls":
-                stream.setdefault("tlsSettings", {}).setdefault("serverName", host)
-            if stream.get("network") == "ws":
-                ws = stream.setdefault("wsSettings", {})
-                if not ws.get("headers", {}).get("Host"):
-                    ws.setdefault("host", host)
-    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
-        raise ValueError("Kill Switch: недопустимый адрес первого узла")
-    data[key] = str(ip)
     if not sb:
         # A pinned first hop needs no localhost resolver.
         cfg["dns"] = {"tag": "dns-internal", "servers": ["https://1.1.1.1/dns-query"]}

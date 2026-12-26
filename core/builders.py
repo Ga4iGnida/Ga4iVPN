@@ -23,6 +23,44 @@ ROUTE_EXCLUDE_PRIVATE = [
 COUNTRY_MAP = {c["code"]: c for c in COUNTRY_PRESETS}
 
 
+def pin_first_hop(ob, sb, cache):
+    """Only call for the physical first hop. Never resolve a chained Exit locally."""
+    import socket
+
+    data = ob if sb else ob["settings"]
+    key = "server" if sb else "address"
+    host = data[key].strip("[]")
+    port = int(data["server_port" if sb else "port"])
+    if not 1 <= port <= 65535:
+        raise ValueError("Неверный порт")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host not in cache:
+            answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = [ipaddress.ip_address(a[4][0]) for a in answers]
+            cache[host] = min(ips, key=lambda a: a.version)
+        ip = cache[host]
+        if sb:
+            if ob.get("tls", {}).get("enabled") and not ob["tls"].get("server_name"):
+                ob["tls"]["server_name"] = host
+            tr = ob.get("transport", {})
+            if tr.get("type") == "ws":
+                tr.setdefault("headers", {}).setdefault("Host", host)
+        else:
+            stream = ob.get("streamSettings", {})
+            if stream.get("security") == "tls":
+                stream.setdefault("tlsSettings", {}).setdefault("serverName", host)
+            if stream.get("network") == "ws":
+                ws = stream.setdefault("wsSettings", {})
+                if not ws.get("headers", {}).get("Host"):
+                    ws.setdefault("host", host)
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        raise ValueError("Недопустимый адрес первого узла")
+    data[key] = str(ip)
+    return str(ip), port
+
+
 def relay_engine(relay: dict[str, Any] | None, exit_node: dict[str, Any]) -> str | None:
     """Use one engine decision for selection, probes and connection."""
     if not relay or not relay.get("id") or not exit_node.get("id") or relay["id"] == exit_node["id"]:

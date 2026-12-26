@@ -13,7 +13,7 @@ from typing import Any
 
 import requests
 
-from .builders import relay_engine, normalize_xray_outbound, write_runtime_json
+from .builders import pin_first_hop, relay_engine, normalize_xray_outbound, write_runtime_json
 from .platform import (
     CREATION_NO_WINDOW,
     assign_pid_to_job,
@@ -548,6 +548,18 @@ def _probe_sb_batch(
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
     cfg, port_map, relay_port = _build_temp_sb_probe(sb_nodes, phys, relay_node=relay_node)
+    # Windows system DNS can work even when a bound local DNS detour times out.
+    # Never bootstrap chained exits on the physical network.
+    first_hops = [o for o in cfg["outbounds"] if o.get("server") and not o.get("detour")]
+
+    def resolve(ob):
+        try:
+            pin_first_hop(ob, True, {})
+        except (ValueError, KeyError, OSError):
+            pass  # Leave DNS to the core if the system resolver is unavailable.
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(resolve, first_hops))
     cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{uuid.uuid4().hex[:8]}.json", cfg)
     proc = None
     try:
