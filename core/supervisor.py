@@ -537,10 +537,15 @@ class Supervisor:
             self.active_engine = None
             self.sb_tag_map = {}
             self.last_status_msg = "RESTING IN LOCKER ROOM"
-            self._save_state(connected=False, node_id=self.active_node_id, engine=None)
-            if not silent:
-                self._log("Stopped active core.")
-                self._emit_status()
+            try:
+                self._save_state(connected=False, node_id=self.active_node_id, engine=None)
+            except OSError:
+                if not silent:
+                    raise
+            if silent:
+                return {"ok": True}
+            self._log("Stopped active core.")
+            self._emit_status()
             return {"ok": True, "status": self.get_status()}
 
     def reload_active(self) -> dict[str, Any]:

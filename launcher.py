@@ -98,7 +98,10 @@ def start_services():
     if health(17777, "ga4ivpn-daemon"):
         boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
         if not boot.get("ok"):
-            raise RuntimeError("Демон занят другой копией Ga4iVPN. Завершите её службы и повторите запуск.")
+            err = str(boot.get("error") or "")
+            if err == "unauthorized":
+                raise RuntimeError("Демон занят другой копией Ga4iVPN. Закройте её через трей («Выход») и повторите запуск.")
+            raise RuntimeError(f"Запущенная служба VPN вернула ошибку ({err or 'нет ответа'}). Завершите её и повторите запуск.")
         if boot.get("is_admin") is False and (boot.get("status") or {}).get("connected") is False:
             if api_request(DAEMON_URL, "POST", "/api/shutdown", timeout=3).get("ok"):
                 for _ in range(40):

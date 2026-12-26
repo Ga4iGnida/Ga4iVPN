@@ -871,9 +871,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, code, payload)
 
         if path == "/api/shutdown":
-            SUP.shutdown()
-            api_request(PROBE_URL, "POST", "/shutdown", {}, timeout=1)
-            threading.Thread(target=lambda: (time.sleep(0.2), self.server.shutdown()), daemon=True).start()
+            try:
+                SUP.shutdown()
+            finally:
+                api_request(PROBE_URL, "POST", "/shutdown", {}, timeout=1)
+                threading.Thread(target=lambda: (time.sleep(0.2), self.server.shutdown()), daemon=True).start()
             return send_json(self, 200, {"ok": True})
 
         send_json(self, 404, {"ok": False, "error": "not found"})
