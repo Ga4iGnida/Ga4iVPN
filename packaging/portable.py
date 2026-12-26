@@ -63,7 +63,7 @@ def assemble(root):
     for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md", "README.en.md", "LICENSE",
                  "docs/images/arcade.png", "docs/images/compact.png", "docs/images/relay.png",
                  "docs/images/dungeon.svg", "docs/images/route.svg",
-                 "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
+                 "core/__init__.py", "core/builders.py", "core/migrate.py", "core/netprobe.py", "core/parsers.py",
                  "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
                  "core/updates.py", "core/wfp.py", "restore-internet.bat", "skathi/sk.config.json",
                  "packaging/portable.lock.json", "packaging/install.ps1", "packaging/uninstall.ps1", "web/voices/sources.json",
