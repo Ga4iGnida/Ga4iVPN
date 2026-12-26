@@ -41,6 +41,9 @@ jobs:
       - name: Run Python unit tests
         run: python -m unittest discover -s tests -v
 
+      - name: Verify Windows WFP on isolated test destinations
+        run: python -m unittest discover -s tests -p wfp_windows.py -v
+
       - name: Verify RU Relay config invariants
         run: |
           python -c "
