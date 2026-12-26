@@ -703,30 +703,40 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/group/refresh":
             gname = str(body.get("name") or "").strip()
-            subs = STORE.get_subs()
-            target = next((s for s in subs if s.get("name") == gname), None)
-            if not target:
+            targets = [s for s in STORE.get_subs() if s.get("name") == gname]
+            if not targets:
                 return send_json(self, 400, {"ok": False, "error": "У этой группы нет привязанной URL-подписки"})
-            target_url = target["url"]
-            try:
-                _, parsed = fetch_subscription(target_url, group=gname)
-            except Exception as exc:
-                return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {exc}"})
+            fetched: list[tuple[str, list[dict[str, Any]]]] = []
+            errors: list[str] = []
+            for s in targets:
+                try:
+                    _, parsed = fetch_subscription(s["url"], group=gname)
+                    fetched.append((s["url"], parsed))
+                except Exception as exc:
+                    errors.append(str(exc))
+            if not fetched:
+                return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {'; '.join(errors)}"})
             with SUP.lock:
                 nodes = STORE.get_nodes()
                 subs = STORE.get_subs()
-                cur_sub = next((s for s in subs if s.get("url") == target_url), None)
-                if not cur_sub:
-                    return send_json(self, 404, {"ok": False, "error": "Подписка удалена во время обновления"})
-                try:
-                    added = sync_nodes(nodes, cur_sub, parsed)
-                except Exception as exc:
-                    return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {exc}"})
+                added = 0
+                succeeded = 0
+                for target_url, parsed in fetched:
+                    cur_sub = next((s for s in subs if s.get("url") == target_url), None)
+                    if not cur_sub:
+                        continue
+                    try:
+                        added += sync_nodes(nodes, cur_sub, parsed)
+                        succeeded += 1
+                    except Exception as exc:
+                        errors.append(str(exc))
+                if not succeeded:
+                    return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {'; '.join(errors) or 'подписка удалена'}"})
                 STORE.save_nodes(nodes)
                 STORE.save_subs(subs)
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(nodes)
-                return send_json(self, 200, {"ok": True, "added": added, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
+                return send_json(self, 200, {"ok": True, "added": added, "errors": errors, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
 
         if path == "/api/probe":
             node_ids = body.get("node_ids")
@@ -768,8 +778,6 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         subs = STORE.get_subs()
                         target = next((s for s in subs if s["url"] == raw_text), None)
                         if target is None:
-                            if any(s["name"] == group_label for s in subs):
-                                return send_json(self, 400, {"ok": False, "error": "Выбери другое имя группы для этой подписки"})
                             target = {"url": raw_text, "name": group_label}
                             subs.append(target)
                         nodes = STORE.get_nodes()
