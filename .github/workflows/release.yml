@@ -51,13 +51,16 @@ jobs:
             fi
             range="HEAD"
             [[ "$last_tag" != "v0.0.0" ]] && range="$last_tag..HEAD"
+            re_major='^[a-z]+(\([^)]+\))?!:'
+            re_minor='^feat(\([^)]+\))?:'
+            re_patch='^(fix|perf)(\([^)]+\))?:'
             while IFS= read -r subj; do
               [[ -z "$subj" ]] && continue
-              if [[ "$subj" =~ ^[a-z]+(\([^)]+\))?!: ]]; then
+              if [[ "$subj" =~ $re_major ]]; then
                 bump="major"
-              elif [[ "$subj" =~ ^feat(\([^)]+\))?: ]] && [[ "$bump" != "major" ]]; then
+              elif [[ "$subj" =~ $re_minor ]] && [[ "$bump" != "major" ]]; then
                 bump="minor"
-              elif [[ "$subj" =~ ^(fix|perf)(\([^)]+\))?: ]] && [[ -z "$bump" ]]; then
+              elif [[ "$subj" =~ $re_patch ]] && [[ -z "$bump" ]]; then
                 bump="patch"
               fi
             done < <(git log "$range" --format=%s)
