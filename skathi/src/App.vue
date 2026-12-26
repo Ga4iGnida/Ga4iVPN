@@ -189,7 +189,12 @@ const host = {
   is_window_hidden: () => windowHidden,
   export_diagnostics: () => daemonCall("POST", "/api/diagnostics", {}, 15000),
   check_update: (force = false) => daemonCall("GET", force ? "/api/update?force=1" : "/api/update", undefined, 12000),
-  download_update: () => daemonCall("POST", "/api/update/download", {}, 600000),
+  download_update: () => daemonCall("POST", "/api/update/download", {}, 10000),
+  get_update_progress: () => daemonCall("GET", "/api/update/progress", undefined, 4000),
+  apply_update: () => daemonCall("POST", "/api/update/apply", {}, 30000),
+  detect_clients: () => daemonCall("GET", "/api/import/clients", undefined, 5000),
+  import_client: (payload: Record<string, unknown>) => daemonCall("POST", "/api/import/client", payload, 45000),
+  quit_for_update: () => { app.quit(); },
   async get_logs() {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];
@@ -198,7 +203,7 @@ const host = {
     try {
       const [handle] = await showOpenFilePicker({
         multiple: false,
-        types: [{description:"JSON (*.json)", accept:{"application/json":[".json"]}}],
+        types: [{description:"Config (*.json, *.yaml, *.yml)", accept:{"application/json":[".json"], "text/yaml":[".yaml", ".yml"]}}],
       });
       if (handle) {
         const text = await (await handle.getFile()).text();

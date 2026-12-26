@@ -82,6 +82,15 @@
           </div>
           <div id="subsList" class="subs-list"></div>
         </div>
+        <div class="card">
+          <h3>Импорт из другого клиента</h3>
+          <p class="hint">Перенос подписок, серверов и прямых правил Split-TUN из <b>Hiddify</b>, <b>v2rayN</b> или <b>Clash / Mihomo</b>. Существующие правила сохраняются.</p>
+          <div id="detectedClients" class="row"></div>
+          <div class="row">
+            <button class="btn" id="importClientFileBtn">Выбрать файл (JSON / YAML)</button>
+            <button class="btn" id="detectClientsBtn">Найти установленные</button>
+          </div>
+        </div>
       </section>
 
       <!-- TAB: SPLIT-TUN -->
@@ -288,13 +297,17 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="updateCard">
           <h3>Микросервисы и ядра</h3>
           <div class="kv"><span>версия:</span><code id="appVersion">—</code></div>
           <div class="kv"><span>обновления:</span><code id="updateStatus">Не проверялось</code></div>
+          <div id="updateProgress" class="hidden">
+            <div class="probe-progress-top"><span id="updateProgressText">Подготовка…</span><span id="updateProgressPct">0%</span></div>
+            <div class="probe-track"><div id="updateProgressBar" class="update-fill"></div></div>
+          </div>
           <div class="row">
             <button class="btn" id="checkUpdateBtn">Проверить обновления</button>
-            <button class="btn btn-gold hidden" id="downloadUpdateBtn">Скачать и проверить SHA-256</button>
+            <button class="btn btn-gold hidden" id="downloadUpdateBtn">Обновить и перезапустить</button>
             <button class="btn hidden" id="copyUpdateUrlBtn">Скопировать ссылку</button>
           </div>
           <div class="kv"><span>daemon API:</span><code>http://127.0.0.1:17777</code></div>
@@ -524,6 +537,8 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .switch input{accent-color:var(--blue);width:18px;height:18px}
 .sub-item,.kv{overflow-wrap:anywhere;display:flex;gap:10px;justify-content:space-between}
 .kv code,.hint code{user-select:text;color:#ebc797}
+.kv code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:75%;text-align:right}
+.update-fill{height:100%;width:0%;background:var(--blue);transition:width .15s linear}
 .logs-box{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Consolas,monospace;max-height:33vh;overflow:auto}
 .toast,.probe-progress,.ctx-menu,.modal-box{background:#303337;border:1px solid #696e73;box-shadow:0 12px 45px #0009;border-radius:3px}
 .toast,.probe-progress{position:fixed;bottom:calc(13vh + 8px);left:50%;transform:translateX(-50%);z-index:20;padding:14px 18px;max-width:65vw;overflow-wrap:anywhere;user-select:text}

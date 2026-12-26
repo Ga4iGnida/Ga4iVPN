@@ -1519,16 +1519,108 @@ async function init() {
   });
 
   if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
-    toast("Скачиваю обновление и проверяю SHA-256…");
-    const res = await host.download_update();
-    if (!res.ok) return toast(res.error || "Ошибка загрузки обновления", true);
-    if ($("updateStatus")) $("updateStatus").textContent = `Проверено (SHA-256 OK): ${res.path}`;
-    try { await copyText(res.path); } catch {}
-    toast(`Обновление ${res.version} скачано и проверено (SHA-256 OK)`, false, {
-      label: "Открыть папку",
-      onClick: () => void host.open_path?.(res.path),
-    });
+    const barWrap = $("updateProgress");
+    const bar = $("updateProgressBar");
+    const txt = $("updateProgressText");
+    const pctEl = $("updateProgressPct");
+    const stEl = $("updateStatus");
+    const show = (label, pct) => {
+      barWrap?.classList.remove("hidden");
+      if (txt) txt.textContent = label;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (bar) bar.style.width = `${pct}%`;
+    };
+    const fmtMb = b => (b / 1048576).toFixed(1);
+    const cur = (await host.get_update_progress())?.progress || {};
+    if (cur.state !== "ready") {
+      show("Подготовка…", 0);
+      const start = await host.download_update();
+      if (!start?.ok && !start?.progress) {
+        barWrap?.classList.add("hidden");
+        return toast(start?.error || "Ошибка загрузки обновления", true);
+      }
+      while (true) {
+        await new Promise(r => setTimeout(r, 300));
+        const resp = await host.get_update_progress();
+        const p = resp?.progress || {};
+        if (p.state === "checking") {
+          show("Проверка релиза…", 0);
+        } else if (p.state === "downloading") {
+          const pct = p.total > 0 ? Math.min(99, Math.round((p.downloaded / p.total) * 100)) : 0;
+          const label = p.total > 0
+            ? `Скачивание: ${fmtMb(p.downloaded)} / ${fmtMb(p.total)} МБ`
+            : `Скачивание: ${fmtMb(p.downloaded)} МБ`;
+          show(label, pct);
+          if (stEl) stEl.textContent = label;
+        } else if (p.state === "verifying") {
+          show("Проверка SHA-256…", 100);
+          if (stEl) stEl.textContent = "Проверка SHA-256…";
+        } else if (p.state === "ready") {
+          show("Готово к установке", 100);
+          if (stEl) {
+            stEl.textContent = `Проверено (SHA-256 OK) · ${p.version || ""}`;
+            stEl.title = p.path || "";
+          }
+          break;
+        } else if (p.state === "error") {
+          barWrap?.classList.add("hidden");
+          if (stEl) stEl.textContent = p.error || "Ошибка обновления";
+          return toast(p.error || "Ошибка загрузки обновления", true);
+        }
+      }
+    }
+    show("Установка и перезапуск…", 100);
+    if (stEl) stEl.textContent = "Установка и перезапуск…";
+    const applied = await host.apply_update();
+    if (!applied?.ok) {
+      barWrap?.classList.add("hidden");
+      if (stEl) stEl.textContent = applied?.error || "Ошибка установки";
+      return toast(applied?.error || "Не удалось установить обновление", true);
+    }
+    toast("Устанавливаю обновление и перезапускаюсь…");
+    setTimeout(() => host.quit_for_update?.(), 250);
   });
+
+  const applyClientImport = (res) => {
+    if (!res?.ok) return toast(res?.error || "Ошибка импорта", true);
+    STATE.nodes = res.nodes;
+    STATE.subs = res.subs;
+    if (res.split_tun) STATE.split_tun = res.split_tun;
+    if (res.status) STATE.status = res.status;
+    renderNodes();
+    renderSubs();
+    renderSplitTun();
+    const parts = [];
+    if (res.subs_added) parts.push(`подписок +${res.subs_added}`);
+    if (res.nodes_added) parts.push(`серверов +${res.nodes_added}`);
+    if (res.rules_added) parts.push(`правил Split-TUN +${res.rules_added}`);
+    const errNote = res.errors?.length ? ` (ошибок: ${res.errors.length})` : "";
+    toast(`${res.group}: ${parts.length ? parts.join(", ") : "новых данных нет"}${errNote}`, !!res.errors?.length && !parts.length);
+  };
+  const refreshDetectedClients = async () => {
+    const box = $("detectedClients");
+    if (!box) return;
+    try {
+      const res = await host.detect_clients();
+      const list = res?.clients || [];
+      if (!list.length) {
+        box.replaceChildren(element("span", "hint", "Локальные конфиги не найдены — выберите файл ниже."));
+        return;
+      }
+      box.replaceChildren(...list.map(c => {
+        const b = element("button", "btn btn-gold", `Импорт из ${c.name}`, {title: c.path});
+        b.onclick = () => withBusy(b, async () => applyClientImport(await host.import_client({client: c.id})));
+        return b;
+      }));
+    } catch {}
+  };
+  if ($("detectClientsBtn")) $("detectClientsBtn").onclick = refreshDetectedClients;
+  if ($("importClientFileBtn")) $("importClientFileBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const picked = await host.pick_json_file();
+    if (!picked.ok || !picked.text) return;
+    applyClientImport(await host.import_client({text: picked.text}));
+  });
+  void refreshDetectedClients();
 
   document.getElementById("saveAutoBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const clamp = (val, lo, hi, fallback) => {
@@ -1568,12 +1660,8 @@ async function init() {
   if ($("checkUpdateBtn")) $("checkUpdateBtn").onclick = () => checkUpdate(false);
   if ($("updateBadge")) $("updateBadge").onclick = async () => {
     if (lastUpdateUrl) {
-      try {
-        if (await copyText(lastUpdateUrl)) toast("Ссылка на обновление скопирована (проверьте SHA-256)");
-        else toast(lastUpdateUrl);
-      } catch {
-        toast(lastUpdateUrl);
-      }
+      switchPanel("auto");
+      $("updateCard")?.scrollIntoView({behavior: "smooth", block: "center"});
       return;
     }
     await checkUpdate(false);
