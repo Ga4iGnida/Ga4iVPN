@@ -404,18 +404,33 @@ function renderHero() {
   $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : (st.is_admin ?? STATE.is_admin) ? "TUN доступен" : "Нет прав для TUN";
   const selected = STATE.nodes.find(n => n.id === st.node_id) || (!online && STATE.nodes[0]);
   const name = $("activeNodeName");
-  name.textContent = empty ? "Добавить сервер" : selected?.name || st.node_name || "Выберите сервер";
-  name.title = name.textContent;
-  $("tip").textContent = pending || (online ? "Подключено  /  ПКМ • Действия" : "Enter • Подключить  /  ПКМ • Действия");
+  const isRelayMode = st.routing_profile === "ru_relay";
+  if (empty) {
+    name.textContent = "Добавить сервер";
+  } else if (isRelayMode) {
+    const rName = st.relay_node_name || "не выбран";
+    const eName = selected?.name || st.node_name || "выберите Exit";
+    name.textContent = `${rName} → ${eName}`;
+  } else {
+    name.textContent = selected?.name || st.node_name || "Выберите сервер";
+  }
+  name.title = isRelayMode && st.chain_error ? `${name.textContent} · ${st.chain_error}` : name.textContent;
+  $("tip").textContent = pending || (isRelayMode && st.chain_error
+    ? st.chain_error
+    : (online ? "Подключено  /  ПКМ • Действия" : "Enter • Подключить  /  ПКМ • Действия"));
+  const modeLabel = isRelayMode ? "RU RELAY" : (st.routing_profile === "ru_exit" ? "RU EXIT" : "TUN");
+  $("mode").textContent = !empty && (st.is_admin ?? STATE.is_admin) ? modeLabel : "";
   $("activeEngineBadge").textContent = empty ? "Ссылка или подписка" : (online ? st.engine : selected?.engine) || st.engine || "";
   $("activeProtoBadge").textContent = empty ? "" : (selected?.protocol || st.node_protocol || "").toUpperCase();
   const probe = selected && selected.id !== st.node_id ? selected.probe : st.active_probe;
   const ms = probe?.http204_ms ?? selected?.probe?.http204_ms;
+  const rMs = isRelayMode ? st.relay_probe?.http204_ms : null;
   const stab24 = probe?.stability?.success_rate_24h;
   const stab24n = probe?.stability?.samples_24h || 0;
   $("currentPing").textContent = typeof ms === "number"
     ? (typeof stab24 === "number" && stab24n >= 2 ? `${ms} мс · ${Math.round(stab24)}%` : `${ms} мс`)
     : "— мс";
+  if (typeof rMs === "number") $("currentPing").title = `Relay: ${rMs} мс · Цепочка: ${typeof ms === "number" ? ms + " мс" : "—"}`;
   const upEl = $("sessionUptime");
   if (upEl) upEl.textContent = online && st.connected_since ? formatDuration(st.connected_since) : "";
   const perfParts = [];
@@ -676,9 +691,13 @@ function showNodeMenu(id, x, y) {
   const node = STATE.nodes.find(n => n.id === id);
   if (!node) return;
   const engine = node.engine === "xray" ? "sing-box" : "xray";
+  const curRole = node.role || "auto";
+  const nextRole = curRole === "relay" ? "exit" : curRole === "exit" ? "auto" : "relay";
+  const roleNames = { auto: "Авто", relay: "RU Relay", exit: "Exit" };
   const menu = $("groupCtxMenu");
   menu.replaceChildren(element("div","ctx-title",node.name),
     element("button","ctx-item","Сменить ядро на " + engine,{id:"changeEngine",role:"menuitem"}),
+    element("button","ctx-item",`Роль: ${roleNames[curRole]} → ${roleNames[nextRole]}`,{id:"changeRole",role:"menuitem"}),
     element("button","ctx-item danger","Удалить сервер",{id:"removeNode",role:"menuitem"}));
   positionMenu(menu, x, y);
   $("changeEngine").onclick = async () => {
@@ -689,6 +708,14 @@ function showNodeMenu(id, x, y) {
     renderNodes();
     toast("Выбрано ядро " + engine);
   };
+  $("changeRole").onclick = async () => {
+    closeGroupMenu();
+    const res = await host.set_node_role(id, nextRole);
+    if (!res.ok) return toast(res.error || "Не удалось сменить роль", true);
+    STATE.nodes = res.nodes;
+    renderRoutingMode();
+    toast(`Роль «${node.name}»: ${roleNames[nextRole]}`);
+  };
   $("removeNode").onclick = async () => {
     closeGroupMenu();
     if (!(await confirmAction("Удалить сервер «" + node.name + "»?"))) return;
@@ -697,11 +724,47 @@ function showNodeMenu(id, x, y) {
     STATE.nodes = res.nodes;
     if (res.status) STATE.status = res.status;
     renderNodes();
+    renderRoutingMode();
     toast("Сервер удалён");
   };
 }
 
+function renderRoutingMode() {
+  const selProfile = $("routingProfile");
+  const fields = $("ruRelayFields");
+  const selRelay = $("relayNodeSelect");
+  const selSplit = $("relaySplitMode");
+  const mtuEl = $("relayChainMtu");
+  if (!selProfile || !fields || !selRelay) return;
+  const s = STATE.settings || {};
+  const profile = s.routing_profile || "ru_direct";
+  const rr = s.ru_relay || {};
+  selProfile.value = profile;
+  fields.classList.toggle("hidden", profile !== "ru_relay");
+  if (selSplit) selSplit.value = rr.split_mode || "full_tunnel";
+  if (mtuEl) mtuEl.value = String(rr.chain_mtu || 1400);
+  const candidates = (STATE.nodes || []).filter(n => n.supports_singbox !== false);
+  candidates.sort((a, b) => ((b.role === "relay") ? 1 : 0) - ((a.role === "relay") ? 1 : 0));
+  selRelay.replaceChildren(
+    element("option", "", "— выберите RU Relay —", { value: "" }),
+    ...candidates.map(n => element(
+      "option",
+      "",
+      `${n.role === "relay" ? "[Relay] " : ""}${n.name}`,
+      { value: n.id },
+    )),
+  );
+  selRelay.value = rr.relay_node_id || "";
+  const badge = $("routingBadge");
+  if (badge) {
+    badge.textContent = profile === "ru_relay"
+      ? (STATE.status?.chain_error || "Fail-closed · без прямого отката")
+      : (profile === "ru_exit" ? "Полный туннель (RU Exit)" : "RU Direct");
+  }
+}
+
 function renderSplitTun() {
+  renderRoutingMode();
   const st = STATE.split_tun || {};
   document.getElementById("stEnabled").checked = st.enabled !== false;
   document.getElementById("stMode").value = st.mode || "blacklist";
@@ -1287,6 +1350,33 @@ async function init() {
       syncBalancerMode(false);
     }
   };
+
+  if ($("routingProfile")) $("routingProfile").onchange = () => {
+    $("ruRelayFields")?.classList.toggle("hidden", $("routingProfile").value !== "ru_relay");
+  };
+
+  if ($("saveRoutingBtn")) $("saveRoutingBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const profile = $("routingProfile").value;
+    const relayId = $("relayNodeSelect").value || null;
+    if (profile === "ru_relay" && !relayId) {
+      return toast("В режиме RU Relay выберите промежуточный сервер", true);
+    }
+    const mtu = Math.min(9000, Math.max(1280, Math.round(Number($("relayChainMtu").value) || 1400)));
+    const res = await host.save_settings({
+      routing_profile: profile,
+      ru_relay: {
+        relay_node_id: relayId,
+        split_mode: $("relaySplitMode").value || "full_tunnel",
+        chain_mtu: mtu,
+      },
+    });
+    if (!res.ok) return toast(res.error || "Не удалось сохранить режим маршрутизации", true);
+    STATE.settings = res.settings;
+    if (res.status) STATE.status = res.status;
+    renderRoutingMode();
+    renderStatus();
+    toast(res.reloaded ? "Режим маршрутизации сохранён и применён" : "Режим маршрутизации сохранён");
+  });
 
   if ($("saveDpiBtn")) $("saveDpiBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const res = await host.save_settings({

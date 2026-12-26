@@ -135,6 +135,7 @@ def sanitize_node(n: dict[str, Any], probe: dict[str, Any] | None = None) -> dic
         "engine": n.get("engine", "sing-box"),
         "supports_xray": bool(n.get("supports_xray", False)),
         "supports_singbox": bool(n.get("supports_singbox", True)),
+        "role": n.get("role", "auto") if n.get("role") in ("auto", "relay", "exit") else "auto",
         "probe": probe or {},
     }
 

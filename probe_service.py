@@ -58,20 +58,40 @@ class ProbeHandler(BaseHTTPRequestHandler):
                 return send_json(self, 400, {"ok": False, "error": "node_ids должен быть списком строк"})
             full_services = bool(body.get("full_services", True))
             perf_check = bool(body.get("perf_check", False))
+            relay_node_id = body.get("relay_node_id")
+            if relay_node_id is not None and not isinstance(relay_node_id, str):
+                return send_json(self, 400, {"ok": False, "error": "relay_node_id должен быть строкой"})
             settings = STORE.get_settings()
-            nodes = STORE.get_nodes()
+            all_nodes = STORE.get_nodes()
+            relay_node = None
+            if relay_node_id:
+                relay_node = next((n for n in all_nodes if n["id"] == relay_node_id), None)
+                if not relay_node or not relay_node.get("supports_singbox", True) or not relay_node.get("outbound_sb"):
+                    return send_json(self, 400, {"ok": False, "error": "Выбранный RU Relay не найден или не поддерживается sing-box"})
+            nodes = all_nodes
             if node_ids:
                 want = set(node_ids)
-                nodes = [n for n in nodes if n["id"] in want]
-            if not nodes:
+                nodes = [n for n in all_nodes if n["id"] in want]
+            if not nodes and not relay_node:
                 return send_json(self, 200, {"ok": True, "results": {}})
             if not _PROBE_SEM.acquire(timeout=30):
                 return send_json(self, 429, {"ok": False, "error": "Служба замеров занята, повторите позже"})
+            relay_probe: dict[str, Any] = {}
             try:
-                results = probe_nodes(nodes, settings, full_services=full_services, perf_check=perf_check)
+                results = probe_nodes(
+                    nodes,
+                    settings,
+                    full_services=full_services,
+                    perf_check=perf_check,
+                    relay_node=relay_node,
+                    relay_result=relay_probe if relay_node else None,
+                )
             finally:
                 _PROBE_SEM.release()
-            return send_json(self, 200, {"ok": True, "results": results})
+            payload: dict[str, Any] = {"ok": True, "results": results}
+            if relay_node:
+                payload["relay_probe"] = relay_probe
+            return send_json(self, 200, payload)
 
         send_json(self, 404, {"ok": False, "error": "not found"})
 

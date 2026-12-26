@@ -906,17 +906,18 @@ def _verify_connected_peer(resp: requests.Response) -> None:
     """Reject DNS-rebinding connections whose actual peer IP landed in a blocked range."""
     sock = getattr(getattr(resp.raw, "_connection", None), "sock", None)
     if sock is None:
-        return
+        raise ValueError("Не удалось проверить IP-адрес сервера подписки")
     try:
         peer = sock.getpeername()
-        if peer and isinstance(peer[0], str):
-            ip = ipaddress.ip_address(peer[0].split("%", 1)[0])
-            if _is_blocked_ip(ip):
-                raise ValueError("Ответ получен с недопустимого IP-адреса (DNS rebinding)")
+        if not peer or not isinstance(peer[0], str):
+            raise ValueError("Не удалось определить IP-адрес сервера подписки")
+        ip = ipaddress.ip_address(peer[0].split("%", 1)[0])
+        if _is_blocked_ip(ip):
+            raise ValueError("Ответ получен с недопустимого IP-адреса (DNS rebinding)")
     except ValueError:
         raise
-    except OSError:
-        return
+    except OSError as exc:
+        raise ValueError("Ошибка проверки IP-адреса сервера подписки") from exc
 
 
 def fetch_subscription(url: str, group: str | None = None, timeout: int = 12) -> tuple[str, list[dict[str, Any]]]:

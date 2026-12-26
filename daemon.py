@@ -139,13 +139,30 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
 
 
 def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
-    """Prune orphaned probe history/stats and handle active node removal after subscription refresh.
+    """Prune orphaned probe history/stats and handle active node/relay removal after subscription refresh.
     Caller must hold SUP.lock.
     """
     valid_ids = {n["id"] for n in nodes}
     SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k in valid_ids}
     SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k in valid_ids}
     SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k in valid_ids}
+
+    settings = STORE.get_settings()
+    rr = dict(settings.get("ru_relay") or {})
+    relay_id = rr.get("relay_node_id")
+    relay_removed = bool(relay_id and relay_id not in valid_ids)
+    if relay_removed:
+        rr["relay_node_id"] = None
+        STORE.save_settings({"ru_relay": rr})
+        if settings.get("routing_profile") == "ru_relay" and SUP.is_running():
+            SUP._log("Selected RU Relay was removed by subscription refresh; stopping tunnel (fail-closed).")
+            SUP.stop()
+            SUP._chain_error = "Выбранный RU Relay удалён обновлением подписки"
+            SUP._relay_status = "error"
+            SUP._save_state(connected=False, node_id=SUP.active_node_id, engine=None)
+            SUP._emit_status()
+            return
+
     if SUP.active_node_id and SUP.active_node_id not in valid_ids:
         was_running = SUP.is_running()
         if was_running:
@@ -349,17 +366,42 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
     # Strict microservice boundary: never execute probes inside the elevated daemon.
     if not is_service_up(PROBE_URL, timeout=1.0):
         return {"ok": False, "results": {}, "via": "probe_service", "error": "Служба замеров недоступна (127.0.0.1:17778)"}
+    settings = STORE.get_settings()
+    profile = settings.get("routing_profile") or "ru_direct"
+    relay_id = (settings.get("ru_relay") or {}).get("relay_node_id") if profile == "ru_relay" else None
+    req_body: dict[str, Any] = {"node_ids": node_ids, "full_services": full_services, "perf_check": perf_check}
+    if relay_id:
+        req_body["relay_node_id"] = relay_id
     resp = api_request(
         PROBE_URL,
         "POST",
         "/probe",
-        {"node_ids": node_ids, "full_services": full_services, "perf_check": perf_check},
+        req_body,
         timeout=120.0,
     )
     if resp.get("ok"):
         results = resp.get("results") or {}
+        relay_probe = resp.get("relay_probe")
+        if relay_id and isinstance(relay_probe, dict):
+            with SUP.lock:
+                SUP.last_relay_probe = relay_probe
+                r_ok = bool(relay_probe.get("http204_ok"))
+                SUP._relay_status = "ok" if r_ok else "error"
+                active_res = results.get(SUP.active_node_id or "")
+                if active_res is not None:
+                    e_ok = bool(active_res.get("http204_ok"))
+                    SUP._exit_status = "ok" if e_ok else "error"
+                    if not r_ok:
+                        SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
+                    elif not e_ok:
+                        SUP._chain_error = f"Exit недоступен через Relay ({active_res.get('http204_reason') or 'ошибка'})"
+                    else:
+                        SUP._chain_error = ""
+                elif not r_ok:
+                    SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
+                SUP._emit_status()
         merged = _merge_probes(results, keep_services_on_quick=not full_services)
-        return {"ok": True, "results": merged, "via": "probe_service"}
+        return {"ok": True, "results": merged, "relay_probe": relay_probe, "via": "probe_service"}
     return {
         "ok": False,
         "results": {},
@@ -417,6 +459,8 @@ def _public_settings() -> dict[str, Any]:
         "auto_connect": bool(s.get("auto_connect", False)),
         "sub_refresh_hours": int(s.get("sub_refresh_hours", 0)),
         "dpi": s.get("dpi", {}),
+        "routing_profile": s.get("routing_profile", "ru_direct"),
+        "ru_relay": s.get("ru_relay", {}),
         "ping_timeout_sec": s.get("ping_timeout_sec", 5.0),
         "tun_mtu": int(s.get("tun_mtu", 1500)),
         "services": s.get("services", []),
@@ -573,22 +617,27 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 SUP.sb_tag_map = {}
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
 
+        if path == "/api/node/role":
+            nid = str(body.get("node_id") or "")
+            role = str(body.get("role") or "auto")
+            if role not in ("auto", "relay", "exit"):
+                return send_json(self, 400, {"ok": False, "error": "Неверная роль (auto, relay, exit)"})
+            with SUP.lock:
+                nodes = STORE.get_nodes()
+                target = next((n for n in nodes if n["id"] == nid), None)
+                if not target:
+                    return send_json(self, 404, {"ok": False, "error": "Нода не найдена"})
+                target["role"] = role
+                STORE.save_nodes(nodes)
+                return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
+
         if path == "/api/node/delete":
             nid = str(body.get("node_id") or "")
             with SUP.lock:
                 nodes = [n for n in STORE.get_nodes() if n["id"] != nid]
                 STORE.save_nodes(nodes)
-                SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k != nid}
-                SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k != nid}
-                SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k != nid}
+                _reconcile_after_sub_sync(nodes)
                 SUP.sb_tag_map = {}
-                if SUP.active_node_id == nid and SUP.is_running():
-                    SUP.stop()
-                elif SUP.active_node_id == nid:
-                    SUP.active_node_id = None
-                    SUP._save_state(connected=False, node_id=None, engine=None)
-                else:
-                    SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes(), "status": SUP.get_status()})
 
         if path == "/api/group/rename":
@@ -632,16 +681,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_nodes(kept)
                 subs = [s for s in STORE.get_subs() if s.get("name") != gname]
                 STORE.save_subs(subs)
-                SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k not in removed_ids}
-                SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k not in removed_ids}
-                SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k not in removed_ids}
                 SUP.sb_tag_map = {}
-                if SUP.active_node_id in removed_ids:
-                    SUP.stop()
-                    SUP.active_node_id = None
-                    SUP._save_state(connected=False, node_id=None, engine=None)
-                else:
-                    SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
+                _reconcile_after_sub_sync(kept)
                 return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
 
         if path == "/api/group/refresh":
@@ -832,15 +873,17 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     SUP.save_settings(body)
                 except ValueError as exc:
                     return send_json(self, 400, {"ok": False, "error": str(exc)})
-                if ("dpi" in body or "tun_mtu" in body) and SUP.is_running():
+                core_keys = ("dpi", "tun_mtu", "routing_profile", "ru_relay")
+                if any(k in body for k in core_keys) and SUP.is_running():
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))
                     if not reloaded:
-                        SUP.save_settings({k: prev_settings[k] for k in ("dpi", "tun_mtu") if k in prev_settings})
+                        if "routing_profile" not in body and "ru_relay" not in body:
+                            SUP.save_settings({k: prev_settings[k] for k in core_keys if k in prev_settings})
                         return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить настройки ядра"})
             if int(body.get("sub_refresh_hours") or 0) > 0:
                 SUP.start_background_balancer()
-            return send_json(self, 200, {"ok": True, "settings": _public_settings(), "reloaded": reloaded})
+            return send_json(self, 200, {"ok": True, "settings": _public_settings(), "reloaded": reloaded, "status": SUP.get_status()})
 
         if path == "/api/autostart":
             enabled = body.get("enabled")

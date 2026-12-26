@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .store import COUNTRY_PRESETS, RUNTIME_DIR
+from .store import COUNTRY_PRESETS, RUNTIME_DIR, default_split_tun
 
 ROUTE_EXCLUDE_PRIVATE = [
     "127.0.0.0/8",
@@ -83,10 +83,22 @@ def _collect_rule_sets(split: dict[str, Any], settings: dict[str, Any]) -> tuple
     return rs_defs, tags
 
 
+_SB_STRIP_KEYS = (
+    "detour",
+    "bind_interface",
+    "routing_mark",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "domain_resolver",
+    "domain_strategy",
+)
+
+
 def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: str) -> tuple[list[dict[str, Any]], str]:
     rules: list[dict[str, Any]] = [
         {"action": "sniff"},
         {"protocol": "dns", "action": "hijack-dns"},
+        {"ip_is_private": True, "outbound": "direct"},
     ]
     if not split.get("enabled", True):
         return rules, proxy_tag
@@ -115,24 +127,40 @@ def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: 
     return rules, final_outbound
 
 
-def _build_sb_dns(split: dict[str, Any], rs_tags: list[str]) -> dict[str, Any]:
+def _build_sb_dns(
+    split: dict[str, Any],
+    rs_tags: list[str],
+    *,
+    proxy_tag: str = "Imported",
+    routing_profile: str = "ru_direct",
+) -> dict[str, Any]:
+    local_tag = "bootstrap" if routing_profile == "ru_relay" else "local"
+    remote_tag = "dns-exit" if routing_profile == "ru_relay" else "remote"
     rules: list[dict[str, Any]] = []
     if split.get("enabled", True):
         mode = (split.get("mode") or "blacklist").lower()
-        target_dns = "local" if mode == "blacklist" else "remote"
+        target_dns = local_tag if mode == "blacklist" else remote_tag
         if split.get("proxy_override_domains"):
-            rules.append({"domain_suffix": split["proxy_override_domains"], "server": "remote"})
+            rules.append({"domain_suffix": split["proxy_override_domains"], "server": remote_tag})
         if split.get("domain_suffix"):
             rules.append({"domain_suffix": split["domain_suffix"], "server": target_dns})
         gs_tags = [t for t in rs_tags if t.startswith("geosite-")]
         if gs_tags:
             rules.append({"rule_set": gs_tags, "server": target_dns})
-    final_dns = "remote" if (not split.get("enabled", True) or (split.get("mode") or "blacklist").lower() == "blacklist") else "local"
-    return {
-        "servers": [
+    final_dns = remote_tag if (not split.get("enabled", True) or (split.get("mode") or "blacklist").lower() == "blacklist") else local_tag
+    if routing_profile == "ru_relay":
+        servers: list[dict[str, Any]] = [
+            {"type": "local", "tag": "bootstrap", "detour": "direct"},
+            {"type": "https", "tag": "dns-relay", "server": "1.1.1.1", "detour": "ru-relay"},
+            {"type": "https", "tag": "dns-exit", "server": "1.1.1.1", "detour": proxy_tag},
+        ]
+    else:
+        servers = [
             {"type": "local", "tag": "local"},
-            {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "Imported"},
-        ],
+            {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": proxy_tag},
+        ]
+    return {
+        "servers": servers,
         "rules": rules,
         "final": final_dns,
         "strategy": "prefer_ipv4",
@@ -148,29 +176,64 @@ def build_singbox_config(
     tun_mode: bool = True,
     use_remote_rulesets: bool = True,
     bind_interface: str | None = None,
+    routing_profile: str = "ru_direct",
+    relay_node: dict[str, Any] | None = None,
+    split_mode: str = "full_tunnel",
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Return (sing-box config dict, map node_id -> outbound tag)."""
-    used_tags: set[str] = {"direct", "block", "dns-out", "Imported", "tun-in", "mixed-in", "probe-socks"}
+    is_relay = routing_profile == "ru_relay"
+    selector_tag = "ChainExit" if is_relay else "Imported"
+    used_tags: set[str] = {"direct", "block", "dns-out", "Imported", "ChainExit", "ru-relay", "tun-in", "mixed-in", "probe-socks"}
     node_tag_map: dict[str, str] = {}
     proxy_outbounds: list[dict[str, Any]] = []
 
-    sb_nodes = [n for n in nodes if n.get("supports_singbox", True) and n.get("outbound_sb")]
     dpi = settings.get("dpi") or {}
     dpi_on = bool(tun_mode and dpi.get("enabled"))
+    relay_ob: dict[str, Any] | None = None
+    relay_id: str | None = None
+
+    if is_relay:
+        if not relay_node or not relay_node.get("supports_singbox", True) or not relay_node.get("outbound_sb"):
+            raise ValueError("RU Relay требует выбранного sing-box сервера в качестве промежуточного узла")
+        relay_id = str(relay_node.get("id") or "")
+        relay_ob = json.loads(json.dumps(relay_node["outbound_sb"]))
+        for forbidden in _SB_STRIP_KEYS:
+            relay_ob.pop(forbidden, None)
+        relay_ob["tag"] = "ru-relay"
+        relay_ob["domain_resolver"] = "bootstrap"
+        if bind_interface:
+            relay_ob["bind_interface"] = bind_interface
+        if dpi_on and isinstance(relay_ob.get("tls"), dict) and relay_ob["tls"].get("enabled"):
+            relay_ob["tls"]["fragment"] = True
+            relay_ob["tls"].setdefault("fragment_fallback_delay", "500ms")
+
+    sb_nodes = [
+        n for n in nodes
+        if n.get("supports_singbox", True) and n.get("outbound_sb") and (not is_relay or n.get("id") != relay_id)
+    ]
+    if is_relay and not sb_nodes:
+        raise ValueError("Нет доступных зарубежных Exit-серверов, совместимых с sing-box")
+
     for n in sb_nodes:
         tag = _safe_tag(n.get("name") or n.get("id") or "node", used_tags)
         ob = json.loads(json.dumps(n["outbound_sb"]))
-        for forbidden in ("detour", "bind_interface", "routing_mark", "inet4_bind_address", "inet6_bind_address"):
+        for forbidden in _SB_STRIP_KEYS:
             ob.pop(forbidden, None)
         ob["tag"] = tag
-        if bind_interface:
-            ob["bind_interface"] = bind_interface
-        if dpi_on and isinstance(ob.get("tls"), dict) and ob["tls"].get("enabled"):
-            ob["tls"]["fragment"] = True
-            ob["tls"].setdefault("fragment_fallback_delay", "500ms")
+        if is_relay:
+            ob["detour"] = "ru-relay"
+            ob["domain_resolver"] = "dns-relay"
+        else:
+            if bind_interface:
+                ob["bind_interface"] = bind_interface
+            if dpi_on and isinstance(ob.get("tls"), dict) and ob["tls"].get("enabled"):
+                ob["tls"]["fragment"] = True
+                ob["tls"].setdefault("fragment_fallback_delay", "500ms")
         proxy_outbounds.append(ob)
         node_tag_map[n["id"]] = tag
 
+    if is_relay and (not selected_node_id or selected_node_id not in node_tag_map):
+        raise ValueError("Выбранный Exit-сервер недоступен для цепочки RU Relay")
     default_tag = node_tag_map.get(selected_node_id or "") or (proxy_outbounds[0]["tag"] if proxy_outbounds else "direct")
     selector_list = [ob["tag"] for ob in proxy_outbounds] or ["direct"]
 
@@ -178,10 +241,16 @@ def build_singbox_config(
     if bind_interface:
         direct_ob["bind_interface"] = bind_interface
 
+    selector_ob: dict[str, Any] = {"type": "selector", "tag": selector_tag, "outbounds": selector_list, "default": default_tag}
+    if is_relay:
+        selector_ob["interrupt_exist_connections"] = True
+
     outbounds: list[dict[str, Any]] = [
-        {"type": "selector", "tag": "Imported", "outbounds": selector_list, "default": default_tag},
+        selector_ob,
+        *([relay_ob] if relay_ob is not None else []),
         *proxy_outbounds,
         direct_ob,
+        {"type": "block", "tag": "block"},
     ]
 
     inbounds: list[dict[str, Any]] = [
@@ -195,6 +264,7 @@ def build_singbox_config(
     if tun_mode:
         base_tun = settings.get("tun_interface", "ga4ivpn-tun")
         sb_tun = f"{base_tun}-sb" if not base_tun.endswith("-sb") else base_tun
+        raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
         inbounds.insert(
             0,
             {
@@ -202,7 +272,7 @@ def build_singbox_config(
                 "tag": "tun-in",
                 "interface_name": sb_tun,
                 "address": settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
-                "mtu": min(9000, max(1280, int(settings.get("tun_mtu", 1500)))),
+                "mtu": min(9000, max(1280, int(raw_mtu))),
                 "auto_route": True,
                 "strict_route": True,
                 "route_exclude_address": ROUTE_EXCLUDE_PRIVATE,
@@ -210,14 +280,26 @@ def build_singbox_config(
             },
         )
 
-    rs_defs, rs_tags = _collect_rule_sets(split, settings) if use_remote_rulesets else ([], [])
-    rules, final_ob = _build_sb_split_rules(split, rs_tags, "Imported")
+    if routing_profile == "ru_exit":
+        effective_split: dict[str, Any] = {"enabled": False}
+    elif is_relay:
+        if split_mode == "ru_direct_relay":
+            effective_split = default_split_tun()
+        elif split_mode == "custom_split":
+            effective_split = split
+        else:
+            effective_split = {"enabled": False}
+    else:
+        effective_split = split
+
+    rs_defs, rs_tags = _collect_rule_sets(effective_split, settings) if use_remote_rulesets else ([], [])
+    rules, final_ob = _build_sb_split_rules(effective_split, rs_tags, selector_tag)
 
     route: dict[str, Any] = {
         "rules": rules,
         "final": final_ob,
         "auto_detect_interface": True,
-        "default_domain_resolver": "local",
+        "default_domain_resolver": "dns-exit" if is_relay else "local",
     }
     if rs_defs:
         route["rule_set"] = rs_defs
@@ -237,7 +319,7 @@ def build_singbox_config(
 
     cfg: dict[str, Any] = {
         "log": {"level": "warn", "timestamp": True},
-        "dns": _build_sb_dns(split, rs_tags),
+        "dns": _build_sb_dns(effective_split, rs_tags, proxy_tag=selector_tag, routing_profile=routing_profile),
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route,
@@ -247,14 +329,16 @@ def build_singbox_config(
 
 
 def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
+    mode = (split.get("mode") or "blacklist").lower()
     rules: list[dict[str, Any]] = [
         {"type": "field", "inboundTag": ["tun-in"], "port": 53, "outboundTag": "dns-out"},
-        {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
     ]
+    if not split.get("enabled", True) or mode == "blacklist":
+        rules.append({"type": "field", "inboundTag": ["dns-internal"], "outboundTag": "proxy"})
+    rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"})
     if not split.get("enabled", True):
         return rules
 
-    mode = (split.get("mode") or "blacklist").lower()
     target = "direct" if mode == "blacklist" else "proxy"
 
     if split.get("proxy_override_domains"):
@@ -358,13 +442,19 @@ def build_xray_config(
     socks_port: int | None = None,
     bind_ip: str | None = None,
     bind_interface: str | None = None,
+    routing_profile: str = "ru_direct",
 ) -> dict[str, Any]:
     ob = normalize_xray_outbound(node["outbound_xr"])
     ob.pop("sendThrough", None)
     ob.pop("proxySettings", None)
+    raw_stream = ob.get("streamSettings")
+    if isinstance(raw_stream, dict) and isinstance(raw_stream.get("sockopt"), dict):
+        for forbidden in ("dialerProxy", "interface", "mark"):
+            raw_stream["sockopt"].pop(forbidden, None)
     ob["tag"] = "proxy"
     if bind_ip:
         ob["sendThrough"] = bind_ip
+    effective_split = {"enabled": False} if routing_profile == "ru_exit" else split
 
     direct_ob: dict[str, Any] = {
         "tag": "direct",
@@ -446,9 +536,10 @@ def build_xray_config(
         stream.setdefault("sockopt", {})["dialerProxy"] = "fragment"
         extra_outbounds.append(frag_ob)
 
+    dns_cfg = {**_build_xray_dns(effective_split), "tag": "dns-internal"} if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]}
     return {
         "log": {"loglevel": "warning"},
-        "dns": _build_xray_dns(split) if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]},
+        "dns": dns_cfg,
         "inbounds": inbounds,
         "outbounds": [
             ob,
@@ -459,7 +550,7 @@ def build_xray_config(
         ],
         "routing": {
             "domainStrategy": "IPIfNonMatch",
-            "rules": _build_xray_split_rules(split) if tun_mode else [],
+            "rules": _build_xray_split_rules(effective_split) if tun_mode else [],
         },
     }
 

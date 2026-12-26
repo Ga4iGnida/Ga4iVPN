@@ -132,6 +132,13 @@ def default_settings() -> dict[str, Any]:
             "length": "100-200",
             "interval": "10-20",
         },
+        "routing_profile": "ru_direct",
+        "ru_relay": {
+            "relay_node_id": None,
+            "exit_node_id": None,
+            "split_mode": "full_tunnel",
+            "chain_mtu": 1400,
+        },
         "services": DEFAULT_SERVICES,
         "srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set",
         "geoip_srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set",
@@ -370,6 +377,31 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                 else:
                     raise ValueError(f"Неизвестный ключ dpi.{dk}")
             cur["dpi"] = nxt_dpi
+        elif k == "routing_profile":
+            if v not in ("ru_direct", "ru_exit", "ru_relay"):
+                raise ValueError("routing_profile должен быть ru_direct, ru_exit или ru_relay")
+            cur[k] = v
+        elif k == "ru_relay":
+            if not isinstance(v, dict):
+                raise ValueError("ru_relay должен быть объектом")
+            nxt_rr = dict(cur.get("ru_relay") or default_settings()["ru_relay"])
+            for rk, rv in v.items():
+                if rk in ("relay_node_id", "exit_node_id"):
+                    if rv is None or rv == "":
+                        nxt_rr[rk] = None
+                    elif isinstance(rv, str):
+                        nxt_rr[rk] = rv.strip()[:128]
+                    else:
+                        raise ValueError(f"ru_relay.{rk} должен быть строкой или null")
+                elif rk == "split_mode":
+                    if rv not in ("full_tunnel", "ru_direct_relay", "custom_split"):
+                        raise ValueError("ru_relay.split_mode должен быть full_tunnel, ru_direct_relay или custom_split")
+                    nxt_rr[rk] = rv
+                elif rk == "chain_mtu":
+                    nxt_rr[rk] = _clamp_int(rv, 1280, 9000, "ru_relay.chain_mtu")
+                else:
+                    raise ValueError(f"Неизвестный ключ ru_relay.{rk}")
+            cur["ru_relay"] = nxt_rr
         elif k in ("srs_base_url", "geoip_srs_base_url"):
             cur[k] = _validate_https_url(v, k)
         elif k == "tun_interface":
@@ -422,6 +454,8 @@ class Store:
             merged["auto_switch"] = {**base["auto_switch"], **cur["auto_switch"]}
         if isinstance(cur.get("dpi"), dict):
             merged["dpi"] = {**base["dpi"], **cur["dpi"]}
+        if isinstance(cur.get("ru_relay"), dict):
+            merged["ru_relay"] = {**base["ru_relay"], **cur["ru_relay"]}
         if not cur.get("services"):
             merged["services"] = base["services"]
         return merged

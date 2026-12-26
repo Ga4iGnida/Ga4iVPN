@@ -55,6 +55,14 @@ class Supervisor:
         self._connected_since_mono = 0.0
         self._connected_since_wall = 0
         self._force_local_rulesets = False
+        self._active_profile = "ru_direct"
+        self._active_relay_id: str | None = None
+        self._active_split_mode = "full_tunnel"
+        self._active_selector_tag = "Imported"
+        self._relay_status = "idle"
+        self._exit_status = "idle"
+        self._chain_error = ""
+        self.last_relay_probe: dict[str, Any] = {}
         self._cleanup_orphan_core()
 
         # Background balancer / watchdog state
@@ -146,7 +154,13 @@ class Supervisor:
             node_id = node.get("id") if node else (self.active_node_id if running else None)
             node_name = (node.get("name") or node_id or "Без имени") if node else ("Удалённый сервер" if running else "Нет нод")
             active_probe = dict(self.last_probe_map.get(node_id, {})) if node_id else {}
-            auto = self.store.get_settings().get("auto_switch") or {}
+            settings = self.store.get_settings()
+            auto = settings.get("auto_switch") or {}
+            profile = self._active_profile if running else (settings.get("routing_profile") or "ru_direct")
+            rr = settings.get("ru_relay") or {}
+            relay_id = self._active_relay_id if running else rr.get("relay_node_id")
+            relay_node = next((n for n in nodes if n["id"] == relay_id), None) if relay_id else None
+            split_mode = self._active_split_mode if running else (rr.get("split_mode") or "full_tunnel")
             return {
                 "connected": running,
                 "connected_since": self._connected_since_wall if running else 0,
@@ -155,6 +169,14 @@ class Supervisor:
                 "node_name": node_name,
                 "node_group": (node.get("group") or "Imported") if node else "",
                 "node_protocol": (node.get("protocol") or "") if node else "",
+                "routing_profile": profile,
+                "split_mode": split_mode,
+                "relay_node_id": relay_id if profile == "ru_relay" else None,
+                "relay_node_name": (relay_node.get("name") or relay_id) if (profile == "ru_relay" and relay_node) else "",
+                "relay_status": self._relay_status if profile == "ru_relay" else "idle",
+                "exit_status": self._exit_status if profile == "ru_relay" else "idle",
+                "chain_error": self._chain_error if profile == "ru_relay" else "",
+                "relay_probe": dict(self.last_relay_probe) if profile == "ru_relay" else {},
                 "status_msg": self.last_status_msg,
                 "is_admin": is_admin(),
                 "active_probe": active_probe,
@@ -184,15 +206,16 @@ class Supervisor:
         except Exception as exc:
             return False, str(exc)
 
-    def _clash_switch(self, tag: str) -> bool:
+    def _clash_switch(self, tag: str, selector: str | None = None) -> bool:
         from .rpc import get_session
         settings = self.store.get_settings()
         listen = settings.get("clash_api_listen", "127.0.0.1:9091")
         secret = settings.get("clash_api_secret", "")
         headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+        sel = selector or self._active_selector_tag or "Imported"
         try:
             with get_session().put(
-                f"http://{listen}/proxies/Imported",
+                f"http://{listen}/proxies/{sel}",
                 json={"name": tag},
                 headers=headers,
                 timeout=3,
@@ -217,23 +240,78 @@ class Supervisor:
             if not node:
                 return {"ok": False, "error": "Сервер больше не доступен"}
 
-            # Pick engine honestly
-            engine = node.get("engine") or "sing-box"
-            if engine == "xray" and not node.get("outbound_xr"):
-                engine = "sing-box"
-            if engine == "sing-box" and not node.get("supports_singbox", True):
-                engine = "xray"
+            settings = self.store.get_settings()
+            routing_profile = settings.get("routing_profile") or "ru_direct"
+            rr = settings.get("ru_relay") or {}
+            split_mode = rr.get("split_mode") or "full_tunnel"
+            relay_id: str | None = None
+            relay_node: dict[str, Any] | None = None
 
-            # Fast path: already running sing-box and switching to another sing-box node!
-            if not force_cold and self.is_running() and self.active_engine == "sing-box" and engine == "sing-box" and node["id"] in self.sb_tag_map:
+            if routing_profile == "ru_relay":
+                relay_id = rr.get("relay_node_id") or None
+                if not relay_id:
+                    self._chain_error = "Не выбран российский Relay-сервер"
+                    self._relay_status = "error"
+                    self._exit_status = "idle"
+                    self._emit_status()
+                    return {"ok": False, "error": "В режиме RU Relay сначала выберите российский Relay-сервер (без прямого отката)."}
+                relay_node = next((n for n in nodes if n["id"] == relay_id), None)
+                if not relay_node:
+                    self._chain_error = "Выбранный RU Relay не найден"
+                    self._relay_status = "error"
+                    self._emit_status()
+                    return {"ok": False, "error": "Выбранный RU Relay больше не доступен. Подключение остановлено (fail-closed)."}
+                if relay_id == node["id"]:
+                    self._chain_error = "Relay и Exit не могут совпадать"
+                    self._relay_status = "error"
+                    self._exit_status = "error"
+                    self._emit_status()
+                    return {"ok": False, "error": "RU Relay и зарубежный Exit не могут быть одним и тем же сервером."}
+                if not relay_node.get("supports_singbox", True) or not relay_node.get("outbound_sb"):
+                    self._chain_error = "Relay не поддерживается sing-box"
+                    self._relay_status = "error"
+                    self._emit_status()
+                    return {"ok": False, "error": "Выбранный RU Relay не поддерживается sing-box (цепочки сейчас работают только на sing-box)."}
+                if not node.get("supports_singbox", True) or not node.get("outbound_sb"):
+                    self._chain_error = "Exit не поддерживается sing-box"
+                    self._exit_status = "error"
+                    self._emit_status()
+                    return {"ok": False, "error": "Выбранный Exit-сервер не поддерживается sing-box (выберите другой Exit или отключите RU Relay)."}
+                engine = "sing-box"
+            else:
+                # Pick engine honestly
+                engine = node.get("engine") or "sing-box"
+                if engine == "xray" and not node.get("outbound_xr"):
+                    engine = "sing-box"
+                if engine == "sing-box" and not node.get("supports_singbox", True):
+                    engine = "xray"
+
+            selector_tag = "ChainExit" if routing_profile == "ru_relay" else "Imported"
+
+            # Fast path: already running sing-box with identical routing profile/relay and switching Exit!
+            if (
+                not force_cold
+                and self.is_running()
+                and self.active_engine == "sing-box"
+                and engine == "sing-box"
+                and self._active_profile == routing_profile
+                and self._active_relay_id == relay_id
+                and self._active_split_mode == split_mode
+                and node["id"] in self.sb_tag_map
+            ):
                 tag = self.sb_tag_map[node["id"]]
-                if self._clash_switch(tag):
+                if self._clash_switch(tag, selector_tag):
                     self.active_node_id = node["id"]
+                    self._chain_error = ""
                     self._cancel_scan()
                     self._last_switch_ts = self._last_deep_ts = time.monotonic()
-                    self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
+                    self.last_status_msg = (
+                        f"RU RELAY · {relay_node['name']} → {node['name']}"
+                        if routing_profile == "ru_relay" and relay_node
+                        else f"DUNGEON MASTER · {node['name']}"
+                    )
                     self._save_state(connected=True, node_id=node["id"], engine="sing-box")
-                    self._log(f"Switched (hot) sing-box -> {node['name']}")
+                    self._log(f"Switched (hot) sing-box ({routing_profile}) -> {node['name']}")
                     if self.on_connected_hook:
                         self.on_connected_hook(node["id"])
                     self._emit_status()
@@ -248,7 +326,6 @@ class Supervisor:
                     "error": "Для поднятия TUN-интерфейса запусти Ga4iVPN от имени Администратора (правый клик на start.bat → От имени администратора).",
                 }
 
-            settings = self.store.get_settings()
             split = self.store.get_split_tun()
             try:
                 phys = detect_physical_interface(force=True)
@@ -259,6 +336,10 @@ class Supervisor:
             # Snapshot current session BEFORE overwriting active_*.json so rollback restores the working config.
             prev_engine = self.active_engine
             prev_node_id = self.active_node_id
+            prev_profile = self._active_profile
+            prev_relay_id = self._active_relay_id
+            prev_split_mode = self._active_split_mode
+            prev_selector = self._active_selector_tag
             prev_tag_map = dict(self.sb_tag_map)
             prev_cmd = list(self._active_cmd) if self._active_cmd else None
             prev_env = dict(self._active_env) if self._active_env is not None else None
@@ -286,16 +367,25 @@ class Supervisor:
                 return {"ok": False, "error": error_msg}
 
             # Build and validate BEFORE stopping an existing working VPN connection.
-            use_remote_rs = not self._force_local_rulesets
+            allow_rs_fallback = not (routing_profile == "ru_relay" and split_mode != "full_tunnel")
+            use_remote_rs = not self._force_local_rulesets if allow_rs_fallback else True
             if engine == "sing-box":
-                cfg, tag_map = build_singbox_config(
-                    nodes,
-                    node["id"],
-                    split,
-                    settings,
-                    tun_mode=tun_mode,
-                    use_remote_rulesets=use_remote_rs,
-                )
+                try:
+                    cfg, tag_map = build_singbox_config(
+                        nodes,
+                        node["id"],
+                        split,
+                        settings,
+                        tun_mode=tun_mode,
+                        use_remote_rulesets=use_remote_rs,
+                        routing_profile=routing_profile,
+                        relay_node=relay_node,
+                        split_mode=split_mode,
+                    )
+                except ValueError as exc:
+                    self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
+                    self._emit_status()
+                    return _restore_backup_and_abort(str(exc))
                 cfg_path = write_runtime_json("active_singbox.json", cfg)
                 ok, err = self.validate_config("sing-box", cfg_path)
                 if not ok:
@@ -310,6 +400,7 @@ class Supervisor:
                     tun_mode=tun_mode,
                     bind_ip=phys.get("ip") or None,
                     bind_interface=phys.get("alias") or None,
+                    routing_profile=routing_profile,
                 )
                 cfg_path = write_runtime_json("active_xray.json", cfg)
                 ok, err = self.validate_config("xray", cfg_path)
@@ -327,7 +418,13 @@ class Supervisor:
             self.sb_tag_map = tag_map
 
             res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
-            if not res["ok"] and engine == "sing-box" and use_remote_rs and "rule-set" in res.get("raw_err", "").lower():
+            if (
+                not res["ok"]
+                and allow_rs_fallback
+                and engine == "sing-box"
+                and use_remote_rs
+                and "rule-set" in res.get("raw_err", "").lower()
+            ):
                 # Fallback when GitHub rule-sets cannot be fetched on startup (keep local rules active).
                 self._log("Remote rule-set download failed; retrying sing-box with local split-tun rules only.")
                 self._force_local_rulesets = True
@@ -338,6 +435,9 @@ class Supervisor:
                     settings,
                     tun_mode=tun_mode,
                     use_remote_rulesets=False,
+                    routing_profile=routing_profile,
+                    relay_node=relay_node,
+                    split_mode=split_mode,
                 )
                 cfg_path = write_runtime_json("active_singbox.json", cfg)
                 ok, err = self.validate_config("sing-box", cfg_path)
@@ -348,7 +448,12 @@ class Supervisor:
 
             if not res["ok"]:
                 rolled_back = False
-                if was_running and prev_engine and prev_cmd and prev_env is not None and prev_backup and prev_backup.is_file():
+                # Fail-closed: NEVER roll back from ru_relay onto a direct/non-relay session or different relay.
+                rollback_allowed = (
+                    routing_profile != "ru_relay"
+                    or (prev_profile == "ru_relay" and prev_relay_id == relay_id)
+                )
+                if rollback_allowed and was_running and prev_engine and prev_cmd and prev_env is not None and prev_backup and prev_backup.is_file():
                     restore_path = RUNTIME_DIR / ("active_singbox.json" if prev_engine == "sing-box" else "active_xray.json")
                     try:
                         restore_path.write_bytes(prev_backup.read_bytes())
@@ -358,6 +463,10 @@ class Supervisor:
                         if rb["ok"]:
                             self.active_engine = prev_engine
                             self.active_node_id = prev_node_id
+                            self._active_profile = prev_profile
+                            self._active_relay_id = prev_relay_id
+                            self._active_split_mode = prev_split_mode
+                            self._active_selector_tag = prev_selector
                             self.sb_tag_map = prev_tag_map
                             self._active_cmd = prev_cmd
                             self._active_env = prev_env
@@ -373,12 +482,24 @@ class Supervisor:
                     prev_backup.unlink(missing_ok=True)
                 if not rolled_back:
                     self._cleanup_active_configs()
+                    if routing_profile == "ru_relay":
+                        self._relay_status = "error"
+                        self._exit_status = "error"
+                        self._chain_error = res["error"][:160]
+                        self._emit_status()
                 return {"ok": False, "rolled_back": rolled_back, "error": res["error"]}
 
             if prev_backup:
                 prev_backup.unlink(missing_ok=True)
             self.active_engine = engine
             self.active_node_id = node["id"]
+            self._active_profile = routing_profile
+            self._active_relay_id = relay_id
+            self._active_split_mode = split_mode
+            self._active_selector_tag = selector_tag
+            self._relay_status = "checking" if routing_profile == "ru_relay" else "idle"
+            self._exit_status = "checking" if routing_profile == "ru_relay" else "idle"
+            self._chain_error = ""
             self._active_cmd = list(cmd)
             self._active_env = dict(env)
             self._active_tun_mode = tun_mode
@@ -388,9 +509,13 @@ class Supervisor:
             self._connected_since_mono = time.monotonic()
             self._connected_since_wall = int(time.time())
             self._last_switch_ts = self._last_deep_ts = time.monotonic()
-            self.last_status_msg = f"DUNGEON MASTER · {node['name']}"
+            self.last_status_msg = (
+                f"RU RELAY · {relay_node['name']} → {node['name']}"
+                if routing_profile == "ru_relay" and relay_node
+                else f"DUNGEON MASTER · {node['name']}"
+            )
             self._save_state(connected=True, node_id=node["id"], engine=engine)
-            self._log(f"Started {engine} -> {node['name']} (mode={'TUN' if tun_mode else 'SOCKS'})")
+            self._log(f"Started {engine} ({routing_profile}) -> {node['name']} (mode={'TUN' if tun_mode else 'SOCKS'})")
             if self.on_connected_hook:
                 self.on_connected_hook(node["id"])
             self._ensure_watchdog()
@@ -435,6 +560,7 @@ class Supervisor:
                 pass
 
     def _spawn_core(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool) -> dict[str, Any]:
+        proc: subprocess.Popen | None = None
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
             if self._core_log_thread and self._core_log_thread.is_alive():
@@ -445,18 +571,32 @@ class Supervisor:
                 except OSError:
                     pass
             self.core_log_file.write_text("", encoding="utf-8")
-            self.proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=env,
                 creationflags=CREATION_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             )
-            assign_pid_to_job(self.proc.pid)
-            self._core_log_thread = threading.Thread(target=self._pump_core_log, args=(self.proc,), daemon=True)
+            self.proc = proc
+            if os.name == "nt" and not assign_pid_to_job(proc.pid):
+                self._log(f"Warning: could not assign {engine} (pid {proc.pid}) to Job Object.")
+            self._core_log_thread = threading.Thread(target=self._pump_core_log, args=(proc,), daemon=True)
             self._core_log_thread.start()
-            CORE_PID_FILE.write_text(str(self.proc.pid), encoding="utf-8")
+            CORE_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
         except Exception as exc:
+            if proc is not None:
+                stop_process_cleanly(proc, timeout=2.0)
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except OSError:
+                    pass
+            self.proc = None
+            try:
+                CORE_PID_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
             self._log(f"Failed to start {engine}: {exc}")
             return {"ok": False, "error": str(exc), "raw_err": str(exc)}
 
@@ -536,6 +676,13 @@ class Supervisor:
             self._connected_since_wall = 0
             self.active_engine = None
             self.sb_tag_map = {}
+            if not silent:
+                self._active_profile = self.store.get_settings().get("routing_profile") or "ru_direct"
+                self._active_relay_id = None
+                self._active_selector_tag = "Imported"
+                self._relay_status = "idle"
+                self._exit_status = "idle"
+                self._chain_error = ""
             self.last_status_msg = "RESTING IN LOCKER ROOM"
             try:
                 self._save_state(connected=False, node_id=self.active_node_id, engine=None)
@@ -737,11 +884,12 @@ class Supervisor:
             if now_mono - self._last_crash_mono < backoff:
                 return
             # Check if a delayed rule-set download failure caused sing-box to exit after the 12s window.
-            try:
-                if self.core_log_file.is_file() and "rule-set" in self.core_log_file.read_text(encoding="utf-8", errors="ignore").lower():
-                    self._force_local_rulesets = True
-            except OSError:
-                pass
+            if not (self._active_profile == "ru_relay" and self._active_split_mode != "full_tunnel"):
+                try:
+                    if self.core_log_file.is_file() and "rule-set" in self.core_log_file.read_text(encoding="utf-8", errors="ignore").lower():
+                        self._force_local_rulesets = True
+                except OSError:
+                    pass
             with self.lock:
                 # Re-check under lock to eliminate TOCTOU with user stop() / switch().
                 if not self._should_be_connected or self._stop_watchdog.is_set() or self.is_running() or self.active_node_id != nid:
@@ -825,10 +973,19 @@ class Supervisor:
             nid = self.active_node_id if self.is_running() else None
             if not nid and not connect_if_idle:
                 return
+            settings_now = self.store.get_settings()
+            is_relay_mode = (settings_now.get("routing_profile") or "ru_direct") == "ru_relay"
+            relay_id_now = (settings_now.get("ru_relay") or {}).get("relay_node_id") if is_relay_mode else None
             mode = auto.get("mode", "fastest")
             perf = bool(auto.get("perf_check", True))
-            scan = [n for n in self.store.get_nodes()
-                    if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]
+            if is_relay_mode:
+                scan = [
+                    n for n in self.store.get_nodes()
+                    if n.get("supports_singbox", True) and n.get("outbound_sb") and n.get("id") != relay_id_now
+                ]
+            else:
+                scan = [n for n in self.store.get_nodes()
+                        if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]
             if not scan:
                 self._balancer_state = "idle"
                 self._balancer_last_action = "Нет серверов"

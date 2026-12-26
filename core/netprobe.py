@@ -301,17 +301,40 @@ def summarize_services(results: list[dict[str, Any]]) -> tuple[int | None, str]:
     return avg, f"Пинг {avg} мс · {dead_txt}"
 
 
-def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> tuple[dict[str, Any], dict[str, int]]:
+def _build_temp_sb_probe(
+    nodes: list[dict[str, Any]],
+    phys: dict[str, str],
+    relay_node: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, int], int | None]:
     outbounds: list[dict[str, Any]] = []
     inbounds: list[dict[str, Any]] = []
     rules: list[dict[str, Any]] = []
     port_map: dict[str, int] = {}
     used_ports: set[int] = set()
-    used_tags: set[str] = {"direct"}
+    used_tags: set[str] = {"direct", "ru-relay"}
     bind_iface = phys.get("alias") or None
+    relay_port: int | None = None
+    relay_id: str | None = None
+
+    if relay_node and relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb"):
+        relay_id = str(relay_node.get("id") or "")
+        r_ob = json.loads(json.dumps(relay_node["outbound_sb"]))
+        for forbidden in ("detour", "bind_interface", "routing_mark", "inet4_bind_address", "inet6_bind_address", "domain_resolver", "domain_strategy"):
+            r_ob.pop(forbidden, None)
+        r_ob["tag"] = "ru-relay"
+        r_ob["domain_resolver"] = "local"
+        if bind_iface:
+            r_ob["bind_interface"] = bind_iface
+        outbounds.append(r_ob)
+        relay_port = find_free_port(used_ports)
+        used_ports.add(relay_port)
+        inbounds.append({"type": "http", "tag": "in-ru-relay", "listen": "127.0.0.1", "listen_port": relay_port})
+        rules.append({"inbound": ["in-ru-relay"], "outbound": "ru-relay"})
 
     for n in nodes:
         if not n.get("supports_singbox", True) or not n.get("outbound_sb"):
+            continue
+        if relay_id and n["id"] == relay_id:
             continue
         tag = n["id"]
         if tag in used_tags:
@@ -322,8 +345,13 @@ def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> t
         port_map[n["id"]] = port
 
         ob = json.loads(json.dumps(n["outbound_sb"]))
+        for forbidden in ("detour", "bind_interface", "routing_mark", "inet4_bind_address", "inet6_bind_address", "domain_resolver", "domain_strategy"):
+            ob.pop(forbidden, None)
         ob["tag"] = tag
-        if bind_iface:
+        if relay_id:
+            ob["detour"] = "ru-relay"
+            ob["domain_resolver"] = "dns-relay"
+        elif bind_iface:
             ob["bind_interface"] = bind_iface
         outbounds.append(ob)
 
@@ -336,14 +364,18 @@ def _build_temp_sb_probe(nodes: list[dict[str, Any]], phys: dict[str, str]) -> t
         direct_ob["bind_interface"] = bind_iface
     outbounds.append(direct_ob)
 
+    dns_servers: list[dict[str, Any]] = [{"type": "local", "tag": "local", "detour": "direct"}]
+    if relay_id:
+        dns_servers.append({"type": "https", "tag": "dns-relay", "server": "1.1.1.1", "detour": "ru-relay"})
+
     cfg: dict[str, Any] = {
         "log": {"level": "error"},
-        "dns": {"servers": [{"type": "local", "tag": "local"}], "strategy": "prefer_ipv4"},
+        "dns": {"servers": dns_servers, "strategy": "prefer_ipv4"},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {"rules": rules, "final": "direct", "default_domain_resolver": "local"},
     }
-    return cfg, port_map
+    return cfg, port_map, relay_port
 
 
 def _probe_on_http_port(
@@ -452,9 +484,11 @@ def _probe_sb_batch(
     perf_check: bool,
     phys_missing: bool,
     now: int,
+    relay_node: dict[str, Any] | None = None,
+    relay_out: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
-    cfg, port_map = _build_temp_sb_probe(sb_nodes, phys)
+    cfg, port_map, relay_port = _build_temp_sb_probe(sb_nodes, phys, relay_node=relay_node)
     cfg_path = write_runtime_json(f"_probe_sb_{os.getpid()}_{uuid.uuid4().hex[:8]}.json", cfg)
     proc = None
     try:
@@ -468,13 +502,24 @@ def _probe_sb_batch(
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_PROCS.add(proc)
         # Scale startup deadline gently with batch size so large subscriptions don't time out.
-        deadline = time.monotonic() + min(15.0, 5.0 + len(port_map) * 0.08)
-        ports_ready = bool(port_map) and all(
+        deadline = time.monotonic() + min(15.0, 5.0 + (len(port_map) + (1 if relay_port else 0)) * 0.08)
+        all_ports = list(port_map.values()) + ([relay_port] if relay_port is not None else [])
+        ports_ready = bool(all_ports) and all(
             proc.poll() is None and _wait_port(p, max(0.2, deadline - time.monotonic()))
-            for p in port_map.values()
+            for p in all_ports
         )
         if ports_ready:
             time.sleep(0.15)
+            # Probe RU Relay alone first (HTTP 204 only — AI services are expected to geo-block RU IPs).
+            if relay_port is not None and relay_out is not None and not relay_out:
+                r_res = _probe_on_http_port(relay_port, [], timeout, False, perf_check=False)
+                relay_out.update({
+                    **r_res,
+                    "phys_iface": phys.get("alias", ""),
+                    "phys_ip": phys.get("ip", ""),
+                    "phys_missing": phys_missing,
+                    "checked_at": now,
+                })
             with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
                 futs = {
                     ex.submit(_probe_on_http_port, port, services, timeout, full_services, perf_check): nid
@@ -484,6 +529,7 @@ def _probe_sb_batch(
                     r = f.result()
                     results[nid] = {
                         **r,
+                        "via_relay_id": relay_node["id"] if relay_node else None,
                         "phys_iface": phys.get("alias", ""),
                         "phys_ip": phys.get("ip", ""),
                         "phys_missing": phys_missing,
@@ -501,8 +547,8 @@ def _probe_sb_batch(
     # Split the batch recursively to isolate bad nodes instead of marking healthy ones dead.
     if len(sb_nodes) > 1:
         mid = len(sb_nodes) // 2
-        results.update(_probe_sb_batch(sb_nodes[:mid], settings, phys, services, timeout, full_services, perf_check, phys_missing, now))
-        results.update(_probe_sb_batch(sb_nodes[mid:], settings, phys, services, timeout, full_services, perf_check, phys_missing, now))
+        results.update(_probe_sb_batch(sb_nodes[:mid], settings, phys, services, timeout, full_services, perf_check, phys_missing, now, relay_node=relay_node, relay_out=relay_out))
+        results.update(_probe_sb_batch(sb_nodes[mid:], settings, phys, services, timeout, full_services, perf_check, phys_missing, now, relay_node=relay_node, relay_out=relay_out))
         return results
 
     for n in sb_nodes:
@@ -518,6 +564,7 @@ def _probe_sb_batch(
             "avg_ms": None,
             "services": [],
             "summary": "sing-box probe не стартовал",
+            "via_relay_id": relay_node["id"] if relay_node else None,
             "phys_iface": phys.get("alias", ""),
             "phys_ip": phys.get("ip", ""),
             "phys_missing": phys_missing,
@@ -532,6 +579,8 @@ def probe_nodes(
     *,
     full_services: bool = True,
     perf_check: bool = False,
+    relay_node: dict[str, Any] | None = None,
+    relay_result: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Pure HTTP 204 + optional performance & 5-service probe, bound to physical interface."""
     phys = detect_physical_interface()
@@ -545,7 +594,7 @@ def probe_nodes(
     for n in nodes:
         if n.get("supports_singbox", True) and n.get("outbound_sb"):
             sb_nodes.append(n)
-        elif n.get("outbound_xr"):
+        elif n.get("outbound_xr") and not relay_node:
             xr_only_nodes.append(n)
     phys_missing = not bool(phys.get("ip"))
 
@@ -553,7 +602,36 @@ def probe_nodes(
         # Cap each sing-box batch to 40 nodes to avoid socket exhaustion and slow startup.
         for offset in range(0, len(sb_nodes), 40):
             chunk = sb_nodes[offset:offset + 40]
-            results.update(_probe_sb_batch(chunk, settings, phys, services, timeout, full_services, perf_check, phys_missing, now))
+            results.update(
+                _probe_sb_batch(
+                    chunk,
+                    settings,
+                    phys,
+                    services,
+                    timeout,
+                    full_services,
+                    perf_check,
+                    phys_missing,
+                    now,
+                    relay_node=relay_node,
+                    relay_out=relay_result,
+                )
+            )
+    elif relay_node and relay_result is not None:
+        # Allow probing the relay node alone when no exit candidates were passed.
+        _probe_sb_batch(
+            [],
+            settings,
+            phys,
+            services,
+            timeout,
+            False,
+            False,
+            phys_missing,
+            now,
+            relay_node=relay_node,
+            relay_out=relay_result,
+        )
 
     if xr_only_nodes:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(xr_only_nodes))) as ex:

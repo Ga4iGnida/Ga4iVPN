@@ -162,6 +162,7 @@ const host = {
   toggle_connect: (node_id: string | null) => daemonCall("POST", "/api/toggle", { node_id }, 20000),
   connect_node: (node_id: string) => daemonCall("POST", "/api/connect", { node_id }, 20000),
   set_node_engine: (node_id: string, engine: string) => daemonCall("POST", "/api/node/engine", { node_id, engine }, 5000),
+  set_node_role: (node_id: string, role: string) => daemonCall("POST", "/api/node/role", { node_id, role }, 5000),
   delete_node: (node_id: string) => daemonCall("POST", "/api/node/delete", { node_id }, 5000),
   probe_all: (full_services: boolean, perf_check: boolean) =>
     daemonCall("POST", "/api/probe", {node_ids:null, full_services, perf_check}, 120000),

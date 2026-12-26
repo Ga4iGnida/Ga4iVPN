@@ -11,6 +11,7 @@ export interface HostClient {
   toggle_connect(node_id: string | null): Promise<ApiResult>;
   connect_node(node_id: string): Promise<ApiResult>;
   set_node_engine(node_id: string, engine: string): Promise<ApiResult>;
+  set_node_role(node_id: string, role: string): Promise<ApiResult>;
   delete_node(node_id: string): Promise<ApiResult>;
   probe_all(full_services: boolean, perf_check: boolean): Promise<ApiResult>;
   probe_node(id: string): Promise<ApiResult>;

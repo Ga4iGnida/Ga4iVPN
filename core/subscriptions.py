@@ -25,6 +25,8 @@ def sync_nodes(nodes, sub, parsed):
                 new["engine"] = "xray"
             elif old.get("engine") == "sing-box" and new.get("supports_singbox", True):
                 new["engine"] = "sing-box"
+            if old.get("role") in ("auto", "relay", "exit"):
+                new["role"] = old["role"]
             merged.append(new)
             updated += 1
         else:
