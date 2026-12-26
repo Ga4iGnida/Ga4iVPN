@@ -27,6 +27,7 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let unsubClose: (() => void) | null = null;
 let unmounted = false;
 let windowHidden = startMinimized;
+let lastConnected = false;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -54,7 +55,8 @@ async function daemonCall(
     const parsed: unknown = await res.json();
     if (isRecord(parsed) && isRecord(parsed.status)) {
       const st = parsed.status;
-      renderTray(Boolean(st.connected), true, String(st.node_name ?? ""));
+      lastConnected = Boolean(st.connected);
+      renderTray(lastConnected, true, String(st.node_name ?? ""));
     }
     return isRecord(parsed) ? parsed : { ok: false, error: "Invalid daemon response" };
   } catch (err) {
@@ -92,9 +94,15 @@ function showMainWindow(): void {
   appWindow.restore();
 }
 
-function hideToTray(): void {
+function hideToTray(notify = true): void {
   windowHidden = true;
   appWindow.hide();
+  if (notify) {
+    const message = lastConnected
+      ? "Окно свёрнуто в трей — VPN продолжает работать. Полный выход: ПКМ по иконке в трее."
+      : "Окно свёрнуто в трей. Полный выход: ПКМ по иконке в трее.";
+    void daemonCall("POST", "/api/notify", { title: "Ga4iVPN", message }, 3000);
+  }
 }
 
 function renderTray(conn: boolean, up: boolean, nodeName: string): void {
@@ -153,7 +161,8 @@ const host = {
   arcade_save: async (fighter: number, sound: boolean, linked: boolean, compact = false, volume = 100, intro_seen = false) =>
     (await daemonCall("POST", "/api/prefs", { fighter, sound, linked, compact, volume, intro_seen }, 3000)).ok,
   window_action(action: string) {
-    if (action === "tray") hideToTray();
+    if (action === "tray") hideToTray(true);
+    else if (action === "min") appWindow.minimize();
     else if (action === "resize") appWindow.startResizeDragging("SouthEast");
     else if (action === "zoom") appWindow.toggleMaximize();
   },
@@ -227,12 +236,12 @@ const host = {
 
 function onCloseRequested(e: Event): void {
   e.preventDefault();
-  hideToTray();
+  hideToTray(true);
 }
 
 onMounted(async () => {
   appWindow.setWindowButtonsVisible(false);
-  if (startMinimized) hideToTray();
+  if (startMinimized) hideToTray(false);
   appWindow.addEventListener("close-requested", onCloseRequested);
   unsubClose = () => appWindow.removeEventListener("close-requested", onCloseRequested);
   await loadTrayIcons();

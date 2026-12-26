@@ -12,6 +12,7 @@ import platform
 import re
 import signal
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -43,6 +44,7 @@ from core.store import DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
+    _ps_quote,
     check_for_update,
     download_and_verify_update,
     get_current_version,
@@ -995,6 +997,30 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return send_json(self, 400, {"ok": False, "error": "enabled должен быть bool"})
             ok = set_autostart(enabled, _autostart_command(), service_command=_autostart_service_command())
             return send_json(self, 200 if ok else 500, {"ok": ok, "autostart": get_autostart(), **({} if ok else {"error": "Не удалось обновить автозапуск"})})
+
+        if path == "/api/notify":
+            if sys.platform != "win32":
+                return send_json(self, 200, {"ok": True})
+            title = str(body.get("title") or "Ga4iVPN").strip()[:60] or "Ga4iVPN"
+            message = str(body.get("message") or "").strip()[:240]
+            if not message:
+                return send_json(self, 400, {"ok": False, "error": "Пустое уведомление"})
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+                "$n=New-Object System.Windows.Forms.NotifyIcon;"
+                "$n.Icon=[System.Drawing.SystemIcons]::Information;"
+                "$n.Visible=$true;"
+                f"$n.ShowBalloonTip(4000,{_ps_quote(title)},{_ps_quote(message)},[System.Windows.Forms.ToolTipIcon]::Info);"
+                "Start-Sleep -Seconds 5;$n.Dispose()"
+            )
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return send_json(self, 200, {"ok": True})
 
         if path == "/api/open-path":
             target = _is_allowed_open_path(str(body.get("path") or ""))

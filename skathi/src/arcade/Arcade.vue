@@ -16,9 +16,9 @@
       </div>
       <div class="rightDeck">
         <div class="windowControls">
-          <button data-win="tray" title="Свернуть в трей">−</button>
+          <button data-win="min" title="Свернуть">−</button>
           <button data-win="zoom" title="Развернуть или восстановить">□</button>
-          <button data-win="tray" title="Закрыть в трей">×</button>
+          <button data-win="tray" title="Свернуть в трей (VPN продолжит работу)">×</button>
         </div>
         <section id="servicesStrip"></section>
       </div>
