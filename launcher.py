@@ -221,18 +221,27 @@ def gui_environment(data: Path, *, minimized: bool = False):
     return env
 
 
+def _watch_client(pid: int) -> None:
+    try:
+        api_request(DAEMON_URL, "POST", "/api/client/watch", {"pid": int(pid)}, timeout=2)
+    except Exception:
+        logging.warning("Could not register GUI PID %s with daemon", pid)
+
+
 def show_gui(minimized: bool = False):
     existing = find_gui()
     if existing:
+        handle, pid = existing
+        _watch_client(pid)
         if minimized:
             return
-        handle, pid = existing
         logging.info("Restoring PID %s", pid)
         ui.ShowWindowAsync(wt.HWND(handle), 9)
         ui.ShowWindowAsync(wt.HWND(handle), 5)
     elif SKATHI_EXE.exists():
         logging.info("Starting Skathi client: %s (minimized=%s)", SKATHI_EXE, minimized)
         proc = subprocess.Popen([str(SKATHI_EXE)], cwd=SKATHI_EXE.parent, env=gui_environment(DATA_DIR, minimized=minimized))
+        _watch_client(proc.pid)
         if minimized:
             return
         pid = proc.pid

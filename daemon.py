@@ -1,7 +1,7 @@
 """Ga4iVPN Controller Daemon Microservice (127.0.0.1:17777).
 Headless controller managing sing-box.exe / xray.exe single-TUN lifecycle,
 nodes, subscriptions, split-tun, auto-switch, and auto-probing via probe_service.py.
-Closing GUI or tray NEVER stops this daemon or the active VPN!
+Hiding the window to tray keeps VPN active; quitting or killing Ga4iVPN.exe stops all services.
 """
 from __future__ import annotations
 
@@ -47,6 +47,65 @@ TOKEN = get_or_create_token()
 STORE = Store()
 SUP = Supervisor(STORE)
 _AUTO_PROBE_LOCK = threading.Lock()
+_SHUTDOWN_LOCK = threading.Lock()
+_SHUTDOWN_STARTED = False
+_WATCH_LOCK = threading.Lock()
+_WATCH_GEN = 0
+
+
+def _shutdown_all(server: ExclusiveThreadingHTTPServer | None, *, delay: float = 0.0) -> None:
+    global _SHUTDOWN_STARTED
+    with _SHUTDOWN_LOCK:
+        if _SHUTDOWN_STARTED:
+            return
+        _SHUTDOWN_STARTED = True
+    try:
+        SUP.shutdown()
+    finally:
+        try:
+            api_request(PROBE_URL, "POST", "/shutdown", {}, timeout=2.5)
+        except Exception:
+            pass
+        if server is not None:
+            def _stop_srv() -> None:
+                if delay > 0:
+                    time.sleep(delay)
+                server.shutdown()
+            threading.Thread(target=_stop_srv, daemon=True).start()
+
+
+def _watch_client_pid(pid: int, server: ExclusiveThreadingHTTPServer) -> bool:
+    """Shut down daemon, VPN core, and probe_service if the main GUI process exits."""
+    global _WATCH_GEN
+    if sys.platform != "win32":
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False
+    with _WATCH_LOCK:
+        _WATCH_GEN += 1
+        gen = _WATCH_GEN
+
+    def _wait() -> None:
+        try:
+            while True:
+                rc = kernel.WaitForSingleObject(ctypes.c_void_p(handle), 500)
+                with _WATCH_LOCK:
+                    if gen != _WATCH_GEN or _SHUTDOWN_STARTED:
+                        return
+                if rc == 0:  # WAIT_OBJECT_0: GUI process exited (graceful or killed).
+                    SUP._log(f"GUI process {pid} exited; shutting down services.")
+                    _shutdown_all(server)
+                    return
+                if rc != 0x102:  # Not WAIT_TIMEOUT
+                    return
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+
+    threading.Thread(target=_wait, daemon=True).start()
+    return True
 
 
 def _update_hourly_stats(buckets: list[dict[str, int]], *, ok: bool, ms: int | None, ts: int) -> tuple[list[dict[str, int]], dict[str, Any]]:
@@ -947,12 +1006,15 @@ class DaemonHandler(BaseHTTPRequestHandler):
             code, payload = _validate_and_import_profile(body)
             return send_json(self, code, payload)
 
+        if path == "/api/client/watch":
+            pid = body.get("pid")
+            if type(pid) is not int or pid <= 0:
+                return send_json(self, 400, {"ok": False, "error": "pid должен быть положительным целым числом"})
+            ok = _watch_client_pid(pid, self.server)  # type: ignore[arg-type]
+            return send_json(self, 200 if ok else 400, {"ok": ok, **({} if ok else {"error": "Не удалось отслеживать процесс GUI"})})
+
         if path == "/api/shutdown":
-            try:
-                SUP.shutdown()
-            finally:
-                api_request(PROBE_URL, "POST", "/shutdown", {}, timeout=1)
-                threading.Thread(target=lambda: (time.sleep(0.2), self.server.shutdown()), daemon=True).start()
+            _shutdown_all(self.server, delay=0.2)  # type: ignore[arg-type]
             return send_json(self, 200, {"ok": True})
 
         send_json(self, 404, {"ok": False, "error": "not found"})
@@ -979,7 +1041,7 @@ def _auto_connect_on_boot() -> None:
 
 def _install_shutdown_handlers(server: ExclusiveThreadingHTTPServer) -> Any:
     def _graceful(*_args: Any) -> None:
-        threading.Thread(target=lambda: (SUP.shutdown(), server.shutdown()), daemon=True).start()
+        threading.Thread(target=_shutdown_all, args=(server,), daemon=True).start()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -991,8 +1053,7 @@ def _install_shutdown_handlers(server: ExclusiveThreadingHTTPServer) -> Any:
             ctrl_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
             def _win_ctrl(event: int) -> bool:
                 if event in (0, 1, 2, 5, 6):  # CTRL_C, BREAK, CLOSE, LOGOFF, SHUTDOWN
-                    SUP.shutdown()
-                    threading.Thread(target=server.shutdown, daemon=True).start()
+                    _shutdown_all(server)
                     return True
                 return False
             cb = ctrl_type(_win_ctrl)
@@ -1023,7 +1084,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        SUP.shutdown()
+        _shutdown_all(None)
         server.server_close()
         del _ctrl_ref
 

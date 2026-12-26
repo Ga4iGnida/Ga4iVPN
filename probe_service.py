@@ -6,14 +6,16 @@ Always binds probes to the real physical interface so results NEVER pass through
 """
 from __future__ import annotations
 
+import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlparse
 
 from core.netprobe import cleanup_stale_probe_configs, probe_nodes, stop_active_probes
-from core.rpc import PROBE_HOST, PROBE_PORT, ExclusiveThreadingHTTPServer, auth_ok, get_or_create_token, host_ok, read_json_body, send_json
+from core.rpc import DAEMON_HOST, DAEMON_PORT, PROBE_HOST, PROBE_PORT, ExclusiveThreadingHTTPServer, auth_ok, get_or_create_token, host_ok, read_json_body, send_json
 from core.store import Store
 
 STORE = Store()
@@ -104,11 +106,35 @@ class ProbeHandler(BaseHTTPRequestHandler):
         send_json(self, 404, {"ok": False, "error": "not found"})
 
 
+def _watch_daemon(server: ExclusiveThreadingHTTPServer) -> None:
+    """Exit automatically if daemon dies (e.g. hard-killed from Task Manager)."""
+    seen = False
+    misses = 0
+    while True:
+        time.sleep(2.0)
+        alive = False
+        try:
+            with socket.create_connection((DAEMON_HOST, DAEMON_PORT), timeout=0.15):
+                alive = True
+        except OSError:
+            pass
+        if alive:
+            seen = True
+            misses = 0
+        elif seen:
+            misses += 1
+            if misses >= 3:
+                stop_active_probes()
+                server.shutdown()
+                return
+
+
 def main() -> None:
     from core.store import verify_binaries
     verify_binaries()
     cleanup_stale_probe_configs()
     server = ExclusiveThreadingHTTPServer((PROBE_HOST, PROBE_PORT), ProbeHandler)
+    threading.Thread(target=_watch_daemon, args=(server,), daemon=True).start()
     if sys.stdout:
         print(f"[ga4ivpn-probe] listening on http://{PROBE_HOST}:{PROBE_PORT}", flush=True)
     try:
