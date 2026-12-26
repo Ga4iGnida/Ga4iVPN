@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   source:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.version.outputs.release }}
@@ -36,7 +37,8 @@ jobs:
           INPUT_BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD 2>/dev/null || echo 'v0.0.0')
+          [[ "$GITHUB_REF" == "refs/heads/main" ]]
+          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD)
           base="${last_tag#v}"
           IFS=. read -r major minor patch <<< "$base"
           bump=""
@@ -49,8 +51,7 @@ jobs:
               echo "Skipped by [skip release]"
               exit 0
             fi
-            range="HEAD"
-            [[ "$last_tag" != "v0.0.0" ]] && range="$last_tag..HEAD"
+            range="$last_tag..HEAD"
             re_major='^[a-z]+(\([^)]+\))?!:'
             re_minor='^feat(\([^)]+\))?:'
             re_patch='^(fix|perf)(\([^)]+\))?:'
@@ -90,7 +91,6 @@ jobs:
 
   checks:
     needs: source
-    if: needs.source.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
   build:
@@ -113,16 +113,32 @@ jobs:
           bun-version: '1.5.0'
       - name: Stamp release version (ephemeral, LF)
         run: |
-          $ver = $env:VERSION
-          $utf8 = New-Object Text.UTF8Encoding($false)
-          function Set-Lf($path, $text) {
-            [IO.File]::WriteAllText((Resolve-Path $path), $text.Replace("`r`n", "`n"), $utf8)
-          }
-          foreach ($f in 'skathi/sk.config.json','skathi/package.json') {
-            Set-Lf $f ((Get-Content -Raw -Encoding UTF8 $f) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"")
-          }
-          Set-Lf 'core/updates.py' ((Get-Content -Raw -Encoding UTF8 'core/updates.py') -replace 'FALLBACK_VERSION = "[^"]+"', "FALLBACK_VERSION = `"$ver`"")
-          Set-Lf 'packaging/install.ps1' ((Get-Content -Raw -Encoding UTF8 'packaging/install.ps1') -replace '\$version = "[^"]+"', "`$version = `"$ver`"")
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import json, os, re
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          assert re.fullmatch(r"\d+\.\d+\.\d+", ver), f"bad version: {ver!r}"
+          for rel in ("skathi/sk.config.json", "skathi/package.json"):
+              p = Path(rel)
+              data = json.loads(p.read_text(encoding="utf-8"))
+              assert "version" in data, f"missing version key in {rel}"
+              data["version"] = ver
+              p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+              assert json.loads(p.read_text(encoding="utf-8"))["version"] == ver, rel
+          for rel, pat, repl in (
+              ("core/updates.py", r'(?m)^FALLBACK_VERSION = "[^"]+"$', f'FALLBACK_VERSION = "{ver}"'),
+              ("packaging/install.ps1", r'(?m)^\$version = "[^"]+"$', f'$version = "{ver}"'),
+          ):
+              p = Path(rel)
+              raw = p.read_text(encoding="utf-8").replace("\r\n", "\n")
+              updated, count = re.subn(pat, lambda _m: repl, raw)
+              assert count == 1, f"{rel}: expected 1 match, got {count}"
+              p.write_text(updated, encoding="utf-8", newline="\n")
+              assert repl in p.read_text(encoding="utf-8"), rel
+          print("Stamped and verified version", ver)
+          '@ | python -
       - name: Build native client from lockfile
         working-directory: skathi
         run: |
@@ -143,7 +159,20 @@ jobs:
             if (!(Test-Path -LiteralPath "$root\$item" -PathType Leaf)) { throw "Missing $item" }
           }
           if (Test-Path "$root\data") { throw "Unexpected user data" }
-          & "$root\runtime\python.exe" -c "import os, launcher, requests, yaml; from core import store,updates,wfp; store.verify_binaries(); assert updates.get_current_version()==os.environ['VERSION']"
+          $env:GA4I_UNPACKED = $root
+          @'
+          import json, os, launcher, requests, yaml
+          from pathlib import Path
+          from core import store, updates, wfp
+          store.verify_binaries()
+          v = os.environ["VERSION"]
+          root = Path(os.environ["GA4I_UNPACKED"])
+          assert updates.get_current_version() == v
+          assert json.loads((root / "skathi/sk.config.json").read_text(encoding="utf-8"))["version"] == v
+          assert f'FALLBACK_VERSION = "{v}"' in (root / "core/updates.py").read_text(encoding="utf-8")
+          assert f'$version = "{v}"' in (root / "packaging/install.ps1").read_text(encoding="utf-8")
+          print("Unpacked runtime and version files verified:", v)
+          '@ | & "$root\runtime\python.exe" -
           & "$root\runtime\python.exe" -c "import runpy,unittest,sys; cases=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for f in ('test_relay_wire.py','test_wfp.py') for c in runpy.run_path('tests/'+f).values() if isinstance(c,type) and issubclass(c,unittest.TestCase)); r=unittest.TextTestRunner(verbosity=2).run(cases); sys.exit(not r.wasSuccessful() or bool(r.skipped) or not r.testsRun)"
           New-Item -ItemType Directory -Path out
           Copy-Item -LiteralPath $zip,"$zip.sha256" -Destination out
@@ -174,7 +203,7 @@ jobs:
 
   publish:
     needs: [source, provenance]
-    if: needs.source.outputs.release == 'true'
+    if: needs.source.outputs.release == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -190,7 +219,8 @@ jobs:
           VERSION: ${{ needs.source.outputs.version }}
         run: |
           set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]]
           zip="Ga4iVPN-$VERSION-win-x64.zip"
           [[ "$(sha256sum "$zip")" == "$(tr -d '\r' < "$zip.sha256")" ]]
-          gh attestation verify "$zip" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml" --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF"
+          gh attestation verify "$zip" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml" --source-digest "$GITHUB_SHA" --source-ref "refs/heads/main"
           gh release create "v$VERSION" "$zip" "$zip.sha256" --target "$GITHUB_SHA" --generate-notes --title "Ga4iVPN $VERSION" --notes "Windows x64 · Скачайте ZIP, распакуйте и запустите start.bat. / Download the ZIP, extract it and run start.bat. Built by https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
