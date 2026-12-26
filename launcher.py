@@ -4,6 +4,7 @@ from ctypes import wintypes as wt
 import logging
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -59,7 +60,7 @@ def find_gui(pid=None, visible=False):
     return matches[0] if matches else None
 
 
-def launch(name, ready):
+def _spawn_service(name):
     log = LOGS / (name + "-startup.log")
     rotate_log(log, max_bytes=512_000, backups=1)
     env = dict(os.environ, GA4I_DATA_DIR=str(DATA_DIR))
@@ -70,18 +71,29 @@ def launch(name, ready):
             env=env,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    for _ in range(100):
+    return proc, log
+
+
+def _wait_service(proc, name, log, ready):
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
         if ready(proc.pid):
             return proc
         if proc.poll() is not None:
             break
-        time.sleep(.15)
+        time.sleep(.05)
     if proc.poll() is None:
         proc.terminate()
     raise RuntimeError(f"Не удалось запустить {name}. Журнал: {log}")
 
 
 def health(port, service=None):
+    # Closed loopback ports take ~2s to reject on Windows; probe TCP briefly first.
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+            pass
+    except OSError:
+        return False
     try:
         with http.open(f"http://127.0.0.1:{port}/health", timeout=4 if port == 17778 else 2) as response:
             data = json.load(response)
@@ -90,12 +102,13 @@ def health(port, service=None):
         return False
 
 
-def start_services():
+def start_services(*, ensure_probe: bool = True):
     if not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("Для запуска службы VPN нужны права администратора.")
-    if not health(17778, "ga4ivpn-probe"):
-        launch("probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
-    if health(17777, "ga4ivpn-daemon"):
+    if ensure_probe and not health(17778, "ga4ivpn-probe"):
+        _wait_service(*_spawn_service("probe_service"), "probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
+    daemon_up = health(17777, "ga4ivpn-daemon")
+    if daemon_up:
         boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
         if not boot.get("ok"):
             err = str(boot.get("error") or "")
@@ -105,35 +118,53 @@ def start_services():
         if boot.get("is_admin") is False and (boot.get("status") or {}).get("connected") is False:
             if api_request(DAEMON_URL, "POST", "/api/shutdown", timeout=3).get("ok"):
                 for _ in range(40):
-                    time.sleep(.15)
+                    time.sleep(.1)
                     if not health(17777, "ga4ivpn-daemon"):
+                        daemon_up = False
                         break
-    if not health(17777, "ga4ivpn-daemon"):
-        launch("daemon", lambda pid: health(17777, "ga4ivpn-daemon"))
+    if not daemon_up:
+        _wait_service(*_spawn_service("daemon"), "daemon", lambda pid: health(17777, "ga4ivpn-daemon"))
+        daemon_up = True
 
-    if not health(17777, "ga4ivpn-daemon"):
+    if not daemon_up:
         raise RuntimeError("Служба VPN не отвечает.")
 
 
 def request_services(*, wait_for_autostart_daemon: bool = False):
-    # Probe microservice never creates TUN, so keep it at user integrity level.
-    started_probe = None
-    if not health(17778, "ga4ivpn-probe"):
-        started_probe = launch("probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
+    # Probe microservice never creates TUN; boot it concurrently with daemon startup.
+    probe_up = health(17778, "ga4ivpn-probe")
+    started_probe = _spawn_service("probe_service") if not probe_up else None
+
+    def cleanup_probe():
+        if started_probe and started_probe[0].poll() is None:
+            try:
+                started_probe[0].terminate()
+                started_probe[0].wait(timeout=3)
+            except Exception:
+                started_probe[0].kill()
+
+    def finish_probe():
+        if started_probe:
+            _wait_service(started_probe[0], "probe_service", started_probe[1], lambda pid: health(17778, "ga4ivpn-probe"))
+
     if ctypes.windll.shell32.IsUserAnAdmin():
-        start_services()
+        start_services(ensure_probe=False)
+        finish_probe()
         return True
+    daemon_up = health(17777, "ga4ivpn-daemon")
     # When started via Windows autostart (--minimized), give the ONLOGON elevated task a few seconds
     # to bring up daemon.py so the user gets zero UAC prompts on login.
-    if wait_for_autostart_daemon and not health(17777, "ga4ivpn-daemon"):
+    if wait_for_autostart_daemon and not daemon_up:
         for _ in range(30):
-            if health(17777, "ga4ivpn-daemon"):
+            daemon_up = health(17777, "ga4ivpn-daemon")
+            if daemon_up:
                 break
             time.sleep(0.2)
     # An existing elevated daemon already has the required TUN rights.
-    if health(17777, "ga4ivpn-daemon") and health(17778, "ga4ivpn-probe"):
+    if daemon_up:
         status = api_request(DAEMON_URL, "GET", "/api/status", timeout=4)
         if status.get("ok") and status.get("status", {}).get("is_admin"):
+            finish_probe()
             logging.info("Reusing elevated daemon")
             return True
     logging.info("Requesting elevation")
@@ -147,7 +178,7 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
             ("dwHotKey", wt.DWORD), ("hIcon", wt.HANDLE), ("hProcess", wt.HANDLE),
         ]
 
-    elevated_args = [str(ROOT / "launcher.py"), "--services", "--data-dir", str(DATA_DIR)]
+    elevated_args = [str(ROOT / "launcher.py"), "--services", "--no-probe", "--data-dir", str(DATA_DIR)]
     user_sid = get_current_user_sid()
     if user_sid:
         elevated_args.extend(["--user-sid", user_sid])
@@ -155,14 +186,6 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
                        lpFile=sys.executable, lpDirectory=str(ROOT), nShow=0,
                        lpParameters=subprocess.list2cmdline(elevated_args))
     shell = ctypes.WinDLL("shell32", use_last_error=True)
-    def cleanup_probe():
-        if started_probe and started_probe.poll() is None:
-            try:
-                started_probe.terminate()
-                started_probe.wait(timeout=3)
-            except Exception:
-                started_probe.kill()
-
     if not shell.ShellExecuteExW(ctypes.byref(info)):
         error = ctypes.get_last_error()
         cleanup_probe()
@@ -181,6 +204,7 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
             raise RuntimeError("Ошибка запуска служб. Проверьте data/logs/launcher.log.")
     finally:
         ctypes.windll.kernel32.CloseHandle(process)
+    finish_probe()
     return True
 
 
@@ -213,14 +237,17 @@ def show_gui(minimized: bool = False):
             return
         pid = proc.pid
         handle = None
-        for _ in range(100):
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
             found = find_gui(pid, visible=True)
             if found:
                 handle, pid = found
-                break
+                ui.SetForegroundWindow(wt.HWND(handle))
+                logging.info("Confirmed visible GUI PID %s HWND %s", pid, handle)
+                return
             if proc.poll() is not None:
                 break
-            time.sleep(.15)
+            time.sleep(.05)
         if not handle:
             if proc.poll() is None:
                 proc.terminate()
@@ -228,7 +255,7 @@ def show_gui(minimized: bool = False):
     else:
         raise RuntimeError("Отсутствует Ga4iVPN.exe. Распакуйте весь архив или соберите Skathi.")
     for _ in range(50):
-        time.sleep(.1)
+        time.sleep(.05)
         if find_gui(pid, visible=True):
             ui.SetForegroundWindow(wt.HWND(handle))
             logging.info("Confirmed visible GUI PID %s HWND %s", pid, handle)
@@ -244,7 +271,7 @@ if __name__ == "__main__":
     try:
         if "--services" in sys.argv[1:]:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            start_services()
+            start_services(ensure_probe="--no-probe" not in sys.argv[1:])
         else:
             from core.store import verify_binaries
             verify_binaries()
