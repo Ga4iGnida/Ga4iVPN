@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="174" viewBox="0 0 1080 174" role="img" aria-labelledby="name">
+<title id="name">RU Relay · PC → Moscow (Relay) → Helsinki (Exit) → Internet</title>
+<defs>
+  <g id="server" fill="#424c5c" stroke="#e8e4d6" stroke-width="4">
+    <path d="M-32 0h64v25h-64zM-32 32h64v25h-64z"/>
+    <path fill="currentColor" stroke="none" d="M-24 9h8v8h-8zM-24 41h8v8h-8z"/>
+    <path stroke="#b6bdc9" d="M-3 13h26M-3 45h26"/>
+  </g>
+  <g id="line" stroke="#737f90" stroke-width="4">
+    <path stroke-dasharray="8 6" d="M0 0h158"/>
+    <path stroke="#fabc59" fill="none" d="M152-10l10 10-10 10"/>
+  </g>
+</defs>
+<path fill="#171c23" d="M0 0h1080v174H0z"/>
+<g transform="translate(129 29)">
+ <path stroke="#e8e4d6" stroke-width="4" fill="#353c46" d="M-37 0h74v46h-74zM-8 46v10h16V46M-23 56h46"/>
+ <path stroke="#99dca1" stroke-width="5" fill="none" d="M-23 13l10 10-10 10M-5 32h21"/>
+</g>
+<use href="#line" x="182" y="58"/><use href="#line" x="455" y="58"/><use href="#line" x="728" y="58"/>
+<use href="#server" color="#ffbc54" x="402" y="29"/><use href="#server" color="#99dca1" x="675" y="29"/>
+<g transform="translate(948 57)" fill="none" stroke="#e8e4d6" stroke-width="4">
+ <circle r="31"/><ellipse rx="14" ry="31"/><path d="M-29-11H29M-29 11H29"/>
+</g>
+<g text-anchor="middle" font-family="Consolas,monospace" font-size="24" font-weight="bold" fill="#f3edde">
+ <text x="129" y="128">PC</text><text x="402" y="120" fill="#ffbc54">RU RELAY</text>
+ <text x="675" y="120" fill="#99dca1">EXIT</text><text x="948" y="128">INTERNET</text>
+ <g fill="#c6ced9" font-size="20" font-weight="normal"><text x="402" y="149">Moscow</text><text x="675" y="149">Helsinki</text></g>
+</g>
+</svg>

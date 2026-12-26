@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="242" viewBox="0 0 1200 242" role="img" aria-labelledby="title">
+<title id="title">Ga4iVPN — Dungeon Arcade</title>
+<defs>
+  <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path fill="#343a43" d="M0 0h3v3H0z"/></pattern>
+  <pattern id="rail" width="20" height="8" patternUnits="userSpaceOnUse"><path fill="#fabc59" d="M4 0h12L8 8H-4z"/></pattern>
+  <linearGradient id="gold" x2="0" y2="1"><stop stop-color="#ffe8a0"/><stop offset=".48" stop-color="#ffce6e"/><stop offset=".49" stop-color="#ffb446"/><stop offset="1" stop-color="#fa8536"/></linearGradient>
+  <linearGradient id="ivory" x2="0" y2="1"><stop stop-color="#fff9e4"/><stop offset=".48" stop-color="#fff5da"/><stop offset=".49" stop-color="#e4dfcc"/><stop offset="1" stop-color="#bbbabe"/></linearGradient>
+  <g id="name" fill-rule="evenodd">
+    <path d="M12 0H84V20H24V76H60V58H42V38H84V96H12V84H0V12H12Z"/>
+    <path transform="translate(96)" d="M0 96V24H12V12H24V0H60V12H72V24H84V96H60V68H24V96ZM24 48H60V28H48V18H36V28H24Z"/>
+    <path transform="translate(192)" d="M48 0H72V54H86V74H72V96H48V74H0V42H12V28H24V14H36V0ZM48 24H36V38H24V54H48Z"/>
+    <path transform="translate(292)" d="M0 0H24V20H0ZM0 32H24V96H0Z"/>
+  </g>
+  <g id="vpn" fill-rule="evenodd">
+    <path d="M0 0H24V58H36V74H48V58H60V0H84V62H72V78H60V96H24V78H12V62H0Z"/>
+    <path transform="translate(96)" d="M0 0H72V12H84V56H72V68H24V96H0ZM24 20V48H60V20Z"/>
+    <path transform="translate(192)" d="M0 96V0H24V14H36V28H48V42H60V0H84V96H60V72H48V58H36V44H24V96Z"/>
+  </g>
+  <path id="star" d="M8 0h4v8h8v4h-8v8H8v-8H0V8h8z"/>
+  <g id="key"><path fill="#0c1017" d="M0 4h6V0h34v4h6v20H0z"/><path fill="#bd532d" d="M4 10h38v10H4z"/><path fill="#ffb952" d="M4 6h6V3h26v3h6v7H4z"/><path fill="#fff3ba" d="M9 6h14v4H9z"/></g>
+</defs>
+<path fill="#15191f" d="M0 0h1200v242H0z"/>
+<path fill="url(#grid)" d="M0 0h1200v242H0z"/>
+<path fill="#272d36" d="M810 0h390v242H690z"/>
+<path fill="#343c48" d="M840 0h30L750 242h-30zM885 0h8L773 242h-8z"/>
+<path fill="url(#rail)" d="M0 0h340v8H0zM860 234h340v8H860z"/>
+<g transform="translate(74 46) skewX(-9)">
+  <g stroke="#0a0c11" stroke-width="10" transform="translate(0 11)"><use xlink:href="#name"/><use xlink:href="#vpn" x="336"/></g>
+  <use xlink:href="#name" y="9" fill="#655f6b"/><use xlink:href="#vpn" x="336" y="9" fill="#954223"/>
+  <use xlink:href="#name" fill="url(#ivory)"/><use xlink:href="#vpn" x="336" fill="url(#gold)"/>
+</g>
+<path d="M58 179h9v5h7v5h7v5h-7v5h-7v5h-9z" fill="#99dca1"/>
+<text x="99" y="202" fill="#f7bf62" font-family="Consolas,monospace" font-size="29" font-weight="bold" letter-spacing="8">DUNGEON ARCADE</text>
+<path fill="#555e68" d="M471 185h183v4H471zM471 195h183v4H471z"/>
+<g transform="translate(830 16)">
+  <path fill="#11161d" d="M0 181h12v-34h18v-24h244v24h18v34h16v20H0z"/>
+  <path fill="#717a84" d="M20 145h264v42H20z"/><path fill="#393e48" d="M20 155h264v34H20z"/>
+  <path fill="#d2cfc0" d="M35 128h234v9h12v12H23v-12h12z"/>
+  <path fill="#12171d" d="M48 124h83v16H48zM63 113h54v14H63z"/>
+  <path fill="#0f131b" d="M74 63h30v56H74z"/><path fill="#8f98a9" d="M81 63h16v53H81z"/><path fill="#e1e3d9" d="M81 68h6v47h-6z"/>
+  <path fill="#10151c" d="M66 3h46v9h12v12h9v46h-9v12h-12v9H66v-9H54V70h-9V24h9V12h12z"/>
+  <path fill="#a93835" d="M68 10h42v9h9v11h7v35h-9v11h-11v8H72v-8H61V65h-9V30h7V19h9z"/>
+  <path fill="#ff795e" d="M68 10h42v9h9v36h-10v10H97v7H73V62H61V51h-9V30h7V19h9z"/>
+  <path fill="#ffe5ae" d="M71 21h23v8H79v8h-8v9h-9V30h9z"/>
+  <use xlink:href="#key" x="149" y="113"/><use xlink:href="#key" x="208" y="113"/>
+  <path fill="#131920" d="M35 165h115v12H35zM225 165h43v12h-43z"/>
+  <path fill="#99dca1" d="M39 168h16v6H39zM60 168h16v6H60zM81 168h16v6H81zM102 168h16v6h-16zM229 168h12v6h-12z"/>
+  <path fill="#8a94a5" d="M248 168h15v6h-15z"/>
+  <use xlink:href="#star" fill="#ffbc54" x="163" y="22"/><use xlink:href="#star" fill="#fff3c9" x="226" y="69"/><use xlink:href="#star" fill="#99dca1" x="6" y="78"/>
+</g>
+</svg>

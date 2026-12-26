@@ -1,0 +1,157 @@
+<p align="center"><a href="./README.md">RU · Русский</a>　│　<strong>EN · English</strong></p>
+
+![Ga4iVPN — Dungeon Arcade](docs/images/dungeon.svg)
+
+<p align="center"><strong>A Windows x64 VPN client powered by sing-box and Xray</strong><br>
+Bring your own servers, compare latency and connect through one or two hops.</p>
+
+<p align="center">
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip"><strong>⬇ Download for Windows x64 · 2.6.0 · ZIP, 116 MiB</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip.sha256">SHA-256</a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">All releases</a>
+</p>
+
+<p align="center"><a href="#installation">Installation</a>　·　<a href="#first-connection">First connection</a>　·　<a href="#ru-relay">RU Relay</a>　·　<a href="#choose-your-fighter">Fighters</a>　·　<a href="#troubleshooting">Help</a></p>
+
+![Dungeon Arcade with Billy, a Moscow to Helsinki route and service checks](docs/images/arcade.png)
+
+*Ga4iVPN 2.6.0. All screenshots use sample servers and measurements. The app interface is in Russian. This guide includes the Russian labels you need.*
+
+**You need a subscription or server credentials from your provider.** The ZIP includes Python, its libraries, sing-box, Xray, Wintun and geodata. No build tools or WebView2 installation required.
+
+## Installation
+
+1. Download the ZIP above. On the release page, look for `Ga4iVPN-2.6.0-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
+2. Verify the SHA-256 checksum before running anything. Extract the entire archive to a personal folder where other users cannot modify the files.
+3. **For a portable launch**, double-click `start.bat`. Approve the Windows UAC prompt for the network service. The client window opens automatically.
+
+<details>
+<summary><strong>Verify the download in PowerShell</strong></summary>
+
+Open PowerShell in the folder containing the ZIP and run the following command.
+
+```powershell
+Get-FileHash .\Ga4iVPN-2.6.0-win-x64.zip -Algorithm SHA256
+```
+
+Compare the `Hash` field with the [release checksum](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.0/Ga4iVPN-2.6.0-win-x64.zip.sha256), ignoring letter case. Stop if the values differ. The app has no Authenticode signature.
+
+</details>
+
+<details>
+<summary><strong>Install in Program Files and add a Start menu shortcut</strong></summary>
+
+For a permanent installation, you can separate application files from user data. Exit the previous version from the system tray and back up your `data` folder. Open PowerShell **as administrator** in the extracted folder containing `start.bat`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\install.ps1
+```
+
+The [installer](packaging/install.ps1) places the app in `%ProgramFiles%\Ga4iVPN`, stores user data in `%LOCALAPPDATA%\Ga4iVPN\data` and adds **Ga4iVPN** to the Start menu. You can uninstall it from Windows Settings under Installed apps.
+
+</details>
+
+## First connection
+
+**Have a subscription URL?** Copy it and click **Вставить из буфера и подключиться** (paste and connect) on the empty server screen. The client imports the list and starts server selection.
+
+**Prefer to choose a server yourself?** Press <kbd>Ctrl</kbd> + <kbd>I</kbd>, paste a link or configuration and click **Добавить серверы** (add servers). Open **Серверы** (servers), click **Замерить пинг** (measure latency) and select a row. The server name and connection status appear at the top.
+
+Supported formats include HTTP(S) subscriptions, VLESS, VMess, Trojan, Shadowsocks, TUIC and Hysteria2 links, sing-box JSON and Clash YAML. Transport support depends on the core.
+
+| Task | Where to find it |
+| --- | --- |
+| Find a server, change its core or assign a role | <kbd>Ctrl</kbd> + <kbd>F</kbd>, then the **•••** menu on the server row |
+| Check ChatGPT, Gemini, DeepSeek, YouTube and Steam | **Чек сервисов** for the selected server |
+| Refresh subscriptions or set a schedule | **Импорт → Обновить подписки**. The history lists added, removed and changed entries |
+| Route apps and domains separately | **Split-TUN** supports country, domain, IP/CIDR, process and executable path rules |
+| Recover after sleep or a network change | **Настройки → Автовосстановление соединения** |
+| Start with Windows, connect on launch or transfer a profile | **Настройки** (settings) |
+| Keep the tunnel active in the background | Close the window to hide it in the tray. Choose **Выход (выключить VPN)** in the tray to stop the services |
+
+## Routing profiles
+
+Open **Split-TUN → Режим маршрутизации** (routing mode). A single server is enough to get started.
+
+| Mode | Traffic path |
+| --- | --- |
+| **RU Direct** | By default, Russian destinations go directly to the network. Other traffic goes through the VPN. Adjust these rules in Split-TUN. |
+| **RU Exit** | Uses the selected server as a full-tunnel exit. Choose a server in Russia if you need a Russian IP address. |
+| **RU Relay** | The connection goes through an intermediate **Relay** before reaching the **Exit**. The destination sees the exit address. |
+
+### RU Relay
+
+![Two-hop connection from a PC through Moscow and Helsinki to the internet](docs/images/route.svg)
+
+For this example, use **Moscow** and **Helsinki**. You need two different servers that support a common core. Confirm their locations with your provider. The `[RELAY]` and `[EXIT]` labels are manual tags and do not verify geography.
+
+1. Import both servers. Disconnect any active VPN session before changing the route.
+2. In **Split-TUN**, choose **RU Relay**. Select **Moscow** in the intermediate server field.
+3. Start with **Весь трафик через RU Relay** (full tunnel) and MTU **1400**. Click **Сохранить режим** (save mode).
+4. Return to **Серверы** and click **Helsinki**. This selection determines the exit. Look for `Moscow → Helsinki` and **VPN подключён** (VPN connected) at the top.
+
+You can also route Russian destinations directly or use custom Split-TUN rules. If automatic selection is on, check the selected exit. The balancer excludes the relay itself but can choose any other compatible server.
+
+<details>
+<summary>Show the RU Relay settings</summary>
+
+![Relay selection, split routing modes and chain MTU](docs/images/relay.png)
+
+</details>
+
+> [!IMPORTANT]
+> If a subscription refresh removes the selected relay, the client stops the chain. After a failed start, rollback is restricted to the same relay. This is not a system-wide kill switch. Windows may route traffic directly after the tunnel stops. DNS and IPv6 behavior during outages, wake from sleep and network changes still needs live testing.
+
+## Choose your fighter
+
+<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. Click **ϟ** to start a scan and enable background balancing. In **Настройки** you can unlink the fighter from the selection mode.
+
+| Fighter | Mode | How it works |
+| --- | --- | --- |
+| **Billy** | Самый быстрый · Fastest | Compares HTTP 204 latency. A healthy connection only switches for an improvement of more than 15% and at least 20 ms. |
+| **Van** | По сервисам · Services | Requires every selected service to work, then compares connection quality. An empty selection means all five services. |
+| **Ricardo** | По кругу · Rotate | Cycles through up to three top candidates in list order, respecting the configured cooldown. |
+
+The default interval for active server checks is 45 seconds. Extended checks run on connection, after a failure or roughly every five minutes. They test service availability and, when Performance Check is enabled, download 256 KB to measure throughput and time to first byte. The percentage beside the latency shows the share of successful probes over 24 hours.
+
+<details>
+<summary><strong>Compact mode without portraits or voice clips</strong></summary>
+
+Enable **Настройки → Компактный классический вид**. The same panel lets you select the balancing mode directly.
+
+![Compact view showing server availability statistics](docs/images/compact.png)
+
+</details>
+
+## Troubleshooting
+
+- **Cannot reach the core.** Exit the previous copy from the tray. Use `start.bat` or the Start menu shortcut and approve UAC. Two copies share the same local ports.
+- **The chain will not connect.** Check that the relay and exit are different, reachable and compatible with the same core. Open **Журнал** (log) for details.
+- **Need to report a problem?** Select **Журнал → Экспорт диагностики** (export diagnostics). Review the ZIP before sharing. Keep your `data` folder, subscription links, keys and API token private.
+- **Updating.** Open **Настройки → Проверить обновления** (check for updates). The client verifies the downloaded ZIP against its SHA-256 checksum. Exit from the tray and back up your data before replacing files.
+
+<details>
+<summary><strong>Development, builds and network testing</strong></summary>
+
+The native Skathi interface lives in [skathi/src](skathi/src). The [daemon](daemon.py) controls the tunnel and balancer on `127.0.0.1:17777`. The [probe service](probe_service.py) runs on `127.0.0.1:17778`. The local API uses a bearer token.
+
+Build on Windows x64 with Python 3.12+, Node.js and Bun. To run from source, copy `deps` from the release ZIP into the project root.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+node --test tests/arcade.test.cjs
+cd skathi
+bun install --frozen-lockfile
+bun run typecheck
+bun run check
+bun run publish
+cd ..
+python packaging/portable.py C:\BuildCache\Ga4iVPN skathi/dist/release
+```
+
+[CI](.github/workflows/ci.yml) checks the code and generated RU Relay configurations for both cores. Live tests still need to cover core and exit switching, relay and exit outages, DNS and IPv6, Windows sleep, Wi-Fi ↔ Ethernet changes, TLS fragmentation and recovery after a failed Split-TUN change.
+
+</details>
+
+[MIT](LICENSE) · [sing-box](https://github.com/SagerNet/sing-box/tree/v1.14.11) · [Xray-core](https://github.com/XTLS/Xray-core/tree/v26.12.22) · [Fonts](web/fonts) · [Voice sources](web/voices/sources.json) · [CI](https://github.com/Ga4iGnida/Ga4iVPN/actions/workflows/ci.yml)
