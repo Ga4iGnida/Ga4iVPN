@@ -428,30 +428,73 @@ def _probe_on_http_port(
 
 
 def _probe_xray_node(
-    node: dict[str, Any],
+    node: dict[str, Any] | None,
     settings: dict[str, Any],
     phys: dict[str, str],
     services: list[dict[str, str]],
     full_services: bool,
     perf_check: bool = False,
+    *,
+    relay_node: dict[str, Any] | None = None,
+    relay_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    http_port = find_free_port()
-    ob = normalize_xray_outbound(node["outbound_xr"])
-    ob["tag"] = "proxy"
-    if phys.get("ip"):
-        ob["sendThrough"] = phys["ip"]
+    used_ports: set[int] = set()
+    http_port = find_free_port(used_ports)
+    used_ports.add(http_port)
+    inbounds: list[dict[str, Any]] = []
+    outbounds: list[dict[str, Any]] = []
+    rules: list[dict[str, Any]] = []
+    relay_port: int | None = None
+
+    def _strip(o: dict[str, Any]) -> None:
+        o.pop("sendThrough", None)
+        o.pop("proxySettings", None)
+        rs = o.get("streamSettings")
+        if isinstance(rs, dict) and isinstance(rs.get("sockopt"), dict):
+            for f in ("dialerProxy", "interface", "mark"):
+                rs["sockopt"].pop(f, None)
+
+    if relay_node and relay_node.get("outbound_xr"):
+        r_ob = normalize_xray_outbound(relay_node["outbound_xr"])
+        _strip(r_ob)
+        r_ob["tag"] = "ru-relay"
+        if phys.get("ip"):
+            r_ob["sendThrough"] = phys["ip"]
+        outbounds.append(r_ob)
+        relay_port = find_free_port(used_ports)
+        used_ports.add(relay_port)
+        inbounds.append({"tag": "in-relay", "listen": "127.0.0.1", "port": relay_port, "protocol": "http", "settings": {}})
+        rules.append({"type": "field", "inboundTag": ["in-relay"], "outboundTag": "ru-relay"})
+
+    if node and node.get("outbound_xr"):
+        ob = normalize_xray_outbound(node["outbound_xr"])
+        _strip(ob)
+        ob["tag"] = "proxy"
+        if relay_node and relay_node.get("outbound_xr"):
+            ob.setdefault("streamSettings", {}).setdefault("sockopt", {})["dialerProxy"] = "ru-relay"
+        elif phys.get("ip"):
+            ob["sendThrough"] = phys["ip"]
+        outbounds.insert(0, ob)
+        inbounds.append({"tag": "http-in", "listen": "127.0.0.1", "port": http_port, "protocol": "http", "settings": {}})
+        rules.append({"type": "field", "inboundTag": ["http-in"], "outboundTag": "proxy"})
+
     direct_ob: dict[str, Any] = {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}}}
     if phys.get("ip"):
         direct_ob["sendThrough"] = phys["ip"]
-    cfg = {
+    outbounds.append(direct_ob)
+    cfg: dict[str, Any] = {
         "log": {"loglevel": "error"},
-        "inbounds": [{"tag": "http-in", "listen": "127.0.0.1", "port": http_port, "protocol": "http", "settings": {}}],
-        "outbounds": [ob, direct_ob],
+        "inbounds": inbounds,
+        "outbounds": outbounds,
     }
-    cfg_path = write_runtime_json(f"_probe_xr_{node['id']}_{http_port}.json", cfg)
+    if rules:
+        cfg["routing"] = {"domainStrategy": "AsIs", "rules": rules}
+    tag_name = node["id"] if node else f"relay_{relay_node['id'] if relay_node else 'none'}"
+    cfg_path = write_runtime_json(f"_probe_xr_{tag_name}_{http_port}.json", cfg)
     env = os.environ.copy()
     env["XRAY_LOCATION_ASSET"] = str(Path(settings["geoip_dat_path"]).parent)
     proc = None
+    timeout = float(settings.get("ping_timeout_sec", 5.0))
     try:
         proc = subprocess.Popen(
             [settings["xray_path"], "run", "-c", str(cfg_path)],
@@ -463,9 +506,21 @@ def _probe_xray_node(
         assign_pid_to_job(proc.pid)
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_PROCS.add(proc)
-        if not _wait_port(http_port, 3.5):
+        check_ports = ([relay_port] if relay_port is not None else []) + ([http_port] if node else [])
+        if not check_ports or not all(_wait_port(p, 3.5) for p in check_ports):
             return {"http204_ms": None, "http204_ok": False, "http204_reason": "probe error", "jitter_ms": None, "ttfb_ms": None, "speed_mbps": None, "perf_ok": False, "perf_score": 0, "avg_ms": None, "services": [], "summary": "Xray probe не стартовал"}
-        return _probe_on_http_port(http_port, services, float(settings.get("ping_timeout_sec", 5.0)), full_services, perf_check=perf_check)
+        if relay_port is not None and relay_out is not None and not relay_out:
+            r_res = _probe_on_http_port(relay_port, [], timeout, False, perf_check=False)
+            relay_out.update({
+                **r_res,
+                "phys_iface": phys.get("alias", ""),
+                "phys_ip": phys.get("ip", ""),
+                "phys_missing": not bool(phys.get("ip")),
+                "checked_at": int(time.time()),
+            })
+        if not node:
+            return dict(relay_out or {})
+        return _probe_on_http_port(http_port, services, timeout, full_services, perf_check=perf_check)
     finally:
         _stop_proc(proc)
         try:
@@ -591,10 +646,14 @@ def probe_nodes(
 
     sb_nodes: list[dict[str, Any]] = []
     xr_only_nodes: list[dict[str, Any]] = []
+    relay_can_sb = bool(relay_node and relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb"))
+    relay_can_xr = bool(relay_node and relay_node.get("outbound_xr"))
     for n in nodes:
-        if n.get("supports_singbox", True) and n.get("outbound_sb"):
+        if relay_node and n["id"] == relay_node["id"]:
+            continue
+        if n.get("supports_singbox", True) and n.get("outbound_sb") and (not relay_node or relay_can_sb):
             sb_nodes.append(n)
-        elif n.get("outbound_xr") and not relay_node:
+        elif n.get("outbound_xr") and (not relay_node or relay_can_xr):
             xr_only_nodes.append(n)
     phys_missing = not bool(phys.get("ip"))
 
@@ -617,8 +676,8 @@ def probe_nodes(
                     relay_out=relay_result,
                 )
             )
-    elif relay_node and relay_result is not None:
-        # Allow probing the relay node alone when no exit candidates were passed.
+    elif relay_node and relay_can_sb and not xr_only_nodes and relay_result is not None:
+        # Allow probing the sing-box relay node alone when no exit candidates were passed.
         _probe_sb_batch(
             [],
             settings,
@@ -636,17 +695,30 @@ def probe_nodes(
     if xr_only_nodes:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(xr_only_nodes))) as ex:
             futs = {
-                ex.submit(_probe_xray_node, n, settings, phys, services, full_services, perf_check): n["id"]
-                for n in xr_only_nodes
+                ex.submit(
+                    _probe_xray_node,
+                    n,
+                    settings,
+                    phys,
+                    services,
+                    full_services,
+                    perf_check,
+                    relay_node=relay_node if relay_can_xr else None,
+                    relay_out=relay_result if (relay_can_xr and idx == 0 and relay_result is not None and not relay_result) else None,
+                ): n["id"]
+                for idx, n in enumerate(xr_only_nodes)
             }
             for f, nid in futs.items():
                 xr_res = f.result()
                 results[nid] = {
                     **xr_res,
+                    "via_relay_id": relay_node["id"] if (relay_node and relay_can_xr) else None,
                     "phys_iface": phys.get("alias", ""),
                     "phys_ip": phys.get("ip", ""),
                     "phys_missing": phys_missing,
                     "checked_at": now,
                 }
+    elif relay_node and relay_can_xr and not relay_can_sb and relay_result is not None and not relay_result:
+        _probe_xray_node(None, settings, phys, [], False, False, relay_node=relay_node, relay_out=relay_result)
 
     return results

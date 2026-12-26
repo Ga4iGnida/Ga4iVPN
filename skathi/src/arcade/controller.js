@@ -430,7 +430,11 @@ function renderHero() {
   $("currentPing").textContent = typeof ms === "number"
     ? (typeof stab24 === "number" && stab24n >= 2 ? `${ms} мс · ${Math.round(stab24)}%` : `${ms} мс`)
     : "— мс";
-  if (typeof rMs === "number") $("currentPing").title = `Relay: ${rMs} мс · Цепочка: ${typeof ms === "number" ? ms + " мс" : "—"}`;
+  if (typeof rMs === "number") {
+    const rState = st.relay_status === "error" ? "сбой" : (st.relay_status === "ok" ? "OK" : st.relay_status || "");
+    const eState = st.exit_status === "error" ? "сбой" : (st.exit_status === "ok" ? "OK" : st.exit_status || "");
+    $("currentPing").title = `Relay: ${rMs} мс (${rState}) → Exit: ${typeof ms === "number" ? ms + " мс" : "—"} (${eState})`;
+  }
   const upEl = $("sessionUptime");
   if (upEl) upEl.textContent = online && st.connected_since ? formatDuration(st.connected_since) : "";
   const perfParts = [];
@@ -589,8 +593,9 @@ function renderNodes() {
         ...(typeof stab.success_rate_24h === "number" ? [`пробы 24ч: ${stab.success_rate_24h}%` + (typeof stab.avg_ms_24h === "number" ? ` (${stab.avg_ms_24h} мс)` : "")] : []),
         ...(typeof stab.success_rate_7d === "number" ? [`пробы 7д: ${stab.success_rate_7d}%` + (typeof stab.avg_ms_7d === "number" ? ` (${stab.avg_ms_7d} мс)` : "")] : []),
       ].join(" · ");
+      const roleTag = n.role === "relay" ? " [RELAY]" : (n.role === "exit" ? " [EXIT]" : "");
       return box("happ-row" + (isSelected ? " selected" : ""), [
-        box("row-title", [element("span", "dot " + dotCls, isSelected ? "▶" : ""), element("span", "row-name", n.name)]),
+        box("row-title", [element("span", "dot " + dotCls, isSelected ? "▶" : ""), element("span", "row-name", n.name + roleTag)]),
         element("div", "row-addr", addr, {title:addr}),
         element("span", "engine", n.engine),
         element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
@@ -743,14 +748,14 @@ function renderRoutingMode() {
   fields.classList.toggle("hidden", profile !== "ru_relay");
   if (selSplit) selSplit.value = rr.split_mode || "full_tunnel";
   if (mtuEl) mtuEl.value = String(rr.chain_mtu || 1400);
-  const candidates = (STATE.nodes || []).filter(n => n.supports_singbox !== false);
+  const candidates = (STATE.nodes || []).filter(n => n.supports_singbox !== false || n.supports_xray === true);
   candidates.sort((a, b) => ((b.role === "relay") ? 1 : 0) - ((a.role === "relay") ? 1 : 0));
   selRelay.replaceChildren(
     element("option", "", "— выберите RU Relay —", { value: "" }),
     ...candidates.map(n => element(
       "option",
       "",
-      `${n.role === "relay" ? "[Relay] " : ""}${n.name}`,
+      `${n.role === "relay" ? "[Relay] " : ""}${n.supports_singbox === false ? "[Xray] " : ""}${n.name}`,
       { value: n.id },
     )),
   );

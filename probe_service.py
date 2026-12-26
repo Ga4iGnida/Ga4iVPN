@@ -66,8 +66,8 @@ class ProbeHandler(BaseHTTPRequestHandler):
             relay_node = None
             if relay_node_id:
                 relay_node = next((n for n in all_nodes if n["id"] == relay_node_id), None)
-                if not relay_node or not relay_node.get("supports_singbox", True) or not relay_node.get("outbound_sb"):
-                    return send_json(self, 400, {"ok": False, "error": "Выбранный RU Relay не найден или не поддерживается sing-box"})
+                if not relay_node or not ((relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb")) or relay_node.get("outbound_xr")):
+                    return send_json(self, 400, {"ok": False, "error": "Выбранный RU Relay не найден или не поддерживается ни одним ядром"})
             nodes = all_nodes
             if node_ids:
                 want = set(node_ids)

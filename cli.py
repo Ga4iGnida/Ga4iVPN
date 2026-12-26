@@ -62,7 +62,8 @@ def main() -> None:
         for n in res.get("nodes") or []:
             p = n.get("probe") or {}
             ms = p.get("http204_ms")
-            print(f"{n['id']:18} [{n['group']:14}] [{n['engine']:8}] {str(ms)+'ms' if ms else '---':7} {n['name']}")
+            role = f" [{n['role']}]" if n.get("role") in ("relay", "exit") else ""
+            print(f"{n['id']:18} [{n['group']:14}] [{n['engine']:8}] {str(ms)+'ms' if ms else '---':7} {n['name']}{role}")
     elif cmd == "start":
         print(json.dumps(call("POST", "/api/connect", {"node_id": arg}), ensure_ascii=False, indent=2))
     elif cmd == "stop":

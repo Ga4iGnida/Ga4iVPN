@@ -267,17 +267,21 @@ class Supervisor:
                     self._exit_status = "error"
                     self._emit_status()
                     return {"ok": False, "error": "RU Relay и зарубежный Exit не могут быть одним и тем же сервером."}
-                if not relay_node.get("supports_singbox", True) or not relay_node.get("outbound_sb"):
-                    self._chain_error = "Relay не поддерживается sing-box"
-                    self._relay_status = "error"
+                relay_sb = bool(relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb"))
+                exit_sb = bool(node.get("supports_singbox", True) and node.get("outbound_sb"))
+                relay_xr = bool(relay_node.get("outbound_xr"))
+                exit_xr = bool(node.get("outbound_xr"))
+                # Prefer sing-box for cleaner detour/DNS/hot-switch; fall back to Xray only when required and both support Xray.
+                if relay_sb and exit_sb and (node.get("engine") != "xray" or not (relay_xr and exit_xr)):
+                    engine = "sing-box"
+                elif relay_xr and exit_xr:
+                    engine = "xray"
+                else:
+                    self._chain_error = "Несовместимые ядра Relay и Exit"
+                    self._relay_status = "error" if not (relay_sb or relay_xr) else "idle"
+                    self._exit_status = "error" if not (exit_sb or exit_xr) else "idle"
                     self._emit_status()
-                    return {"ok": False, "error": "Выбранный RU Relay не поддерживается sing-box (цепочки сейчас работают только на sing-box)."}
-                if not node.get("supports_singbox", True) or not node.get("outbound_sb"):
-                    self._chain_error = "Exit не поддерживается sing-box"
-                    self._exit_status = "error"
-                    self._emit_status()
-                    return {"ok": False, "error": "Выбранный Exit-сервер не поддерживается sing-box (выберите другой Exit или отключите RU Relay)."}
-                engine = "sing-box"
+                    return {"ok": False, "error": "Выбранные RU Relay и Exit не имеют общего поддерживаемого ядра (оба должны поддерживать sing-box или оба — Xray)."}
             else:
                 # Pick engine honestly
                 engine = node.get("engine") or "sing-box"
@@ -393,15 +397,22 @@ class Supervisor:
                     return _restore_backup_and_abort(f"Ошибка конфига sing-box: {err}")
                 cmd = [settings["sing_box_path"], "run", "-c", str(cfg_path)]
             else:
-                cfg = build_xray_config(
-                    node,
-                    split,
-                    settings,
-                    tun_mode=tun_mode,
-                    bind_ip=phys.get("ip") or None,
-                    bind_interface=phys.get("alias") or None,
-                    routing_profile=routing_profile,
-                )
+                try:
+                    cfg = build_xray_config(
+                        node,
+                        split,
+                        settings,
+                        tun_mode=tun_mode,
+                        bind_ip=phys.get("ip") or None,
+                        bind_interface=phys.get("alias") or None,
+                        routing_profile=routing_profile,
+                        relay_node=relay_node,
+                        split_mode=split_mode,
+                    )
+                except ValueError as exc:
+                    self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
+                    self._emit_status()
+                    return _restore_backup_and_abort(str(exc))
                 cfg_path = write_runtime_json("active_xray.json", cfg)
                 ok, err = self.validate_config("xray", cfg_path)
                 if not ok:
@@ -485,7 +496,10 @@ class Supervisor:
                     if routing_profile == "ru_relay":
                         self._relay_status = "error"
                         self._exit_status = "error"
-                        self._chain_error = res["error"][:160]
+                        hint = ""
+                        if split_mode != "full_tunnel" and "rule-set" in res.get("raw_err", "").lower():
+                            hint = " (не удалось скачать .srs rule-set — попробуйте режим «Весь трафик через RU Relay»)"
+                        self._chain_error = (res["error"] + hint)[:200]
                         self._emit_status()
                 return {"ok": False, "rolled_back": rolled_back, "error": res["error"]}
 
@@ -979,9 +993,15 @@ class Supervisor:
             mode = auto.get("mode", "fastest")
             perf = bool(auto.get("perf_check", True))
             if is_relay_mode:
+                relay_obj = next((n for n in self.store.get_nodes() if n["id"] == relay_id_now), None)
+                can_sb = bool(relay_obj and relay_obj.get("supports_singbox", True) and relay_obj.get("outbound_sb"))
+                can_xr = bool(relay_obj and relay_obj.get("outbound_xr"))
                 scan = [
                     n for n in self.store.get_nodes()
-                    if n.get("supports_singbox", True) and n.get("outbound_sb") and n.get("id") != relay_id_now
+                    if n.get("id") != relay_id_now and (
+                        (can_sb and n.get("supports_singbox", True) and n.get("outbound_sb"))
+                        or (can_xr and n.get("outbound_xr"))
+                    )
                 ]
             else:
                 scan = [n for n in self.store.get_nodes()

@@ -24,6 +24,33 @@ jobs:
       - name: Run Python unit tests
         run: python -m unittest discover -s tests -v
 
+      - name: Verify RU Relay config invariants
+        run: |
+          python -c "
+          from core import builders, store
+          s = store.default_settings()
+          sp = store.default_split_tun()
+          relay = {'id':'ru1','name':'RU','supports_singbox':True,'supports_xray':True,'outbound_sb':{'type':'vless','server':'ru.example.ru','server_port':443,'uuid':'11111111-1111-4111-8111-111111111111','detour':'evil','domain_resolver':'evil','tls':{'enabled':True,'server_name':'ru.example.ru'}},'outbound_xr':{'protocol':'vless','settings':{'address':'ru.example.ru','port':443,'id':'11111111-1111-4111-8111-111111111111','encryption':'none'},'streamSettings':{'network':'tcp','security':'tls','sockopt':{'dialerProxy':'evil'}}}}
+          exit1 = {'id':'de1','name':'DE','supports_singbox':True,'supports_xray':True,'outbound_sb':{'type':'vless','server':'de.example.com','server_port':443,'uuid':'22222222-2222-4222-8222-222222222222','detour':'evil','tls':{'enabled':True,'server_name':'www.microsoft.com'}},'outbound_xr':{'protocol':'vless','settings':{'address':'de.example.com','port':443,'id':'22222222-2222-4222-8222-222222222222','encryption':'none'},'streamSettings':{'network':'tcp','security':'tls','sockopt':{'dialerProxy':'evil'}}}}
+          s['dpi'] = {'enabled': True, 'packets':'tlshello','length':'100-200','interval':'10-20'}
+          for sm in ('full_tunnel','ru_direct_relay','custom_split'):
+              cfg, tmap = builders.build_singbox_config([relay, exit1], 'de1', sp, s, tun_mode=True, use_remote_rulesets=False, routing_profile='ru_relay', relay_node=relay, split_mode=sm)
+              obs = {o['tag']: o for o in cfg['outbounds']}
+              assert 'ru1' not in tmap and 'de1' in tmap
+              assert obs['ru-relay'].get('domain_resolver') == 'bootstrap' and obs['ru-relay']['tls'].get('fragment') is True
+              assert obs['DE'].get('detour') == 'ru-relay' and 'fragment' not in obs['DE'].get('tls',{})
+              assert obs['ChainExit']['interrupt_exist_connections'] is True
+              assert cfg['route']['default_domain_resolver'] == 'dns-exit'
+              assert any(r.get('ip_is_private') is True for r in cfg['route']['rules'])
+          xcfg = builders.build_xray_config(exit1, sp, s, tun_mode=True, bind_ip='192.0.2.10', routing_profile='ru_relay', relay_node=relay, split_mode='full_tunnel')
+          xobs = {o['tag']: o for o in xcfg['outbounds']}
+          assert 'sendThrough' not in xobs['proxy'] and xobs['proxy']['streamSettings']['sockopt']['dialerProxy'] == 'ru-relay'
+          assert xobs['ru-relay']['sendThrough'] == '192.0.2.10' and xobs['ru-relay']['streamSettings']['sockopt']['dialerProxy'] == 'fragment'
+          assert xcfg['dns']['tag'] == 'dns-internal'
+          assert xcfg['dns']['servers'][0] == {'address': 'localhost', 'domains': ['full:ru.example.ru']}
+          print('OK: RU Relay invariants verified')
+          "
+
       - name: Validate portable.lock.json
         shell: pwsh
         run: |

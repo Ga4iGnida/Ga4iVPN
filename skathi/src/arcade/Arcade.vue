@@ -97,7 +97,7 @@
           <div id="ruRelayFields" class="hidden">
             <div class="grid-2">
               <label class="field-block">
-                <span class="field-label">RU Relay (промежуточный sing-box узел):</span>
+                <span class="field-label">RU Relay (промежуточный сервер):</span>
                 <select id="relayNodeSelect" class="input select" aria-label="RU Relay сервер"></select>
               </label>
               <label class="field-block">

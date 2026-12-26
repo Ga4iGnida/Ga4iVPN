@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from pathlib import Path
@@ -284,7 +285,10 @@ def build_singbox_config(
         effective_split: dict[str, Any] = {"enabled": False}
     elif is_relay:
         if split_mode == "ru_direct_relay":
-            effective_split = default_split_tun()
+            effective_split = {
+                **default_split_tun(),
+                "proxy_override_domains": list(split.get("proxy_override_domains") or []),
+            }
         elif split_mode == "custom_split":
             effective_split = split
         else:
@@ -433,6 +437,32 @@ def normalize_xray_outbound(ob: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _strip_xr_forbidden(ob: dict[str, Any]) -> None:
+    ob.pop("sendThrough", None)
+    ob.pop("proxySettings", None)
+    raw_stream = ob.get("streamSettings")
+    if isinstance(raw_stream, dict) and isinstance(raw_stream.get("sockopt"), dict):
+        for forbidden in ("dialerProxy", "interface", "mark"):
+            raw_stream["sockopt"].pop(forbidden, None)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _xray_outbound_host(ob: dict[str, Any]) -> str:
+    settings = ob.get("settings")
+    if isinstance(settings, dict):
+        addr = settings.get("address")
+        if isinstance(addr, str) and addr.strip():
+            return addr.strip()
+    return ""
+
+
 def build_xray_config(
     node: dict[str, Any],
     split: dict[str, Any],
@@ -443,18 +473,47 @@ def build_xray_config(
     bind_ip: str | None = None,
     bind_interface: str | None = None,
     routing_profile: str = "ru_direct",
+    relay_node: dict[str, Any] | None = None,
+    split_mode: str = "full_tunnel",
 ) -> dict[str, Any]:
+    is_relay = routing_profile == "ru_relay"
+    if not node.get("outbound_xr"):
+        raise ValueError("Выбранный сервер не поддерживается Xray")
     ob = normalize_xray_outbound(node["outbound_xr"])
-    ob.pop("sendThrough", None)
-    ob.pop("proxySettings", None)
-    raw_stream = ob.get("streamSettings")
-    if isinstance(raw_stream, dict) and isinstance(raw_stream.get("sockopt"), dict):
-        for forbidden in ("dialerProxy", "interface", "mark"):
-            raw_stream["sockopt"].pop(forbidden, None)
+    _strip_xr_forbidden(ob)
     ob["tag"] = "proxy"
-    if bind_ip:
+
+    relay_ob: dict[str, Any] | None = None
+    relay_host = ""
+    if is_relay:
+        if not relay_node or not relay_node.get("outbound_xr"):
+            raise ValueError("RU Relay на Xray требует совместимый с Xray промежуточный сервер")
+        if relay_node.get("id") == node.get("id"):
+            raise ValueError("RU Relay и Exit не могут совпадать")
+        relay_ob = normalize_xray_outbound(relay_node["outbound_xr"])
+        _strip_xr_forbidden(relay_ob)
+        relay_ob["tag"] = "ru-relay"
+        if bind_ip:
+            relay_ob["sendThrough"] = bind_ip
+        relay_host = _xray_outbound_host(relay_ob)
+        ob.setdefault("streamSettings", {}).setdefault("sockopt", {})["dialerProxy"] = "ru-relay"
+    elif bind_ip:
         ob["sendThrough"] = bind_ip
-    effective_split = {"enabled": False} if routing_profile == "ru_exit" else split
+
+    if routing_profile == "ru_exit":
+        effective_split: dict[str, Any] = {"enabled": False}
+    elif is_relay:
+        if split_mode == "ru_direct_relay":
+            effective_split = {
+                **default_split_tun(),
+                "proxy_override_domains": list(split.get("proxy_override_domains") or []),
+            }
+        elif split_mode == "custom_split":
+            effective_split = split
+        else:
+            effective_split = {"enabled": False}
+    else:
+        effective_split = split
 
     direct_ob: dict[str, Any] = {
         "tag": "direct",
@@ -468,9 +527,10 @@ def build_xray_config(
     if tun_mode:
         base_tun = settings.get("tun_interface", "ga4ivpn-tun")
         xr_tun = f"{base_tun}-xr" if not base_tun.endswith("-xr") else base_tun
+        raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
         tun_settings: dict[str, Any] = {
             "name": xr_tun,
-            "MTU": min(9000, max(1280, int(settings.get("tun_mtu", 1500)))),
+            "MTU": min(9000, max(1280, int(raw_mtu))),
             "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"],
             "dns": ["1.1.1.1"],
             "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
@@ -511,7 +571,9 @@ def build_xray_config(
 
     extra_outbounds: list[dict[str, Any]] = []
     dpi = settings.get("dpi") or {}
-    stream = ob.get("streamSettings")
+    # Apply DPI fragmentation to the first hop facing the ISP (ru-relay when chained).
+    frag_target = relay_ob if relay_ob is not None else ob
+    stream = frag_target.get("streamSettings")
     if (
         tun_mode
         and dpi.get("enabled")
@@ -537,12 +599,18 @@ def build_xray_config(
         extra_outbounds.append(frag_ob)
 
     dns_cfg = {**_build_xray_dns(effective_split), "tag": "dns-internal"} if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]}
+    if tun_mode and is_relay and relay_host and not _is_ip_literal(relay_host):
+        # Bootstrap Relay's own domain locally to prevent DNS loops inside the chain.
+        servers = list(dns_cfg.get("servers") or [])
+        servers.insert(0, {"address": "localhost", "domains": [f"full:{relay_host.lower()}"]})
+        dns_cfg["servers"] = servers
     return {
         "log": {"loglevel": "warning"},
         "dns": dns_cfg,
         "inbounds": inbounds,
         "outbounds": [
             ob,
+            *([relay_ob] if relay_ob is not None else []),
             direct_ob,
             *extra_outbounds,
             *([{"tag": "dns-out", "protocol": "dns"}] if tun_mode else []),
