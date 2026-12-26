@@ -250,5 +250,5 @@ class PortableTests(unittest.TestCase):
                     self.assertEqual(current.get_prefs()["fighter"], 0)
                     current.save_prefs(dict(fighter=fighter, sound=False, linked=True))
                     with self.assertRaises(ValueError):
-                        current.save_prefs(dict(fighter=3, sound=True, linked=True))
+                        current.save_prefs(dict(fighter=4, sound=True, linked=True))
                     self.assertEqual(current.get_prefs()["fighter"], fighter)

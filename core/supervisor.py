@@ -872,14 +872,17 @@ class Supervisor:
             return {"ok": True, "started": True, "status": self.get_status()}
 
     def set_balancer_mode(self, mode: str, *, enabled: bool | None = None, trigger: bool = False) -> dict[str, Any]:
-        if mode not in ("fastest", "services", "rotate"):
+        if mode not in ("fastest", "services", "rotate", "manual"):
             return {"ok": False, "error": "Неверный режим балансера"}
         patch: dict[str, Any] = {"mode": mode}
-        if enabled is not None:
+        if mode == "manual":
+            patch["enabled"] = False
+            trigger = False
+        elif enabled is not None:
             patch["enabled"] = bool(enabled)
         with self.lock:
             self.save_settings({"auto_switch": patch})
-            self._balancer_last_action = f"Режим: {mode}"
+            self._balancer_last_action = "Ручной выбор" if mode == "manual" else f"Режим: {mode}"
             if trigger:
                 self.trigger_balancer(connect_if_idle=True)
             self._emit_status()
@@ -1086,7 +1089,7 @@ class Supervisor:
     def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         with self.lock:
             auto = self.store.get_settings().get("auto_switch") or {}
-            if generation != self._generation or (not force and not auto.get("enabled")):
+            if generation != self._generation or auto.get("mode") == "manual" or (not force and not auto.get("enabled")):
                 return
             nid = self.active_node_id if self.is_running() else None
             if not nid and not connect_if_idle:
