@@ -5,21 +5,24 @@ const voiceTimes = {
   ricardo: {select: 1091, connect: 1190, disconnect: 731, probe: 1486}
 };
 const sharedVoiceTimes = {wrong_door: 4122, five: 1036, import: 1685, shift: 1043, sorry: 1331};
-const BALANCER_MODES = ["fastest", "services", "rotate"];
+const BALANCER_MODES = ["fastest", "services", "rotate", "manual"];
 // Local arcade dialogue. Every line matches its original voice clip word-for-word.
 const fighters = [
   {name:"BILLY", select:"My fellow brothers!", connect:"I'm very glad I came!",
    disconnect:"Thank you!", probe:"Boy next door.",
-   label:"Самый быстрый", hint:"Фоновый балансер: минимальный пинг + Health/Perf"},
+   label:"Самый быстрый", hint:"Минимальный пинг (смена при выигрыше >15% и ≥20 мс)"},
   {name:"VAN", select:"Fucking slaves!", connect:"Their deep dark fantasies.",
    disconnect:"Fisting is 300 bucks.", probe:"WOO!",
-   label:"По сервисам", hint:"Фоновый балансер: сервисы + лучший Performance Score"},
+   label:"По сервисам", hint:"Проверяет отмеченные сервисы, затем лучший Performance Score"},
   {name:"RICARDO", select:"Aye papi!", connect:"Ass we can!",
    disconnect:"Take it, boy!", probe:"Mmm!",
-   label:"По кругу", hint:"Фоновый балансер: ротация топ-3 здоровых серверов"}
+   label:"По кругу", hint:"Ротация топ-3 здоровых серверов в порядке списка"},
+  {name:"MARK", select:"I'll show you who's boss of this gym.", connect:"Manual control.",
+   disconnect:"Resting.", probe:"Check.",
+   label:"Вручную", hint:"Без балансера и автопереключения — выбираешь сервер сам"}
 ];
 
-let fighter = 0, soundOn = true, linked = true, compactMode = false, volume = 100, lastVolume = 100;
+let fighter = 0, soundOn = true, linked = true, compactMode = false, volume = 100, lastVolume = 100, introSeen = false;
 let selectedMode = "fastest";
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
 let voiceQueue = Promise.resolve();
@@ -105,7 +108,7 @@ function sendArcade(method, ...args) {
   return voiceQueue;
 }
 function saveArcade() {
-  sendArcade("arcade_save", fighter, soundOn, linked, compactMode, volume);
+  sendArcade("arcade_save", fighter, soundOn, linked, compactMode, volume, introSeen);
 }
 function applyCompact() {
   $("hero")?.classList.toggle("compact", compactMode);
@@ -183,11 +186,16 @@ function updateProfile() {
 function chooseFighter(next, announce = true) {
   fighter = next % fighters.length;
   const actor = fighters[fighter];
-  $("portrait").style.backgroundPosition = (fighter * 50) + "% center";
+  const pct = fighters.length > 1 ? (fighter * 100) / (fighters.length - 1) : 0;
+  $("portrait").style.backgroundPosition = pct + "% center";
   $("fighterName").textContent = "◀ " + actor.name + " ▶";
+  const tip = `${actor.name} · ${actor.label}: ${actor.hint} · F2`;
+  if ($("fighter")) $("fighter").title = tip;
+  if ($("selectFighter")) $("selectFighter").title = tip;
   updateProfile();
   if (announce) {
     speak("select");
+    toast(`${actor.name} · ${actor.label}: ${actor.hint}`);
     saveArcade();
     syncBalancerMode(false);
   } else line(actor.select, "");
@@ -206,6 +214,7 @@ async function initArcade() {
   soundOn = prefs.sound !== false;
   linked = prefs.linked !== false;
   compactMode = prefs.compact === true;
+  introSeen = prefs.intro_seen === true;
   volume = Number.isInteger(prefs.volume) && prefs.volume >= 0 && prefs.volume <= 100 ? prefs.volume : 100;
   if (volume > 0) lastVolume = volume;
   showSound();
@@ -255,6 +264,10 @@ async function connectByProfile() {
   if (pending || !STATE.daemonUp) return;
   const mode = activeMode();
   const modeIdx = modeIndex(mode);
+  if (mode === "manual") {
+    toast("Ручной режим: выберите сервер в списке");
+    return;
+  }
   pending = "Подключение…";
   if ($("hero")) renderHero();
   try {
@@ -424,7 +437,7 @@ function renderHero() {
   $("statusLabel").textContent = pending || (!STATE.daemonUp ? "Нет связи с ядром" : online ? "VPN подключён" : "VPN отключён");
   $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
   btn.title = action;
-  $("quick").disabled = !!pending || !STATE.daemonUp || empty || !!_probeTimer;
+  if ($("quick")) $("quick").disabled = !!pending || !STATE.daemonUp || empty || !!_probeTimer;
   $("mode").textContent = !empty && (st.is_admin ?? STATE.is_admin) ? "TUN" : "";
   $("liveState").classList.toggle("ready", !!(STATE.daemonUp && (st.is_admin ?? STATE.is_admin)));
   $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : (st.is_admin ?? STATE.is_admin) ? "TUN доступен" : "Нет прав для TUN";
@@ -477,12 +490,16 @@ function renderHero() {
   const bal = st.balancer || {};
   const balEl = $("balancerState");
   if (balEl) {
-    const modeLabel = {fastest: "Быстрый", services: "Сервисы", rotate: "Ротация"}[bal.mode] || "Авто";
-    if (!STATE.daemonUp || !bal.enabled) balEl.textContent = "";
+    const modeLabel = {fastest: "Быстрый", services: "Сервисы", rotate: "Ротация", manual: "Ручной"}[bal.mode] || "Авто";
+    if (!STATE.daemonUp) balEl.textContent = "";
+    else if (bal.mode === "manual") balEl.textContent = "Ручной";
+    else if (!bal.enabled) balEl.textContent = "";
     else if (bal.state === "checking") balEl.textContent = `Авто (${modeLabel}) · проверка…`;
     else if (bal.state === "switching") balEl.textContent = `Авто (${modeLabel}) · переключение…`;
     else balEl.textContent = bal.last_action ? `Авто · ${bal.last_action}` : `Авто (${modeLabel})`;
-    balEl.title = bal.enabled ? `Фоновый балансер (${modeLabel}, perf=${bal.perf_check ? "ON" : "OFF"})` : "";
+    balEl.title = bal.mode === "manual"
+      ? "Ручной режим: балансер и автопереключение выключены"
+      : (bal.enabled ? `Фоновый балансер (${modeLabel}, perf=${bal.perf_check ? "ON" : "OFF"})` : "");
   }
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
   if ($("updateBadge") && !updateChecked && !lastUpdateUrl) {
@@ -1155,10 +1172,21 @@ async function init() {
     button.onclick = () => switchPanel(button.dataset.open);
   });
   $("home").onclick = $("close").onclick = () => switchPanel("nodes");
-  $("quick").onclick = connectByProfile;
+  if ($("quick")) $("quick").onclick = connectByProfile;
+  const closeIntro = () => {
+    $("introModal")?.classList.add("hidden");
+    if ($("introSkipCheck")?.checked && !introSeen) {
+      introSeen = true;
+      saveArcade();
+    }
+  };
+  if ($("introOkBtn")) $("introOkBtn").onclick = closeIntro;
+  if ($("introModal")) $("introModal").onclick = (e) => { if (e.target.id === "introModal") closeIntro(); };
+  if (!introSeen && !compactMode) $("introModal")?.classList.remove("hidden");
   document.addEventListener("keydown", e => {
     if (!$("renameModal").classList.contains("hidden")) return;
     if ($("confirmModal") && !$("confirmModal").classList.contains("hidden")) return;
+    if ($("introModal") && !$("introModal").classList.contains("hidden")) return;
     const tag = document.activeElement?.tagName;
     const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (!inField && (e.key === "F2" || e.key === "F3")) {
@@ -1578,7 +1606,8 @@ async function init() {
       }
     }
     if (e.key === "Escape") {
-      if ($("confirmModal") && !$("confirmModal").classList.contains("hidden")) closeConfirmModal(false);
+      if ($("introModal") && !$("introModal").classList.contains("hidden")) closeIntro();
+      else if ($("confirmModal") && !$("confirmModal").classList.contains("hidden")) closeConfirmModal(false);
       else if (!$("renameModal").classList.contains("hidden")) closeRenameModal();
       else if (!menu.classList.contains("hidden")) closeGroupMenu();
       else if (openTab !== "nodes") switchPanel("nodes");

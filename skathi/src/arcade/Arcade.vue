@@ -25,7 +25,6 @@
     </section>
     <section class="keys">
       <button id="connectBtn" disabled><i></i><span id="actionText">Запуск</span></button>
-      <button id="quick"><b>ϟ</b><span id="profile">Самый быстрый</span></button>
       <button id="probeAllBtn" title="Замерить задержку всех серверов по HTTP 204">Замерить пинг</button>
       <button id="checkFiveBtn" title="Проверить пять сервисов на выбранном сервере">Чек сервисов</button>
       <div class="vents"></div>
@@ -230,6 +229,7 @@
               <option value="fastest">Самый быстрый (минимальный пинг + гистерезис)</option>
               <option value="services">По сервисам (критичные сервисы + лучший Score)</option>
               <option value="rotate">По кругу (ротация топ-3 здоровых серверов)</option>
+              <option value="manual">Вручную (без балансера — выбор сервера руками)</option>
             </select>
           </div>
           <div class="hint">Балансер работает полностью в фоне в <code>daemon.py</code>. Нажмите кнопку с молнией или включите переключатель ниже — клиент сам будет следить за здоровьем и скоростью, без блокирующих окон.</div>
@@ -368,6 +368,25 @@
     </div>
   </div>
 
+  <!-- Intro / Fighter Guide Modal -->
+  <div id="introModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Как работают бойцы">
+    <div class="modal-box intro-box">
+      <h3>Бойцы и режимы Ga4iVPN</h3>
+      <p class="hint">Выбор бойца (<kbd>F2</kbd> или клик по портрету) задаёт режим выбора сервера:</p>
+      <ul class="intro-list">
+        <li><span class="intro-pic" style="background-position:0% center"></span><div><b>BILLY · Самый быстрый</b><small>Минимальный пинг (смена при выигрыше &gt;15% и ≥20 мс).</small></div></li>
+        <li><span class="intro-pic" style="background-position:33.333% center"></span><div><b>VAN · По сервисам</b><small>Проверяет отмеченные сервисы, затем выбирает лучший Score.</small></div></li>
+        <li><span class="intro-pic" style="background-position:66.666% center"></span><div><b>RICARDO · По кругу</b><small>Ротация топ-3 здоровых серверов в порядке списка.</small></div></li>
+        <li><span class="intro-pic" style="background-position:100% center"></span><div><b>MARK · Вручную</b><small>Выключает балансер и автопереключение — выбираешь сервер сам.</small></div></li>
+      </ul>
+      <p class="hint"><kbd>F3</kbd> — звук, наведение на иконку — громкость. ПКМ по серверу или группе — меню действий. Kill Switch и Split-TUN настраиваются в своих вкладках.</p>
+      <div class="row space-between">
+        <label class="switch"><input type="checkbox" id="introSkipCheck" /> Больше не показывать</label>
+        <button class="btn btn-gold" id="introOkBtn">Понятно</button>
+      </div>
+    </div>
+  </div>
+
   </template>
 <style>@font-face{font-family:Arcade;src:url(../../web/fonts/pressstart2p-PressStart2P-Regular.ttf)}
 @font-face{font-family:Russo;src:url(../../web/fonts/russoone-RussoOne-Regular.ttf)}
@@ -400,7 +419,7 @@ nav button[aria-expanded=true],.toolbar .active,.chip.active,button:active:not(:
  --size:clamp(112px,20vh,136px);height:var(--size);margin:0 -8px;flex:none
 }
 #fighter{position:relative;overflow:hidden;background:#13161b;border-right:2px solid #080a0b}
-#portrait{display:block;width:100%;height:100%;background:url(../../web/fighters.png) 0 center/300% 100% no-repeat;image-rendering:pixelated;filter:grayscale(.19)}
+#portrait{display:block;width:100%;height:100%;background:url(../../web/fighters.png) 0 center/400% 100% no-repeat;image-rendering:pixelated;filter:grayscale(.19)}
 #fighterName{position:absolute;bottom:0;left:0;right:0;font:10px/20px Arcade;background:#101115;color:#ffc15c}
 #fighter:hover #fighterName{background:var(--blue);color:#141619}
 .screen{padding:0 2vw;display:flex;flex-direction:column;justify-content:center;min-width:0;gap:clamp(6px,1.3vh,12px)}
@@ -433,7 +452,6 @@ nav button[aria-expanded=true],.toolbar .active,.chip.active,button:active:not(:
 .connected #connectBtn:hover{background:#ff947a}
 #connectBtn i{border-left:10px solid;border-block:6px solid transparent}
 .connected #connectBtn i{border:0;width:10px;height:10px;background:currentColor}
-#quick b{font:italic bold 21px Arial;color:var(--blue)}
 .keys .vents{margin:0 5px}
 kbd{font:11px Consolas;background:#292c31;color:#f4cd87;padding:1px 4px}
 #panel{min-height:0;flex:1;display:flex;flex-direction:column;overflow:hidden}
@@ -529,6 +547,12 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .ctx-sep{height:1px;background:#ffffff20;margin:4px}
 .modal-backdrop{position:fixed;inset:0;display:grid;place-items:center;z-index:40;background:#050517ae}
 .modal-box{padding:20px;width:min(400px,90vw)}
+.intro-box{width:min(520px,92vw);display:flex;flex-direction:column;gap:12px}
+.intro-list{list-style:none;display:flex;flex-direction:column;gap:8px}
+.intro-list li{display:flex;align-items:center;gap:10px;background:#23262b;border:1px solid #454950;border-radius:3px;padding:6px 8px}
+.intro-pic{width:40px;height:40px;flex:none;border-radius:2px;background:url(../../web/fighters.png) 0 center/400% 100% no-repeat;image-rendering:pixelated}
+.intro-list b{display:block;font:13px Russo;color:var(--blue)}
+.intro-list small{color:#c4c6ca;font-size:12px}
 
 @media(max-width:890px){
  nav button{padding-inline:9px}
@@ -576,18 +600,16 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .sound-wrap:hover .sound-pop,.sound-wrap:focus-within .sound-pop{display:flex}
 #soundVolume{width:104px;accent-color:var(--blue);cursor:pointer}
 #soundVolLabel{font:11px Consolas;min-width:34px;text-align:right;color:var(--white)}
-#quick{min-width:162px}
 @media(max-width:930px){
  .keys button{padding-inline:8px;font-size:12px}
  #sound{padding-inline:7px}
- #quick{min-width:136px}
  #connectBtn{min-width:124px}
  .keys kbd{display:none}
  .keys{gap:4px}
  .keys .vents{margin:0}
  .speechBars{display:none}
 }
-@media(max-width:790px){.keys button{padding-inline:6px;font-size:11.5px}#quick{min-width:127px}}
+@media(max-width:790px){.keys button{padding-inline:6px;font-size:11.5px}}
 @media(prefers-reduced-motion:reduce){.speaking .speechBars i{height:7px}}
 
 .drag{cursor:move}
