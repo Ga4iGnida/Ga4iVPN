@@ -1,9 +1,11 @@
 """Check GitHub Releases for newer Ga4iVPN versions (read-only, never auto-executes)."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -28,7 +30,25 @@ _FORCE_COOLDOWN_SEC = 15.0
 _cache: tuple[float, str, dict[str, Any]] | None = None
 
 
+@functools.lru_cache(maxsize=1)
+def _git_tag_version() -> str:
+    if not (ROOT_DIR / ".git").exists():
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(ROOT_DIR), "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*", "HEAD"],
+            capture_output=True, text=True, timeout=2,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        tag = r.stdout.strip().lstrip("vV")
+        return tag if r.returncode == 0 and re.fullmatch(r"\d+\.\d+\.\d+", tag) else ""
+    except Exception:
+        return ""
+
+
 def get_current_version() -> str:
+    if tag := _git_tag_version():
+        return tag
     try:
         if SK_CONFIG.is_file():
             ver = str(json.loads(SK_CONFIG.read_text(encoding="utf-8")).get("version") or "").strip()
