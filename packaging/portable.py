@@ -65,7 +65,7 @@ def assemble(root):
                  "docs/images/dungeon.svg", "docs/images/route.svg",
                  "core/__init__.py", "core/builders.py", "core/netprobe.py", "core/parsers.py",
                  "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
-                 "core/updates.py", "skathi/sk.config.json",
+                 "core/updates.py", "core/wfp.py", "restore-internet.bat", "skathi/sk.config.json",
                  "packaging/portable.lock.json", "packaging/install.ps1", "packaging/uninstall.ps1", "web/voices/sources.json",
                  "web/fonts/pressstart2p-OFL.txt", "web/fonts/russoone-OFL.txt"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)

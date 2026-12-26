@@ -124,6 +124,7 @@ def default_settings() -> dict[str, Any]:
         },
         "ping_timeout_sec": 5.0,
         "auto_recovery": True,
+        "kill_switch": False,
         "auto_connect": False,
         "sub_refresh_hours": 0,
         "dpi": {
@@ -349,7 +350,7 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
             cur[k] = _clamp_int(v, 1280, 9000, k)
         elif k == "ping_timeout_sec":
             cur[k] = _clamp_float(v, 1.0, 30.0, k)
-        elif k in ("auto_recovery", "auto_connect"):
+        elif k in ("auto_recovery", "auto_connect", "kill_switch"):
             if not isinstance(v, bool):
                 raise ValueError(f"{k} должен быть bool")
             cur[k] = v

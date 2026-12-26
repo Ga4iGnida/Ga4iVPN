@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import wfp
 from .builders import relay_engine, build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import detect_physical_interface
 from .platform import (
@@ -31,6 +32,9 @@ class Supervisor:
 
     def __init__(self, store: Store, on_event: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.store = store
+        self.guard = wfp.Guard()
+        self._pinned = {}
+        self._guard_endpoint = None
         self.on_event = on_event
         self.proc: subprocess.Popen | None = None
         self.active_engine: str | None = None
@@ -164,6 +168,8 @@ class Supervisor:
             split_mode = self._active_split_mode if running else (rr.get("split_mode") or "full_tunnel")
             return {
                 "connected": running,
+                "kill_switch": settings.get("kill_switch") is True,
+                "kill_switch_active": self.guard.active,
                 "connected_since": self._connected_since_wall if running else 0,
                 "engine": self.active_engine if running else (node.get("engine") if node else None),
                 "node_id": node_id,
@@ -244,7 +250,10 @@ class Supervisor:
             settings = self.store.get_settings()
             routing_profile = settings.get("routing_profile") or "ru_direct"
             rr = settings.get("ru_relay") or {}
-            split_mode = rr.get("split_mode") or "full_tunnel"
+            protected = self.guard.active or settings.get("kill_switch") is True
+            if protected and not tun_mode:
+                return {"ok": False, "error": "Kill Switch требует TUN"}
+            split_mode = "full_tunnel" if protected else rr.get("split_mode") or "full_tunnel"
             relay_id: str | None = None
             relay_node: dict[str, Any] | None = None
 
@@ -288,6 +297,7 @@ class Supervisor:
             # Fast path: already running sing-box with identical routing profile/relay and switching Exit!
             if (
                 not force_cold
+                and (not protected or (self.guard.active and relay_id))
                 and self.is_running()
                 and self.active_engine == "sing-box"
                 and engine == "sing-box"
@@ -326,7 +336,7 @@ class Supervisor:
                     "error": "Для поднятия TUN-интерфейса запусти Ga4iVPN от имени Администратора (правый клик на start.bat → От имени администратора).",
                 }
 
-            split = self.store.get_split_tun()
+            split = {"enabled": False} if protected else self.store.get_split_tun()
             try:
                 phys = detect_physical_interface(force=True)
             except TypeError:
@@ -367,7 +377,9 @@ class Supervisor:
                 return {"ok": False, "error": error_msg}
 
             # Build and validate BEFORE stopping an existing working VPN connection.
-            allow_rs_fallback = not (routing_profile == "ru_relay" and split_mode != "full_tunnel")
+            endpoint = None
+            previous_endpoint = self._guard_endpoint
+            allow_rs_fallback = not protected and not (routing_profile == "ru_relay" and split_mode != "full_tunnel")
             use_remote_rs = not self._force_local_rulesets if allow_rs_fallback else True
             if engine == "sing-box":
                 try:
@@ -382,7 +394,13 @@ class Supervisor:
                         relay_node=relay_node,
                         split_mode=split_mode,
                     )
-                except ValueError as exc:
+                    if protected:
+                        endpoint = wfp.pin_server(cfg, engine, relay_id, self._pinned)
+                        if (not self._guard_endpoint or self._guard_endpoint[2] != endpoint[2]) and wfp.interface_luid(endpoint[2]):
+                            raise ValueError("Kill Switch: имя TUN занято другим адаптером")
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    if protected:
+                        return _restore_backup_and_abort("Kill Switch: проверьте адрес сервера и имя TUN")
                     self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
                     self._emit_status()
                     return _restore_backup_and_abort(str(exc))
@@ -405,7 +423,13 @@ class Supervisor:
                         relay_node=relay_node,
                         split_mode=split_mode,
                     )
-                except ValueError as exc:
+                    if protected:
+                        endpoint = wfp.pin_server(cfg, engine, relay_id, self._pinned)
+                        if (not self._guard_endpoint or self._guard_endpoint[2] != endpoint[2]) and wfp.interface_luid(endpoint[2]):
+                            raise ValueError("Kill Switch: имя TUN занято другим адаптером")
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    if protected:
+                        return _restore_backup_and_abort("Kill Switch: проверьте адрес сервера и имя TUN")
                     self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
                     self._emit_status()
                     return _restore_backup_and_abort(str(exc))
@@ -424,7 +448,7 @@ class Supervisor:
                 time.sleep(0.9 if prev_engine != engine else 0.4)
             self.sb_tag_map = tag_map
 
-            res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+            res = self._launch(engine, cmd, env, tun_mode, endpoint)
             if (
                 not res["ok"]
                 and allow_rs_fallback
@@ -477,7 +501,7 @@ class Supervisor:
                         restore_path.write_bytes(backup)
                         self._log(f"Rolling back to {prev_engine} ({prev_node_id}) after failed start.")
                         time.sleep(0.4)
-                        rb = self._spawn_core(prev_engine, prev_cmd, prev_env, tun_mode=prev_tun)
+                        rb = self._launch(prev_engine, prev_cmd, prev_env, prev_tun, previous_endpoint)
                         if rb["ok"]:
                             self.active_engine = prev_engine
                             self.active_node_id = prev_node_id
@@ -547,6 +571,58 @@ class Supervisor:
             self._ensure_watchdog()
             self._emit_status()
             return {"ok": True, "hot": False, "status": self.get_status()}
+
+    def _launch(self, engine, cmd, env, tun_mode, endpoint):
+        if not endpoint:
+            if self.guard.active:
+                return {"ok": False, "error": "Kill Switch: отсутствует защищённый маршрут"}
+            return self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+        ip, port, alias = endpoint
+        first = not self.guard.active
+        try:
+            # Block before the core starts. No interface exception while changing TUN.
+            self.guard.apply(Path(cmd[0]), ip, port)
+            res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+            if not res["ok"]:
+                raise RuntimeError(res["error"])
+            for _ in range(50):
+                luid = wfp.interface_luid(alias)
+                if luid or not self.is_running():
+                    break
+                time.sleep(.1)
+            if not luid or not self.is_running():
+                raise RuntimeError("TUN не запустился")
+            self.guard.apply(Path(cmd[0]), ip, port, luid)
+            if first and (not self._check_protected_link() or not self.is_running()):
+                raise RuntimeError("нет ответа через VPN, временная блокировка снята")
+            self._guard_endpoint = endpoint
+            return res
+        except Exception as exc:
+            try:
+                self.stop(silent=True)
+            finally:
+                if first:
+                    self._release_guard()
+            return {"ok": False, "error": f"Kill Switch: {exc}"}
+
+    def _check_protected_link(self):
+        from .rpc import get_session
+        from .netprobe import HTTP_204_URLS
+        port = self.store.get_settings()["local_mixed_port"]
+        for url in HTTP_204_URLS:
+            try:
+                with get_session().get(url, proxies={"https": f"http://127.0.0.1:{port}"},
+                                       allow_redirects=False, timeout=3) as r:
+                    if r.status_code == 204:
+                        return True
+            except Exception:
+                continue
+        return False
+
+    def _release_guard(self):
+        self.guard.close()
+        self._guard_endpoint = None
+        self._pinned.clear()
 
     def _pump_core_log(self, proc: subprocess.Popen) -> None:
         max_bytes = 1_000_000
@@ -677,7 +753,7 @@ class Supervisor:
             except OSError:
                 pass
 
-    def stop(self, *, silent: bool = False) -> dict[str, Any]:
+    def stop(self, *, silent: bool = False, unexpected: bool = False) -> dict[str, Any]:
         with self.lock:
             self._cancel_scan()
             self._balancer_last_action = ""
@@ -692,6 +768,8 @@ class Supervisor:
             except Exception:
                 pass
             if not silent:
+                if not unexpected:
+                    self._release_guard()
                 self._should_be_connected = False
                 self._net_was_offline = False
                 self._force_local_rulesets = False
@@ -749,7 +827,10 @@ class Supervisor:
         with self.lock:
             self._stop_watchdog.set()
             self._balancer_wake.set()
-            self.stop(silent=True)
+            try:
+                self.stop(silent=True)
+            finally:
+                self._release_guard()
             self._cleanup_active_configs()
 
     def _ensure_watchdog(self) -> None:
@@ -764,7 +845,13 @@ class Supervisor:
 
     def save_settings(self, patch: dict[str, Any]) -> None:
         with self.lock:
+            if patch.get("kill_switch") is True and self.is_running() and not self.guard.active:
+                raise ValueError("Отключите VPN перед включением Kill Switch, затем подключитесь снова")
             self.store.save_settings(patch)
+            if "kill_switch" in patch:
+                self._cancel_scan()
+                if patch["kill_switch"] is False:
+                    self._release_guard()
             if "routing_profile" in patch or "ru_relay" in patch:
                 self._cancel_scan()
                 self.last_relay_probe = {}

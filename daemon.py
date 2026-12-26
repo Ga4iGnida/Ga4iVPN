@@ -159,7 +159,7 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
         STORE.save_settings({"ru_relay": rr})
         if settings.get("routing_profile") == "ru_relay":
             SUP._log("Selected RU Relay was removed by subscription refresh; stopping tunnel (fail-closed).")
-            SUP.stop()
+            SUP.stop(unexpected=True)
             SUP._chain_error = "Выбранный RU Relay удалён обновлением подписки"
             SUP._relay_status = "error"
             SUP._save_state(connected=False, node_id=SUP.active_node_id, engine=None)
@@ -170,7 +170,7 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
         was_running = SUP.is_running()
         if was_running or SUP._should_be_connected:
             SUP._log("Active node was removed by subscription refresh; stopping tunnel.")
-            SUP.stop()
+            SUP.stop(unexpected=True)
         SUP.active_node_id = None
         SUP._save_state(connected=False, node_id=None, engine=None)
         if was_running and (STORE.get_settings().get("auto_switch") or {}).get("enabled") and nodes:
@@ -463,6 +463,7 @@ def _public_settings() -> dict[str, Any]:
     return {
         "auto_switch": s.get("auto_switch", {}),
         "auto_recovery": bool(s.get("auto_recovery", True)),
+        "kill_switch": s.get("kill_switch") is True,
         "auto_connect": bool(s.get("auto_connect", False)),
         "sub_refresh_hours": int(s.get("sub_refresh_hours", 0)),
         "dpi": s.get("dpi", {}),
@@ -591,6 +592,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
             nid = body.get("node_id")
             res = SUP.start(nid if isinstance(nid, str) else None)
             return send_json(self, 200, {**res, "nodes": _sanitized_nodes()})
+
+        if path == "/api/restore-internet":
+            with SUP.lock:
+                SUP.stop()
+                SUP.save_settings({"kill_switch": False})
+                return send_json(self, 200, {"ok": True, "kill_switch_active": SUP.guard.active})
 
         if path == "/api/disconnect":
             return send_json(self, 200, SUP.stop())
@@ -893,7 +900,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             or requested["ru_relay"] != prev_settings["ru_relay"]
                         ):
                             # Validation can fail before the old process has stopped.
-                            SUP.stop()
+                            SUP.stop(unexpected=True)
                             SUP._chain_error = res.get("error") or "Ошибка запуска RU Relay"
                             SUP._relay_status = "error"
                             SUP._emit_status()

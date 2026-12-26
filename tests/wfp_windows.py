@@ -47,7 +47,32 @@ class LiveWfp(unittest.TestCase):
             guard.close()
         dial()
 
-
+    def test_owner_crash_releases_dynamic_filters(self):
+        self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+        dial()
+        script = """
+import sys, time
+sys.path.insert(0, "tests")
+from wfp_windows import ScopedGuard, Path
+guard = ScopedGuard()
+guard.apply(Path(sys.executable), "192.0.2.1", 443)
+print("ready", flush=True)
+time.sleep(15)
+"""
+        with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as owner:
+            try:
+                self.assertEqual(owner.stdout.readline().strip(), b"ready")
+                with self.assertRaises(PermissionError):
+                    dial()
+            finally:
+                owner.kill()
+        for attempt in range(20):
+            try:
+                dial()
+                return
+            except PermissionError:
+                time.sleep(.25)
+        self.fail("WFP did not remove the dead session")
 
     def test_tun_exception_and_core_exit(self):
         self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")

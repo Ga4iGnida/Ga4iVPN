@@ -390,6 +390,11 @@ function renderHero() {
   const st = STATE.status || {};
   const online = STATE.daemonUp && st.connected;
   const empty = !STATE.nodes.length && !st.connected;
+  if ($("killState")) $("killState").textContent = !STATE.daemonUp ? "· нет связи" :
+    st.kill_switch_active ? (online ? "· защита активна" : "· интернет заблокирован") :
+    st.kill_switch ? "· ожидает VPN" : "";
+  if ($("killSwitch") && !$("killSwitch").disabled && typeof st.kill_switch === "boolean")
+    $("killSwitch").checked = st.kill_switch;
   $("hero").classList.toggle("connected", !!online);
   $("hero").classList.toggle("busy", !!pending);
   const btn = $("connectBtn");
@@ -415,7 +420,9 @@ function renderHero() {
     name.textContent = selected?.name || st.node_name || "Выберите сервер";
   }
   name.title = isRelayMode && st.chain_error ? `${name.textContent} · ${st.chain_error}` : name.textContent;
-  $("tip").textContent = pending || (isRelayMode && st.chain_error
+  $("tip").textContent = pending || (st.kill_switch_active && !online
+    ? "Kill Switch · доступ заблокирован. Отключите защиту в настройках"
+    : isRelayMode && st.chain_error
     ? st.chain_error
     : (online ? "Подключено  /  ПКМ • Действия" : "Enter • Подключить  /  ПКМ • Действия"));
   const modeLabel = isRelayMode ? "RU RELAY" : (st.routing_profile === "ru_exit" ? "RU EXIT" : "TUN");
@@ -828,6 +835,7 @@ function renderAuto() {
   document.getElementById("asFailCount").value = a.fail_threshold || 2;
   document.getElementById("asCooldown").value = a.cooldown_sec ?? 150;
   document.getElementById("asCrossEngine").checked = a.allow_cross_engine !== false;
+  if ($("killSwitch")) $("killSwitch").checked = STATE.settings?.kill_switch === true;
   if ($("asRecovery")) $("asRecovery").checked = STATE.settings?.auto_recovery !== false;
   if ($("asAutoConnect")) $("asAutoConnect").checked = !!STATE.settings?.auto_connect;
   if ($("asAutostart")) $("asAutostart").checked = !!STATE.autostart;
@@ -1317,6 +1325,28 @@ async function init() {
     }
     STATE.autostart = !!res.autostart;
     toast(STATE.autostart ? "Автозапуск с Windows включён" : "Автозапуск выключен");
+  };
+
+  if ($("killSwitch")) $("killSwitch").onchange = async (e) => {
+    const input = e.target;
+    const want = input.checked;
+    input.disabled = true;
+    try {
+      const res = await host.save_settings({kill_switch: want});
+      if (!res.ok || res.settings?.kill_switch !== want) {
+        input.checked = !want;
+        return toast(res.error || "Обновите и перезапустите службу VPN", true);
+      }
+      STATE.settings = res.settings;
+      if (res.status) STATE.status = res.status;
+      renderHero();
+      toast(want ? "Kill Switch включится при подключении. Исключения Split-TUN приостановлены." : "Kill Switch выключен");
+    } catch {
+      input.checked = !want;
+      toast("Нет ответа службы. Проверьте состояние Kill Switch.", true);
+    } finally {
+      input.disabled = false;
+    }
   };
 
   if ($("asRecovery")) $("asRecovery").onchange = async (e) => {

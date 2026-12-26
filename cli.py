@@ -4,6 +4,7 @@ Usage:
   python cli.py nodes
   python cli.py start [node_id]
   python cli.py stop
+  python cli.py restore-internet
   python cli.py probe [node_id]
   python cli.py services <node_id>
   python cli.py update
@@ -66,6 +67,11 @@ def main() -> None:
             print(f"{n['id']:18} [{n['group']:14}] [{n['engine']:8}] {str(ms)+'ms' if ms else '---':7} {n['name']}{role}")
     elif cmd == "start":
         print(json.dumps(call("POST", "/api/connect", {"node_id": arg}), ensure_ascii=False, indent=2))
+    elif cmd == "restore-internet":
+        result = call("POST", "/api/restore-internet", {}, timeout=30)
+        if not result.get("ok") or result.get("kill_switch_active") is not False:
+            sys.exit(1)
+        print("Ga4iVPN disconnected. Kill Switch OFF.")
     elif cmd == "stop":
         print(json.dumps(call("POST", "/api/disconnect", {}), ensure_ascii=False, indent=2))
     elif cmd == "probe":

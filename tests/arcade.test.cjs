@@ -61,3 +61,17 @@ test("saving RU Relay refreshes the header and keeps both hop metrics", async ()
   assert.match(fields.currentPing.title, /Relay: 12.*Exit: 70.*jitter 3/);
   assert.deepEqual(errors, []);
 });
+
+test("Kill Switch does not show success when an older service ignores it", async () => {
+  const {context, calls, errors} = setup(() => ({ok:true, settings:{}}));
+  const input = {checked:true};
+  context.document.getElementById = id => id === "killSwitch" ? input : null;
+  const start = code.indexOf('if ($("killSwitch")) $("killSwitch").onchange');
+  const end = code.indexOf('if ($("asRecovery")) $("asRecovery").onchange', start);
+  vm.runInContext(code.slice(start, end), context);
+  await input.onchange({target:input});
+  assert.equal(calls[0][1].kill_switch, true);
+  assert.equal(input.checked, false);
+  assert.equal(input.disabled, false);
+  assert.equal(errors.length, 1);
+});

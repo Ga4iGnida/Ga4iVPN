@@ -6,12 +6,12 @@
 Bring your own servers, compare latency and connect through one or two hops.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip"><strong>⬇ Download for Windows x64 · 2.6.1 · ZIP, 116 MiB</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip.sha256">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.2/Ga4iVPN-2.6.2-win-x64.zip"><strong>⬇ Download for Windows x64 · 2.6.2 · ZIP, 116 MiB</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.2/Ga4iVPN-2.6.2-win-x64.zip.sha256">SHA-256</a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">All releases</a>
 </p>
 
-<p align="center"><a href="#installation">Installation</a>　·　<a href="#first-connection">First connection</a>　·　<a href="#ru-relay">RU Relay</a>　·　<a href="#choose-your-fighter">Fighters</a>　·　<a href="#troubleshooting">Help</a></p>
+<p align="center"><a href="#installation">Installation</a>　·　<a href="#first-connection">First connection</a>　·　<a href="#ru-relay">RU Relay</a>　·　<a href="#kill-switch">Kill Switch</a>　·　<a href="#choose-your-fighter">Fighters</a>　·　<a href="#troubleshooting">Help</a></p>
 
 ![Dungeon Arcade with Billy, a Moscow to Helsinki route and service checks](docs/images/arcade.png)
 
@@ -21,7 +21,7 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
 
 ## Installation
 
-1. Download the ZIP above. On the release page, look for `Ga4iVPN-2.6.1-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
+1. Download the ZIP above. On the release page, look for `Ga4iVPN-2.6.2-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
 2. Verify the SHA-256 checksum before running anything. Extract the entire archive to a personal folder where other users cannot modify the files.
 3. **For a portable launch**, double-click `start.bat`. Approve the Windows UAC prompt for the network service. The client window opens automatically.
 
@@ -31,10 +31,10 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
 Open PowerShell in the folder containing the ZIP and run the following command.
 
 ```powershell
-Get-FileHash .\Ga4iVPN-2.6.1-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Ga4iVPN-2.6.2-win-x64.zip -Algorithm SHA256
 ```
 
-Compare the `Hash` field with the [release checksum](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.1/Ga4iVPN-2.6.1-win-x64.zip.sha256), ignoring letter case. Stop if the values differ. The app has no Authenticode signature.
+Compare the `Hash` field with the [release checksum](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.2/Ga4iVPN-2.6.2-win-x64.zip.sha256), ignoring letter case. Stop if the values differ. The app has no Authenticode signature.
 
 </details>
 
@@ -100,7 +100,19 @@ You can also route Russian destinations directly or use custom Split-TUN rules. 
 </details>
 
 > [!IMPORTANT]
-> If a subscription refresh removes the selected relay, the client stops the chain. After a failed start, rollback is restricted to the same relay. This is not a system-wide kill switch. Windows may route traffic directly after the tunnel stops. DNS and IPv6 behavior during outages, wake from sleep and network changes still needs live testing.
+> Removing the selected relay stops the chain. Windows can resume direct routing if Kill Switch is off.
+
+## Kill Switch
+
+This system-wide Windows feature protects a VPN session. **Off by default.**
+
+1. Disconnect first. Enable **Настройки → Общие настройки → Kill Switch** (Settings → General → Kill Switch).
+2. Connect and look for **защита активна** (protection active). Protected sessions use full tunnel. Split-TUN exceptions are suspended. Direct LAN access, other VPNs and probes of other first hops may be unavailable.
+3. If the core crashes, Windows Filtering Platform blocks outbound IPv4 and IPv6 outside the tunnel, including DNS, throughout recovery. Exceptions cover loopback, DHCP and the core connecting to the first hop's address and port. The first hop hostname can use system DNS **before** filters are armed.
+
+**Restore normal internet access** by disabling protection or quitting the VPN from the tray. If the window is unavailable, run `restore-internet.bat` from the same installation. It requests a disconnect and disables protection via the local service. Restart Windows if the daemon is frozen.
+
+The policy does not cover boot, manual disconnect, app exit or a crash of the controller daemon itself. The initial VPN connectivity check must succeed, otherwise temporary filters are removed. Filters do not survive a reboot. Reconnect after turning protection off to restore Split-TUN.
 
 ## Choose your fighter
 

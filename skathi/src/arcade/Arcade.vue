@@ -213,6 +213,7 @@
         <div class="card">
           <h3>Общие настройки</h3>
           <label class="switch"><input type="checkbox" id="compactMode" /> Компактный классический вид (без аркадной темы и озвучки)</label>
+          <label class="switch"><input type="checkbox" id="killSwitch" /> Kill Switch · весь трафик через VPN, без Split-TUN <span id="killState"></span></label>
           <label class="switch"><input type="checkbox" id="asRecovery" checked /> Автовосстановление соединения (после краша ядра, сна и смены сети)</label>
           <label class="switch"><input type="checkbox" id="asAutostart" /> Автозапуск с Windows (свёрнутым в трей, без UAC через Планировщик)</label>
           <label class="switch"><input type="checkbox" id="asAutoConnect" /> Подключаться автоматически при запуске приложения</label>
