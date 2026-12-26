@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from core.migrate import detect_clients, extract_from_client, extract_from_text, merge_split_tun
 from core.parsers import fetch_subscription, parse_text_or_config
 from core.platform import get_autostart, harden_data_dir, is_admin, open_in_explorer, set_autostart
 from core.rpc import (
@@ -41,7 +42,13 @@ from core.rpc import (
 from core.store import DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
-from core.updates import check_for_update, download_and_verify_update, get_current_version
+from core.updates import (
+    check_for_update,
+    download_and_verify_update,
+    get_current_version,
+    get_update_progress,
+    install_update_and_restart,
+)
 
 TOKEN = get_or_create_token()
 STORE = Store()
@@ -616,6 +623,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/update":
             force = parse_qs(urlparse(self.path).query).get("force") == ["1"]
             return send_json(self, 200, check_for_update(force=force))
+        if path == "/api/update/progress":
+            return send_json(self, 200, {"ok": True, "progress": get_update_progress()})
+        if path == "/api/import/clients":
+            return send_json(self, 200, {"ok": True, "clients": detect_clients()})
         if path == "/api/config/export":
             return send_json(self, 200, _export_profile())
         send_json(self, 404, {"ok": False, "error": "not found"})
@@ -998,8 +1009,99 @@ class DaemonHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return send_json(self, 500, {"ok": False, "error": f"Ошибка экспорта диагностики: {exc}"})
 
+        if path == "/api/import/client":
+            client_id = str(body.get("client") or "").strip().lower()
+            raw_text = str(body.get("text") or "")
+            label = str(body.get("group") or "").strip()
+            try:
+                if client_id:
+                    extracted = extract_from_client(client_id)
+                elif raw_text.strip():
+                    extracted = extract_from_text(raw_text, group=label or "Импорт")
+                    extracted["group"] = label or "Импорт"
+                else:
+                    return send_json(self, 400, {"ok": False, "error": "Укажи клиент или выбери файл конфигурации"})
+            except Exception as exc:
+                return send_json(self, 400, {"ok": False, "error": str(exc)})
+
+            group_label = extracted["group"]
+            subs_added = 0
+            nodes_added = 0
+            rules_added = 0
+            errors: list[str] = []
+            fetched: list[tuple[str, list[dict[str, Any]]]] = []
+            for surl in extracted["subs"]:
+                try:
+                    _, parsed = fetch_subscription(surl, group=group_label)
+                    fetched.append((surl, parsed))
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            with SUP.lock:
+                subs = STORE.get_subs()
+                nodes = STORE.get_nodes()
+                for surl, parsed in fetched:
+                    target = next((s for s in subs if s.get("url") == surl), None)
+                    if target is None:
+                        target = {"url": surl, "name": group_label}
+                        subs.append(target)
+                        subs_added += 1
+                    try:
+                        nodes_added += sync_nodes(nodes, target, parsed)
+                    except Exception as exc:
+                        errors.append(str(exc))
+                existing_ids = {n["id"] for n in nodes}
+                for n in extracted["nodes"]:
+                    if n["id"] not in existing_ids:
+                        existing_ids.add(n["id"])
+                        nodes.append(dict(n, source_id="manual"))
+                        nodes_added += 1
+                STORE.save_nodes(nodes)
+                STORE.save_subs(subs)
+                split_merged, rules_added = merge_split_tun(STORE.get_split_tun(), extracted["rules"])
+                if rules_added:
+                    STORE.save_split_tun(split_merged)
+                SUP.sb_tag_map = {}
+                _reconcile_after_sub_sync(nodes)
+                return send_json(
+                    self,
+                    200,
+                    {
+                        "ok": True,
+                        "group": group_label,
+                        "subs_added": subs_added,
+                        "nodes_added": nodes_added,
+                        "rules_added": rules_added,
+                        "errors": errors[:3],
+                        "nodes": _sanitized_nodes(),
+                        "subs": subs,
+                        "split_tun": split_merged,
+                        "status": SUP.get_status(),
+                    },
+                )
+
         if path == "/api/update/download":
-            res = download_and_verify_update(DATA_DIR / "downloads")
+            prog = get_update_progress()
+            if prog.get("state") in ("checking", "downloading", "verifying", "installing"):
+                return send_json(self, 409, {"ok": False, "error": "Обновление уже выполняется", "progress": prog})
+            threading.Thread(
+                target=download_and_verify_update,
+                args=(DATA_DIR / "downloads",),
+                daemon=True,
+            ).start()
+            return send_json(self, 200, {"ok": True, "started": True})
+
+        if path == "/api/update/apply":
+            prog = get_update_progress()
+            if prog.get("state") != "ready" or not prog.get("path") or not prog.get("sha256"):
+                return send_json(self, 400, {"ok": False, "error": "Сначала скачайте и проверьте обновление"})
+            res = install_update_and_restart(
+                Path(prog["path"]),
+                str(prog["sha256"]),
+                downloads_dir=DATA_DIR / "downloads",
+            )
+            if res.get("ok"):
+                _shutdown_all(self.server, delay=0.25)  # type: ignore[arg-type]
             return send_json(self, 200 if res.get("ok") else 400, res)
 
         if path == "/api/config/import":
