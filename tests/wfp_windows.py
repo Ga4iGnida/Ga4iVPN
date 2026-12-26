@@ -38,9 +38,6 @@ class LiveWfp(unittest.TestCase):
             self.assertTrue(guard.active)
             with self.assertRaises(PermissionError):
                 dial()
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
-                with self.assertRaises(PermissionError):
-                    dns.sendto(b"test", ("1.1.1.1", 53))
             guard.apply(Path(sys.executable), "1.1.1.1", 443, 1)
             dial()
             guard.apply(Path(sys.executable), "2001:db8::1", 443)
@@ -66,7 +63,16 @@ class LiveWfp(unittest.TestCase):
         guard.targets = {4: "192.0.2.52", 6: "2001:db8::52"}
         tun.pop("route_exclude_address")
         tun.update(strict_route=False, route_address=["192.0.2.52/32", "2001:db8::52/128"])
-        cfg["route"]["rules"] = []
+        # Windows UDP sendto can succeed even on a WFP drop. Measure delivery
+        # at a private sink, with positive controls before and after the block.
+        sink = self.enterContext(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        sink.bind(("127.0.0.1", 0))
+        cfg["log"]["level"] = "fatal"
+        cfg["route"]["rules"] = [{
+            "network": "udp", "port": 53, "ip_cidr": tun["route_address"],
+            "action": "route", "outbound": "direct", "override_address": "127.0.0.1",
+            "override_port": sink.getsockname()[1],
+        }]
         path.write_text(json.dumps(cfg))
         proc = subprocess.Popen(cmd, cwd=store.DEPS_DIR)
         try:
@@ -84,6 +90,21 @@ class LiveWfp(unittest.TestCase):
                     client.sendall(b"PING")
                     self.assertEqual(wire.read_exact(client, 4), b"PONG")
                 self.assertIn((address, 443), fixture.peer.events)
+            for allow in (True, False, True):
+                guard.apply(Path(cmd[0]), "192.0.2.1", 443, luid if allow else 0)
+                for family, address in guard.targets.items():
+                    payload = os.urandom(2) + bytes.fromhex("01000001000000000000047769726504746573740000010001")
+                    with socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6, socket.SOCK_DGRAM) as dns:
+                        try:
+                            dns.sendto(payload, (address, 53))
+                        except PermissionError:
+                            self.assertFalse(allow)
+                    sink.settimeout(3 if allow else .6)
+                    if allow:
+                        self.assertEqual(sink.recv(512), payload)
+                    else:
+                        with self.assertRaises(socket.timeout):
+                            sink.recv(512)
             proc.kill()
             proc.wait(timeout=5)
             time.sleep(1)
