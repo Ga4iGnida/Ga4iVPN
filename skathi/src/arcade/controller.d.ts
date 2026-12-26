@@ -2,8 +2,9 @@ type ApiResult = Record<string, unknown>;
 
 export interface HostClient {
   arcade_voice(actor: string, cue: string): Promise<boolean>;
+  arcade_volume(volume: number): void;
   arcade_preferences(): Promise<Record<string, unknown>>;
-  arcade_save(fighter: number, sound: boolean, linked: boolean, compact?: boolean): Promise<unknown>;
+  arcade_save(fighter: number, sound: boolean, linked: boolean, compact?: boolean, volume?: number): Promise<unknown>;
   window_action(action: string): void;
   get_bootstrap(): Promise<ApiResult>;
   get_status(): Promise<ApiResult>;

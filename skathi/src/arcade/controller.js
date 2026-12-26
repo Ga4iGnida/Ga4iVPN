@@ -19,7 +19,7 @@ const fighters = [
    label:"По кругу", hint:"Фоновый балансер: ротация топ-3 здоровых серверов"}
 ];
 
-let fighter = 0, soundOn = true, linked = true, compactMode = false;
+let fighter = 0, soundOn = true, linked = true, compactMode = false, volume = 100, lastVolume = 100;
 let selectedMode = "fastest";
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
 let voiceQueue = Promise.resolve();
@@ -105,7 +105,7 @@ function sendArcade(method, ...args) {
   return voiceQueue;
 }
 function saveArcade() {
-  sendArcade("arcade_save", fighter, soundOn, linked, compactMode);
+  sendArcade("arcade_save", fighter, soundOn, linked, compactMode, volume);
 }
 function applyCompact() {
   $("hero")?.classList.toggle("compact", compactMode);
@@ -193,8 +193,12 @@ function chooseFighter(next, announce = true) {
   } else line(actor.select, "");
 }
 function showSound() {
-  $("sound").setAttribute("aria-pressed", String(soundOn));
-  $("sound").title = soundOn ? "Отключить голос · F3" : "Включить голос · F3";
+  const active = soundOn && volume > 0;
+  $("sound").setAttribute("aria-pressed", String(active));
+  $("sound").title = active ? `Отключить голос (${volume}%) · F3` : "Включить голос · F3";
+  if ($("soundVolume")) $("soundVolume").value = String(active ? volume : 0);
+  if ($("soundVolLabel")) $("soundVolLabel").textContent = (active ? volume : 0) + "%";
+  host.arcade_volume?.(active ? volume : 0);
 }
 async function initArcade() {
   let prefs = {};
@@ -202,6 +206,8 @@ async function initArcade() {
   soundOn = prefs.sound !== false;
   linked = prefs.linked !== false;
   compactMode = prefs.compact === true;
+  volume = Number.isInteger(prefs.volume) && prefs.volume >= 0 && prefs.volume <= 100 ? prefs.volume : 100;
+  if (volume > 0) lastVolume = volume;
   showSound();
   applyCompact();
   chooseFighter(Number.isInteger(prefs.fighter) && fighters[prefs.fighter] ? prefs.fighter : 0, false);
@@ -219,10 +225,25 @@ async function initArcade() {
   };
   $("sound").onclick = () => {
     soundOn = !soundOn;
+    if (soundOn && volume === 0) volume = lastVolume || 100;
     if (!soundOn) stopSpeech();
     showSound();
     saveArcade();
   };
+  if ($("soundVolume")) {
+    $("soundVolume").oninput = e => {
+      volume = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+      if (volume > 0) {
+        lastVolume = volume;
+        soundOn = true;
+      } else {
+        soundOn = false;
+        stopSpeech();
+      }
+      showSound();
+    };
+    $("soundVolume").onchange = () => saveArcade();
+  }
   $("dialogue").onclick = () => {
     if (typeTimer) finishLine();
     else if (fullLine === fighters[fighter].select) speak("select");
@@ -1101,7 +1122,8 @@ function openGroupMenu(x, y, groupName) {
         if (res.status) STATE.status = res.status;
         renderNodes();
         renderSubs();
-        toast(`Обновлено (+${res.added} нод) ♂`);
+        if (res.errors?.length) toast(`Обновлено (+${res.added}), с ошибками: ${res.errors.length}`, true);
+        else toast(`Обновлено (+${res.added} нод) ♂`);
       } else if (act === "rename") {
         openRenameModal(groupName);
       } else if (act === "delete") {

@@ -29,13 +29,19 @@
       <button id="probeAllBtn" title="Замерить задержку всех серверов по HTTP 204">Замерить пинг</button>
       <button id="checkFiveBtn" title="Проверить пять сервисов на выбранном сервере">Чек сервисов</button>
       <div class="vents"></div>
-      <button id="sound" title="Включить или отключить голос · F3" aria-label="Озвучка бойцов" aria-pressed="true">
-        <svg viewBox="0 0 20 18" width="20" height="18" aria-hidden="true">
-          <path fill="currentColor" d="M1 6h4l5-4v14l-5-4H1z"/>
-          <path class="waves" d="M13 6v6M16 3v12" fill="none" stroke="currentColor" stroke-width="2"/>
-          <path class="cross" d="m13 6 6 6m0-6-6 6" fill="none" stroke="currentColor" stroke-width="2"/>
-        </svg><kbd>F3</kbd>
-      </button>
+      <div class="sound-wrap">
+        <button id="sound" title="Включить или отключить голос · F3" aria-label="Озвучка бойцов" aria-pressed="true">
+          <svg viewBox="0 0 20 18" width="20" height="18" aria-hidden="true">
+            <path fill="currentColor" d="M1 6h4l5-4v14l-5-4H1z"/>
+            <path class="waves" d="M13 6v6M16 3v12" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path class="cross" d="m13 6 6 6m0-6-6 6" fill="none" stroke="currentColor" stroke-width="2"/>
+          </svg><kbd>F3</kbd>
+        </button>
+        <div class="sound-pop" role="group" aria-label="Громкость озвучки">
+          <input type="range" id="soundVolume" min="0" max="100" step="5" value="100" aria-label="Громкость озвучки" />
+          <span id="soundVolLabel">100%</span>
+        </div>
+      </div>
       <button id="selectFighter" title="Выбрать бойца (F2)">Смена бойца <kbd>F2</kbd></button>
     </section>
     <aside id="panel">
@@ -562,9 +568,14 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .speaking .speechBars i:nth-child(5){animation-delay:-.28s;animation-duration:.32s}
 @keyframes voice{0%{height:3px}50%{height:14px}100%{height:6px}}
 @keyframes cursor{50%{opacity:0}}
+.sound-wrap{position:relative;display:inline-flex;align-items:center}
 #sound{color:var(--blue);padding-inline:10px}
 #sound[aria-pressed=false]{color:#e8e4de}
 #sound[aria-pressed=true] .cross,#sound[aria-pressed=false] .waves{display:none}
+.sound-pop{position:absolute;right:0;top:100%;z-index:25;display:none;align-items:center;gap:8px;padding:8px 10px;border-top:6px solid transparent;background:#303337;background-clip:padding-box;border-radius:3px;box-shadow:0 8px 24px #000a}
+.sound-wrap:hover .sound-pop,.sound-wrap:focus-within .sound-pop{display:flex}
+#soundVolume{width:104px;accent-color:var(--blue);cursor:pointer}
+#soundVolLabel{font:11px Consolas;min-width:34px;text-align:right;color:var(--white)}
 #quick{min-width:162px}
 @media(max-width:930px){
  .keys button{padding-inline:8px;font-size:12px}
@@ -591,7 +602,7 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 @media(max-width:870px){footer{gap:6px}footer nav button{padding-inline:7px}footer #home{font-size:14px}#statusCount{display:none}}
 #hero.compact{--shell:#1d2025;--face:#2b3038;--border:#343942;--screen:#121417;--white:#e8edf2;--blue:#60a5fa;--muted:#9aa3ae;--red:#f87171;--green:#4ade80}
 #hero.compact .deck{grid-template-columns:minmax(0,1fr) clamp(186px,24vw,300px);--size:clamp(88px,15vh,106px)}
-#hero.compact #fighter,#hero.compact #dialogue,#hero.compact #selectFighter,#hero.compact #sound,#hero.compact .vents{display:none}
+#hero.compact #fighter,#hero.compact #dialogue,#hero.compact #selectFighter,#hero.compact .sound-wrap,#hero.compact .vents{display:none}
 #hero.compact #activeNodeName,#hero.compact .state,#hero.compact .keys button,#hero.compact .btn-gold,#hero.compact #home,#hero.compact .panel-top{font-family:"Segoe UI",sans-serif;font-style:normal}
 #hero.compact .happ-row.selected{background:#2563eb;color:#f8fafc}
 #hero.compact #connectBtn,#hero.compact .btn-gold{color:#0b1220;background:#60a5fa;box-shadow:inset 1px 1px #93c5fd,inset -1px -2px #2563eb,0 2px #0f172a}

@@ -431,21 +431,24 @@ class Store:
         self.lock = _STORE_LOCK
 
     def get_prefs(self) -> dict[str, Any]:
-        prefs = load_json(DATA_DIR / "arcade.json", {"fighter": 0, "linked": True, "sound": True, "compact": False})
+        prefs = load_json(DATA_DIR / "arcade.json", {"fighter": 0, "linked": True, "sound": True, "compact": False, "volume": 100})
         if type(prefs.get("compact")) is not bool:
             prefs["compact"] = False
+        vol = prefs.get("volume", 100)
+        prefs["volume"] = vol if type(vol) is int and 0 <= vol <= 100 else 100
         return prefs
 
     def save_prefs(self, prefs: dict[str, Any]) -> None:
         fighter = prefs.get("fighter")
         compact = prefs.get("compact", False)
-        if type(fighter) is not int or fighter not in range(3) or type(compact) is not bool or any(
+        volume = prefs.get("volume", 100)
+        if type(fighter) is not int or fighter not in range(3) or type(compact) is not bool or type(volume) is not int or not (0 <= volume <= 100) or any(
             type(prefs.get(key)) is not bool for key in ("linked", "sound")
         ):
             raise ValueError("Неверные настройки бойца")
         save_json(
             DATA_DIR / "arcade.json",
-            {"fighter": fighter, "sound": prefs["sound"], "linked": prefs["linked"], "compact": compact},
+            {"fighter": fighter, "sound": prefs["sound"], "linked": prefs["linked"], "compact": compact, "volume": volume},
         )
 
     def get_settings(self) -> dict[str, Any]:

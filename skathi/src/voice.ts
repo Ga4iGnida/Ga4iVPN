@@ -1,8 +1,15 @@
 let audio: AudioContext | undefined;
+let gainNode: GainNode | undefined;
+let volume = 1;
 let current: AudioBufferSourceNode | undefined;
 let revision = 0;
 const cache = new Map<string, AudioBuffer>();
 const shared = new Set(["wrong_door", "five", "import", "shift", "sorry"]);
+
+export function setVoiceVolume(pct: number): void {
+  volume = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 100)) / 100;
+  if (gainNode) gainNode.gain.value = volume;
+}
 
 export async function playVoice(actor: string, cue: string): Promise<boolean> {
   const id = ++revision;
@@ -28,7 +35,12 @@ export async function playVoice(actor: string, cue: string): Promise<boolean> {
   if (id !== revision || audio !== ctx) return true;
   const source = ctx.createBufferSource();
   source.buffer = buffer;
-  source.connect(ctx.destination);
+  if (!gainNode) {
+    gainNode = ctx.createGain();
+    gainNode.gain.value = volume;
+    gainNode.connect(ctx.destination);
+  }
+  source.connect(gainNode);
   source.onended = () => { if (current === source) current = undefined; };
   current = source;
   source.start();
@@ -39,6 +51,7 @@ export function disposeVoice(): void {
   revision++;
   try { current?.stop(); } catch {}
   current = undefined;
+  gainNode = undefined;
   void audio?.close();
   audio = undefined;
   cache.clear();

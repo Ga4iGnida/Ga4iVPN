@@ -4,7 +4,7 @@ import { app, appFiles, appTray, appWindow } from "skathi:app";
 import { dlopen } from "skathi:ffi";
 import Arcade from "./arcade/Arcade.vue";
 import { mount } from "./arcade/controller.js";
-import { disposeVoice, playVoice } from "./voice";
+import { disposeVoice, playVoice, setVoiceVolume } from "./voice";
 
 const DAEMON_URL = "http://127.0.0.1:17777";
 const kernel = dlopen("kernel", {
@@ -145,12 +145,13 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
 
 const host = {
   arcade_voice: playVoice,
+  arcade_volume: setVoiceVolume,
   arcade_preferences: async () => {
     const prefs = (await daemonCall("GET", "/api/prefs", undefined, 3000)).prefs;
     return isRecord(prefs) ? prefs : {};
   },
-  arcade_save: async (fighter: number, sound: boolean, linked: boolean, compact = false) =>
-    (await daemonCall("POST", "/api/prefs", { fighter, sound, linked, compact }, 3000)).ok,
+  arcade_save: async (fighter: number, sound: boolean, linked: boolean, compact = false, volume = 100) =>
+    (await daemonCall("POST", "/api/prefs", { fighter, sound, linked, compact, volume }, 3000)).ok,
   window_action(action: string) {
     if (action === "tray") hideToTray();
     else if (action === "resize") appWindow.startResizeDragging("SouthEast");
