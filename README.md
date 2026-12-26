@@ -6,8 +6,8 @@
 Подключайте свои серверы, сравнивайте задержку и собирайте маршруты через два узла.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.2/Ga4iVPN-2.6.2-win-x64.zip"><strong>⬇ Скачать для Windows x64 · 2.6.2 · ZIP, 116 МБ</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.2/Ga4iVPN-2.6.2-win-x64.zip.sha256">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.3/Ga4iVPN-2.6.3-win-x64.zip"><strong>⬇ Скачать для Windows x64 · 2.6.3 · ZIP, 116 МБ</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.3/Ga4iVPN-2.6.3-win-x64.zip.sha256">SHA-256</a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">Все релизы</a>
 </p>
 
@@ -21,7 +21,7 @@
 
 ## Установка
 
-1. Скачайте архив по ссылке выше. На странице релиза выбирайте `Ga4iVPN-2.6.2-win-x64.zip` в разделе **Assets**. В архивах **Source code** лежат исходники.
+1. Скачайте архив по ссылке выше. На странице релиза выбирайте `Ga4iVPN-2.6.3-win-x64.zip` в разделе **Assets**. В архивах **Source code** лежат исходники.
 2. Сверьте SHA-256 перед запуском. Распакуйте ZIP полностью в личную папку, где другие пользователи не могут изменять файлы.
 3. **Для быстрого старта** дважды щёлкните `start.bat`. Подтвердите запрос Windows на запуск сетевой службы с правами администратора. Откроется окно клиента.
 
@@ -31,10 +31,10 @@
 Откройте PowerShell в папке с ZIP и выполните команду.
 
 ```powershell
-Get-FileHash .\Ga4iVPN-2.6.2-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Ga4iVPN-2.6.3-win-x64.zip -Algorithm SHA256
 ```
 
-Сравните поле `Hash` с [контрольной суммой релиза](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.2/Ga4iVPN-2.6.2-win-x64.zip.sha256). Регистр букв не важен. Если значения отличаются, не запускайте файлы. У приложения нет подписи Authenticode.
+Сравните поле `Hash` с [контрольной суммой релиза](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.3/Ga4iVPN-2.6.3-win-x64.zip.sha256). Регистр букв не важен. Если значения отличаются, не запускайте файлы. У приложения нет подписи Authenticode.
 
 </details>
 
