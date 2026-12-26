@@ -4,12 +4,16 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -28,6 +32,27 @@ _CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SEC = 300.0
 _FORCE_COOLDOWN_SEC = 15.0
 _cache: tuple[float, str, dict[str, Any]] | None = None
+
+_PROGRESS_LOCK = threading.Lock()
+_progress: dict[str, Any] = {
+    "state": "idle",
+    "downloaded": 0,
+    "total": 0,
+    "version": "",
+    "path": "",
+    "sha256": "",
+    "error": "",
+}
+
+
+def get_update_progress() -> dict[str, Any]:
+    with _PROGRESS_LOCK:
+        return dict(_progress)
+
+
+def _set_progress(**kw: Any) -> None:
+    with _PROGRESS_LOCK:
+        _progress.update(kw)
 
 
 @functools.lru_cache(maxsize=1)
@@ -157,18 +182,31 @@ def check_for_update(current: str | None = None, timeout: float = 8.0, *, force:
     return result
 
 
-def download_and_verify_update(target_dir: Path, timeout: float = 30.0) -> dict[str, Any]:
-    """Download latest release zip and verify SHA-256 checksum (never auto-executes)."""
+def download_and_verify_update(
+    target_dir: Path,
+    timeout: float = 30.0,
+    *,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Download latest release zip with progress and verify SHA-256 (never auto-executes)."""
+    _set_progress(state="checking", downloaded=0, total=0, version="", path="", sha256="", error="")
     info = check_for_update(force=True)
     if not info.get("ok"):
-        return {"ok": False, "error": info.get("error") or "Не удалось проверить обновления"}
+        err = info.get("error") or "Не удалось проверить обновления"
+        _set_progress(state="error", error=err)
+        return {"ok": False, "error": err}
     if not info.get("available"):
-        return {"ok": False, "error": "Новых обновлений нет"}
+        err = "Новых обновлений нет"
+        _set_progress(state="error", error=err)
+        return {"ok": False, "error": err}
     asset_url = str(info.get("asset_url") or "")
     sha_url = str(info.get("sha256_url") or "")
     asset_name = Path(str(info.get("asset_name") or "")).name
+    latest = str(info.get("latest") or "")
     if not asset_name or not asset_url.startswith(DOWNLOAD_PREFIX) or not sha_url.startswith(DOWNLOAD_PREFIX):
-        return {"ok": False, "error": "В релизе отсутствуют проверенные файлы архива или .sha256"}
+        err = "В релизе отсутствуют проверенные файлы архива или .sha256"
+        _set_progress(state="error", error=err)
+        return {"ok": False, "error": err}
 
     target_dir.mkdir(parents=True, exist_ok=True)
     dest = target_dir / asset_name
@@ -190,13 +228,22 @@ def download_and_verify_update(target_dir: Path, timeout: float = 30.0) -> dict[
                 raw_sha = b"".join(sha_chunks)[:4096].decode("ascii", errors="ignore")
             m = re.search(r"\b([0-9a-fA-F]{64})\b", raw_sha)
             if not m:
-                return {"ok": False, "error": "Некорректный формат файла .sha256"}
+                err = "Некорректный формат файла .sha256"
+                _set_progress(state="error", error=err)
+                return {"ok": False, "error": err}
             expected = m.group(1).lower()
 
             hasher = hashlib.sha256()
             total = 0
+            known_size = int(info.get("asset_size") or 0)
+            _set_progress(state="downloading", downloaded=0, total=known_size, version=latest, error="")
+            last_emit = 0.0
             with sess.get(asset_url, timeout=timeout, stream=True) as resp:
                 resp.raise_for_status()
+                hdr_len = resp.headers.get("Content-Length")
+                if hdr_len and hdr_len.isdigit():
+                    known_size = int(hdr_len)
+                    _set_progress(total=known_size)
                 with part.open("wb") as fh:
                     for chunk in resp.iter_content(chunk_size=131072):
                         if not chunk:
@@ -206,12 +253,136 @@ def download_and_verify_update(target_dir: Path, timeout: float = 30.0) -> dict[
                             raise ValueError("Размер архива превышает лимит 250 МБ")
                         hasher.update(chunk)
                         fh.write(chunk)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.12:
+                            last_emit = now
+                            _set_progress(downloaded=total, total=known_size)
+                            if on_progress:
+                                on_progress(total, known_size, "downloading")
+            _set_progress(state="verifying", downloaded=total, total=max(known_size, total))
+            if on_progress:
+                on_progress(total, max(known_size, total), "verifying")
             actual = hasher.hexdigest()
             if actual != expected:
                 part.unlink(missing_ok=True)
-                return {"ok": False, "error": f"SHA-256 не совпадает (ожидался {expected[:12]}…, получен {actual[:12]}…). Файл удалён."}
+                err = f"SHA-256 не совпадает (ожидался {expected[:12]}…, получен {actual[:12]}…). Файл удалён."
+                _set_progress(state="error", error=err)
+                return {"ok": False, "error": err}
             part.replace(dest)
-            return {"ok": True, "path": str(dest), "sha256": actual, "version": info.get("latest"), "verified": True}
+            _set_progress(state="ready", downloaded=total, total=total, version=latest, path=str(dest), sha256=actual, error="")
+            return {"ok": True, "path": str(dest), "sha256": actual, "version": latest, "verified": True}
     except Exception as exc:
         part.unlink(missing_ok=True)
-        return {"ok": False, "error": f"Ошибка загрузки обновления: {exc}"}
+        err = f"Ошибка загрузки обновления: {exc}"
+        _set_progress(state="error", error=err)
+        return {"ok": False, "error": err}
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def install_update_and_restart(zip_path: Path, expected_sha256: str, *, downloads_dir: Path) -> dict[str, Any]:
+    """Re-verify SHA-256, stage extraction safely, and spawn detached updater preserving data/."""
+    if os.name != "nt":
+        return {"ok": False, "error": "Автоустановка поддерживается только на Windows"}
+    try:
+        resolved_zip = zip_path.resolve(strict=True)
+        if not resolved_zip.is_relative_to(downloads_dir.resolve()):
+            return {"ok": False, "error": "Недопустимый путь архива обновления"}
+    except OSError:
+        return {"ok": False, "error": "Архив обновления не найден"}
+
+    expected = (expected_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return {"ok": False, "error": "Отсутствует проверенная контрольная сумма SHA-256"}
+
+    _set_progress(state="installing", error="")
+    stage_dir: Path | None = None
+    try:
+        with resolved_zip.open("rb") as fh:
+            actual = hashlib.file_digest(fh, "sha256").hexdigest()
+        if actual != expected:
+            err = "Контрольная сумма архива изменилась — установка отменена"
+            _set_progress(state="error", error=err)
+            return {"ok": False, "error": err}
+
+        stage_dir = Path(tempfile.mkdtemp(prefix="ga4ivpn-upd-")).resolve()
+        with zipfile.ZipFile(resolved_zip) as zf:
+            for member in zf.infolist():
+                target = (stage_dir / member.filename).resolve()
+                if not target.is_relative_to(stage_dir):
+                    raise ValueError(f"Небезопасный путь в архиве: {member.filename}")
+            zf.extractall(stage_dir)
+
+        entries = [p for p in stage_dir.iterdir() if p.is_dir()]
+        src_root = entries[0] if len(entries) == 1 and (entries[0] / "start.bat").is_file() else stage_dir
+        if not (src_root / "start.bat").is_file() or not (src_root / "skathi" / "dist" / "release" / "Ga4iVPN.exe").is_file():
+            raise ValueError("В архиве отсутствуют обязательные файлы Ga4iVPN")
+        if (src_root / "data").exists():
+            raise ValueError("В архиве обнаружена папка data — установка отменена")
+
+        script_path = stage_dir / "_apply_update.ps1"
+        dst_root = ROOT_DIR.resolve()
+        ps_script = f"""$ErrorActionPreference = 'Stop'
+$src = {_ps_quote(str(src_root))}
+$dst = {_ps_quote(str(dst_root))}
+$stage = {_ps_quote(str(stage_dir))}
+$daemonPid = {os.getpid()}
+$deadline = (Get-Date).AddSeconds(25)
+while ((Get-Date) -lt $deadline) {{
+    $alive = $false
+    if (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue) {{ $alive = $true }}
+    $prefix = $dst.TrimEnd('\\') + '\\'
+    $holders = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
+        $_.ProcessId -ne $PID -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    }})
+    if ($holders.Count -gt 0) {{ $alive = $true }}
+    if (-not $alive) {{ break }}
+    Start-Sleep -Milliseconds 300
+}}
+Start-Sleep -Milliseconds 400
+& robocopy.exe $src $dst /E /XD data /R:6 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) {{ exit $LASTEXITCODE }}
+$pyw = Join-Path $dst 'runtime\\pythonw.exe'
+$launcher = Join-Path $dst 'launcher.py'
+if ((Test-Path -LiteralPath $pyw) -and (Test-Path -LiteralPath $launcher)) {{
+    Start-Process -FilePath $pyw -ArgumentList @($launcher) -WorkingDirectory $dst
+}} else {{
+    Start-Process -FilePath (Join-Path $dst 'start.bat') -WorkingDirectory $dst
+}}
+Start-Sleep -Milliseconds 300
+Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+"""
+        script_path.write_text(ps_script, encoding="utf-8-sig")
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
+            cwd=str(stage_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return {"ok": True, "restarting": True}
+    except Exception as exc:
+        if stage_dir and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        err = f"Не удалось установить обновление: {exc}"
+        _set_progress(state="error", error=err)
+        return {"ok": False, "error": err}
