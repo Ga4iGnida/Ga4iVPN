@@ -6,8 +6,8 @@
 Bring your own servers, compare latency and connect through one or two hops.</p>
 
 <p align="center">
-  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.3/Ga4iVPN-2.6.3-win-x64.zip"><strong>⬇ Download for Windows x64 · 2.6.3 · ZIP, 116 MiB</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.3/Ga4iVPN-2.6.3-win-x64.zip.sha256">SHA-256</a>
+  <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest"><strong>⬇ Download for Windows x64 · ZIP, 116 MiB</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases/latest">SHA-256</a>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">All releases</a>
 </p>
 
@@ -21,7 +21,7 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
 
 ## Installation
 
-1. Download the ZIP above. On the release page, look for `Ga4iVPN-2.6.3-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
+1. Download the latest ZIP above. On the release page, look for `Ga4iVPN-*-win-x64.zip` under **Assets**. The **Source code** downloads are for developers.
 2. Verify the SHA-256 checksum before running anything. Extract the entire archive to a personal folder where other users cannot modify the files.
 3. **For a portable launch**, double-click `start.bat`. Approve the Windows UAC prompt for the network service. The client window opens automatically.
 
@@ -31,10 +31,10 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
 Open PowerShell in the folder containing the ZIP and run the following command.
 
 ```powershell
-Get-FileHash .\Ga4iVPN-2.6.3-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Ga4iVPN-*-win-x64.zip -Algorithm SHA256
 ```
 
-Compare the `Hash` field with the [release checksum](https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.6.3/Ga4iVPN-2.6.3-win-x64.zip.sha256), ignoring letter case. Stop if the values differ. The app has no Authenticode signature.
+Compare the `Hash` field with the `.sha256` asset on the [latest release page](https://github.com/Ga4iGnida/Ga4iVPN/releases/latest), ignoring letter case. Stop if the values differ. The app has no Authenticode signature. You can verify the GitHub Actions provenance with `gh attestation verify Ga4iVPN-*-win-x64.zip --repo Ga4iGnida/Ga4iVPN --signer-workflow Ga4iGnida/Ga4iVPN/.github/workflows/release.yml`.
 
 </details>
 
