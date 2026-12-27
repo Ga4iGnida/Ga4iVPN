@@ -29,10 +29,11 @@ from .store import DEV_MODE, DATA_DIR, LOGS_DIR, RUNTIME_DIR, Store, rotate_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _PROXY_ERR_RE = re.compile(
-    r"(?:\bERROR\b.*(?:i/o timeout|connection reset|refused|unexpected EOF|handshake failed|context deadline)"
-    r"|failed to process outbound traffic.*(?:i/o timeout|connection reset|refused|EOF))",
+    r"(?:\bERROR\b.*(?:i/o timeout|connection reset|refused|unexpected EOF|handshake failed|context deadline|use of closed network connection)"
+    r"|failed to process outbound traffic.*(?:i/o timeout|connection reset|refused|EOF|use of closed network connection))",
     re.I,
 )
+_LOCAL_DNS_RU_RE = re.compile(r"dns:\s*exchange failed for [^\s]+\.ru\.?\s+IN\b", re.I)
 CORE_PID_FILE = DATA_DIR / "core.pid"
 
 
@@ -683,7 +684,9 @@ class Supervisor:
         if not self.is_running():
             return
         line = ANSI_RE.sub("", raw.decode("utf-8", errors="ignore"))
-        if "outbound/direct" in line or "[direct]" in line or "dns" in line.lower():
+        if "outbound/direct" in line or "[direct]" in line or _LOCAL_DNS_RU_RE.search(line):
+            return
+        if "dns" in line.lower() and "dns: exchange failed" not in line.lower():
             return
         if not _PROXY_ERR_RE.search(line):
             return

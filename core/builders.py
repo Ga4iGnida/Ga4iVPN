@@ -226,6 +226,8 @@ def _build_sb_dns(
         "rules": rules,
         "final": final_dns,
         "strategy": "prefer_ipv4",
+        "cache_capacity": 4096,
+        "optimistic": {"enabled": True, "timeout": "1h"},
     }
 
 
@@ -460,7 +462,7 @@ def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _build_xray_dns(split: dict[str, Any]) -> dict[str, Any]:
     if not split.get("enabled", True):
-        return {"servers": ["https://1.1.1.1/dns-query"]}
+        return {"servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]}
     mode = (split.get("mode") or "blacklist").lower()
     domains: list[str] = [f"domain:{d}" for d in (split.get("domain_suffix") or [])]
     for cc in split.get("countries") or []:
@@ -484,7 +486,10 @@ def _build_xray_dns(split: dict[str, Any]) -> dict[str, Any]:
                 "domains": sorted(set(domains)),
             }
         )
-    servers.append("https://1.1.1.1/dns-query" if mode == "blacklist" else "localhost")
+    if mode == "blacklist":
+        servers.extend(["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"])
+    else:
+        servers.append("localhost")
     return {"servers": servers}
 
 
