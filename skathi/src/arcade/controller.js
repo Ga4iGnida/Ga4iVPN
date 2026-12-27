@@ -438,9 +438,11 @@ function renderHero() {
   $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
   btn.title = action;
   if ($("quick")) $("quick").disabled = !!pending || !STATE.daemonUp || empty || !!_probeTimer;
-  $("mode").textContent = !empty && (st.is_admin ?? STATE.is_admin) ? "TUN" : "";
-  $("liveState").classList.toggle("ready", !!(STATE.daemonUp && (st.is_admin ?? STATE.is_admin)));
-  $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : (st.is_admin ?? STATE.is_admin) ? "TUN доступен" : "Нет прав для TUN";
+  const dev = !!st.dev_mode;
+  const tunReady = !!(st.is_admin ?? STATE.is_admin);
+  $("mode").textContent = !empty && (dev || tunReady) ? (dev ? "PROXY" : "TUN") : "";
+  $("liveState").classList.toggle("ready", !!(STATE.daemonUp && (dev || tunReady)));
+  $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : dev ? "DEV Proxy" : tunReady ? "TUN доступен" : "Нет прав для TUN";
   const selected = STATE.nodes.find(n => n.id === st.node_id) || (!online && STATE.nodes[0]);
   const name = $("activeNodeName");
   const isRelayMode = st.routing_profile === "ru_relay";
@@ -459,8 +461,8 @@ function renderHero() {
     : isRelayMode && st.chain_error
     ? st.chain_error
     : (online ? "Подключено  /  ПКМ • Действия" : "Enter • Подключить  /  ПКМ • Действия"));
-  const modeLabel = isRelayMode ? "RU RELAY" : (st.routing_profile === "ru_exit" ? "RU EXIT" : "TUN");
-  $("mode").textContent = !empty && (st.is_admin ?? STATE.is_admin) ? modeLabel : "";
+  const modeLabel = dev ? "PROXY" : isRelayMode ? "RU RELAY" : (st.routing_profile === "ru_exit" ? "RU EXIT" : "TUN");
+  $("mode").textContent = !empty && (dev || tunReady) ? modeLabel : "";
   $("activeEngineBadge").textContent = empty ? "Ссылка или подписка" : (online ? st.engine : selected?.engine) || st.engine || "";
   $("activeProtoBadge").textContent = empty ? "" : (selected?.protocol || st.node_protocol || "").toUpperCase();
   const probe = selected && selected.id !== st.node_id ? selected.probe : st.active_probe;
@@ -902,6 +904,9 @@ function renderAuto() {
   document.getElementById("pathSb").textContent = STATE.settings.sing_box_path || "";
   document.getElementById("pathXr").textContent = STATE.settings.xray_path || "";
   document.getElementById("pathTun").textContent = STATE.settings.tun_interface || "";
+  const dev = !!STATE.status?.dev_mode;
+  if ($("daemonApiUrl")) $("daemonApiUrl").textContent = dev ? "http://127.0.0.1:18777" : "http://127.0.0.1:17777";
+  if ($("probeApiUrl")) $("probeApiUrl").textContent = dev ? "http://127.0.0.1:18778" : "http://127.0.0.1:17778";
   if ($("appVersion")) $("appVersion").textContent = STATE.version || "—";
 }
 

@@ -8,6 +8,7 @@
     "dev": "bun run sync && sk dev",
     "build": "bun run sync && sk build",
     "publish": "bun run sync && sk publish",
+    "build:dev": "bun run sync && bun build-dev.mjs",
     "check": "sk check",
     "typecheck": "vue-tsc --noEmit"
   },

@@ -13,6 +13,7 @@ from typing import Any
 
 import requests
 
+from .store import DEV_MODE
 from .builders import pin_first_hop, relay_engine, normalize_xray_outbound, write_runtime_json
 from .platform import (
     CREATION_NO_WINDOW,
@@ -658,7 +659,7 @@ def probe_nodes(
         expected = (settings.get("ru_relay") or {}).get("relay_node_id")
         if not expected or not relay_node or relay_node.get("id") != expected:
             raise ValueError("Нельзя проверять Exit в обход выбранного RU Relay")
-    phys = detect_physical_interface()
+    phys = {} if DEV_MODE else detect_physical_interface()
     services = settings.get("services") or []
     timeout = float(settings.get("ping_timeout_sec", 5.0))
     now = int(time.time())

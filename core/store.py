@@ -16,9 +16,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+DEV_MODE = (ROOT_DIR / ".git").exists() and os.environ.get("GA4I_DEV") == "1"
+DAEMON_PORT, PROBE_PORT = (18777, 18778) if DEV_MODE else (17777, 17778)
+DEV_SETTINGS = dict(local_socks_port=11808, local_mixed_port=11809,
+                    clash_api_listen="127.0.0.1:19091", tun_interface="ga4i-dev",
+                    kill_switch=False, auto_connect=False)
 
 
 def _resolve_data_dir() -> Path:
+    if DEV_MODE:
+        return ROOT_DIR / "data-dev"
     override = os.environ.get("GA4I_DATA_DIR", "").strip()
     if override:
         p = Path(override)
@@ -142,6 +149,7 @@ def default_settings() -> dict[str, Any]:
         "services": DEFAULT_SERVICES,
         "srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set",
         "geoip_srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set",
+        **(DEV_SETTINGS if DEV_MODE else {}),
     }
 
 
@@ -419,9 +427,11 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
     socks_port = int(cur.get("local_socks_port", 10808))
     mixed_port = int(cur.get("local_mixed_port", 10809))
     clash_port = int(str(cur.get("clash_api_listen", "127.0.0.1:9091")).rpartition(":")[2])
-    reserved = {17777, 17778}
+    if DEV_MODE and any(cur.get(key) != value for key, value in DEV_SETTINGS.items()):
+        raise ValueError("DEV: системный TUN, Kill Switch и изменение локальных портов недоступны")
+    reserved = {17777, 17778, 18777, 18778}
     if socks_port == mixed_port or socks_port in reserved or mixed_port in reserved or clash_port in reserved or clash_port in (socks_port, mixed_port):
-        raise ValueError("Конфликт портов (local_socks_port, local_mixed_port, clash_api_listen, 17777/17778)")
+        raise ValueError("Конфликт портов (local_socks_port, local_mixed_port, clash_api_listen, API)")
     return cur
 
 
@@ -478,6 +488,8 @@ class Store:
         if isinstance(cur.get("ru_relay"), dict):
             merged["ru_relay"] = {**base["ru_relay"], **cur["ru_relay"]}
             merged["ru_relay"].pop("exit_node_id", None)
+        if DEV_MODE:
+            merged.update(DEV_SETTINGS)
         if not cur.get("services"):
             merged["services"] = base["services"]
         return merged

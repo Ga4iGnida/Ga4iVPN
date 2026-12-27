@@ -1,5 +1,6 @@
 # Runtime data, credentials, VPN configs, tokens, logs (NEVER commit!)
 data/
+/data-dev/
 deps/
 
 # Python cache & bytecode

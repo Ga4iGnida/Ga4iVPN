@@ -11,12 +11,10 @@ from typing import Any
 
 import requests
 
-from .store import DATA_DIR, ensure_dirs
+from .store import DAEMON_PORT, PROBE_PORT, DATA_DIR, ensure_dirs
 
 DAEMON_HOST = "127.0.0.1"
-DAEMON_PORT = 17777
 PROBE_HOST = "127.0.0.1"
-PROBE_PORT = 17778
 
 DAEMON_URL = f"http://{DAEMON_HOST}:{DAEMON_PORT}"
 PROBE_URL = f"http://{PROBE_HOST}:{PROBE_PORT}"

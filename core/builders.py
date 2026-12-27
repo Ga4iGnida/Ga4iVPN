@@ -223,6 +223,7 @@ def build_singbox_config(
     routing_profile: str = "ru_direct",
     relay_node: dict[str, Any] | None = None,
     split_mode: str = "full_tunnel",
+    direct_ipv6: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Return (sing-box config dict, map node_id -> outbound tag)."""
     is_relay = routing_profile == "ru_relay"
@@ -307,25 +308,6 @@ def build_singbox_config(
             "listen_port": int(settings.get("local_mixed_port", 10809)),
         }
     ]
-    if tun_mode:
-        base_tun = settings.get("tun_interface", "ga4ivpn-tun")
-        sb_tun = f"{base_tun}-sb" if not base_tun.endswith("-sb") else base_tun
-        raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
-        inbounds.insert(
-            0,
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": sb_tun,
-                "address": settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
-                "mtu": min(9000, max(1280, int(raw_mtu))),
-                "auto_route": True,
-                "strict_route": True,
-                "route_exclude_address": ROUTE_EXCLUDE_PRIVATE,
-                "stack": "mixed",
-            },
-        )
-
     if routing_profile == "ru_exit":
         effective_split: dict[str, Any] = {"enabled": False}
     elif is_relay:
@@ -340,6 +322,29 @@ def build_singbox_config(
             effective_split = {"enabled": False}
     else:
         effective_split = split
+
+    if tun_mode:
+        base_tun = settings.get("tun_interface", "ga4ivpn-tun")
+        sb_tun = f"{base_tun}-sb" if not base_tun.endswith("-sb") else base_tun
+        raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
+        tun_addrs = list(settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]))
+        # Drop TUN IPv6 in split mode on IPv4-only hosts so direct sockets never hit WSAEINVAL.
+        if effective_split.get("enabled", True) and not direct_ipv6:
+            tun_addrs = [a for a in tun_addrs if ":" not in str(a)] or ["172.19.0.1/30"]
+        inbounds.insert(
+            0,
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": sb_tun,
+                "address": tun_addrs,
+                "mtu": min(9000, max(1280, int(raw_mtu))),
+                "auto_route": True,
+                "strict_route": True,
+                "route_exclude_address": ROUTE_EXCLUDE_PRIVATE,
+                "stack": "mixed",
+            },
+        )
 
     rs_defs, rs_tags = _collect_rule_sets(effective_split, settings)
     rules, final_ob = _build_sb_split_rules(effective_split, rs_tags, selector_tag)
@@ -515,6 +520,7 @@ def build_xray_config(
     routing_profile: str = "ru_direct",
     relay_node: dict[str, Any] | None = None,
     split_mode: str = "full_tunnel",
+    direct_ipv6: bool = True,
 ) -> dict[str, Any]:
     is_relay = routing_profile == "ru_relay"
     if not node.get("outbound_xr"):
@@ -568,12 +574,13 @@ def build_xray_config(
         base_tun = settings.get("tun_interface", "ga4ivpn-tun")
         xr_tun = f"{base_tun}-xr" if not base_tun.endswith("-xr") else base_tun
         raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
+        tun_ipv6 = not effective_split.get("enabled", True) or direct_ipv6
         tun_settings: dict[str, Any] = {
             "name": xr_tun,
             "MTU": min(9000, max(1280, int(raw_mtu))),
-            "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"],
+            "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"] if tun_ipv6 else ["172.19.0.5/30"],
             "dns": ["1.1.1.1"],
-            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
+            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] if tun_ipv6 else ["0.0.0.0/1", "128.0.0.0/1"],
         }
         if bind_interface:
             tun_settings["autoOutboundsInterface"] = bind_interface

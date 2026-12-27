@@ -321,8 +321,8 @@
             <button class="btn btn-gold hidden" id="downloadUpdateBtn">Обновить и перезапустить</button>
             <button class="btn hidden" id="copyUpdateUrlBtn">Скопировать ссылку</button>
           </div>
-          <div class="kv"><span>daemon API:</span><code>http://127.0.0.1:17777</code></div>
-          <div class="kv"><span>probe API:</span><code>http://127.0.0.1:17778</code></div>
+          <div class="kv"><span>daemon API:</span><code id="daemonApiUrl">http://127.0.0.1:17777</code></div>
+          <div class="kv"><span>probe API:</span><code id="probeApiUrl">http://127.0.0.1:17778</code></div>
           <div class="kv"><span>sing-box:</span><code id="pathSb"></code></div>
           <div class="kv"><span>xray:</span><code id="pathXr"></code></div>
           <div class="kv"><span>TUN адаптер:</span><code id="pathTun"></code></div>

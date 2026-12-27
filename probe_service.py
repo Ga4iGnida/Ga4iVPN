@@ -6,13 +6,18 @@ Always binds probes to the real physical interface so results NEVER pass through
 """
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
+    os.environ.setdefault("GA4I_DEV", "1")
 
 from core.netprobe import cleanup_stale_probe_configs, probe_nodes, stop_active_probes
 from core.rpc import DAEMON_HOST, DAEMON_PORT, PROBE_HOST, PROBE_PORT, ExclusiveThreadingHTTPServer, auth_ok, get_or_create_token, host_ok, read_json_body, send_json

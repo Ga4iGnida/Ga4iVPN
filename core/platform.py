@@ -1,5 +1,6 @@
 """Operating-system integration for the network services."""
 import ctypes
+import ipaddress
 import json
 import os
 import re
@@ -372,6 +373,52 @@ $out | ConvertTo-Json -Compress
     except Exception:
         pass
     return fallback
+
+
+_TEREDO_NET = ipaddress.IPv6Network("2001::/32")
+_SIXTOFOUR_NET = ipaddress.IPv6Network("2002::/16")
+
+
+def has_public_ipv6() -> bool:
+    """Return True if a non-virtual physical interface has a global IPv6 address and ::/0 route."""
+    if os.name != "nt":
+        return True
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$r=Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue;"
+        "$idx=@($r|%{$_.InterfaceIndex});"
+        "if(!$idx.Count){exit};"
+        "@(Get-NetIPAddress -AddressFamily IPv6 -AddressState Preferred -ErrorAction SilentlyContinue"
+        "|?{$_.InterfaceIndex -in $idx}|%{@{alias=$_.InterfaceAlias;ip=$_.IPAddress}})|ConvertTo-Json -Compress"
+    )
+    try:
+        raw = subprocess.check_output(
+            [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", ps],
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            creationflags=CREATION_NO_WINDOW,
+        ).strip()
+        if not raw:
+            return False
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        for row in data:
+            alias = str(row.get("alias", ""))
+            if not alias or IGNORE_IFACE_RE.search(alias) or "teredo" in alias.lower() or "isatap" in alias.lower() or "6to4" in alias.lower():
+                continue
+            ip_str = str(row.get("ip", "")).split("%", 1)[0].strip()
+            try:
+                addr = ipaddress.IPv6Address(ip_str)
+            except ValueError:
+                continue
+            if addr.is_global and addr not in _TEREDO_NET and addr not in _SIXTOFOUR_NET:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"

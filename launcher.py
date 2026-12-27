@@ -21,15 +21,18 @@ if "--user-sid" in sys.argv:
     if _idx + 1 < len(sys.argv) and sys.argv[_idx + 1].strip():
         os.environ["GA4I_USER_SID"] = sys.argv[_idx + 1].strip()
 
+if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
+    os.environ.setdefault("GA4I_DEV", "1")
+
 from core.platform import get_current_user_sid, harden_data_dir
 from core.rpc import DAEMON_URL, api_request, get_or_create_token
-from core.store import DATA_DIR, rotate_log
+from core.store import DATA_DIR, DEV_MODE, DAEMON_PORT, PROBE_PORT, rotate_log
 
 ROOT = Path(__file__).resolve().parent
 LOGS = DATA_DIR / "logs"
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ui = ctypes.WinDLL("user32")
-title = "Ga4iVPN ♂ Dungeon Arcade"
+title = "Ga4iVPN DEV · Proxy" if DEV_MODE else "Ga4iVPN ♂ Dungeon Arcade"
 enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
 
@@ -95,7 +98,7 @@ def health(port, service=None):
     except OSError:
         return False
     try:
-        with http.open(f"http://127.0.0.1:{port}/health", timeout=4 if port == 17778 else 2) as response:
+        with http.open(f"http://127.0.0.1:{port}/health", timeout=4 if port == PROBE_PORT else 2) as response:
             data = json.load(response)
             return bool(data.get("ok")) and (service is None or data.get("service") == service)
     except (OSError, ValueError):
@@ -103,11 +106,11 @@ def health(port, service=None):
 
 
 def start_services(*, ensure_probe: bool = True):
-    if not ctypes.windll.shell32.IsUserAnAdmin():
+    if not DEV_MODE and not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("Для запуска службы VPN нужны права администратора.")
-    if ensure_probe and not health(17778, "ga4ivpn-probe"):
-        _wait_service(*_spawn_service("probe_service"), "probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
-    daemon_up = health(17777, "ga4ivpn-daemon")
+    if ensure_probe and not health(PROBE_PORT, "ga4ivpn-probe"):
+        _wait_service(*_spawn_service("probe_service"), "probe_service", lambda pid: health(PROBE_PORT, "ga4ivpn-probe"))
+    daemon_up = health(DAEMON_PORT, "ga4ivpn-daemon")
     if daemon_up:
         boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
         if not boot.get("ok"):
@@ -115,15 +118,15 @@ def start_services(*, ensure_probe: bool = True):
             if err == "unauthorized":
                 raise RuntimeError("Демон занят другой копией Ga4iVPN. Закройте её через трей («Выход») и повторите запуск.")
             raise RuntimeError(f"Запущенная служба VPN вернула ошибку ({err or 'нет ответа'}). Завершите её и повторите запуск.")
-        if boot.get("is_admin") is False and (boot.get("status") or {}).get("connected") is False:
+        if not DEV_MODE and boot.get("is_admin") is False and (boot.get("status") or {}).get("connected") is False:
             if api_request(DAEMON_URL, "POST", "/api/shutdown", timeout=3).get("ok"):
                 for _ in range(40):
                     time.sleep(.1)
-                    if not health(17777, "ga4ivpn-daemon"):
+                    if not health(DAEMON_PORT, "ga4ivpn-daemon"):
                         daemon_up = False
                         break
     if not daemon_up:
-        _wait_service(*_spawn_service("daemon"), "daemon", lambda pid: health(17777, "ga4ivpn-daemon"))
+        _wait_service(*_spawn_service("daemon"), "daemon", lambda pid: health(DAEMON_PORT, "ga4ivpn-daemon"))
         daemon_up = True
 
     if not daemon_up:
@@ -132,7 +135,7 @@ def start_services(*, ensure_probe: bool = True):
 
 def request_services(*, wait_for_autostart_daemon: bool = False):
     # Probe microservice never creates TUN; boot it concurrently with daemon startup.
-    probe_up = health(17778, "ga4ivpn-probe")
+    probe_up = health(PROBE_PORT, "ga4ivpn-probe")
     started_probe = _spawn_service("probe_service") if not probe_up else None
 
     def cleanup_probe():
@@ -145,9 +148,9 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
 
     def finish_probe():
         if started_probe:
-            _wait_service(*started_probe, "probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
+            _wait_service(*started_probe, "probe_service", lambda pid: health(PROBE_PORT, "ga4ivpn-probe"))
 
-    if ctypes.windll.shell32.IsUserAnAdmin():
+    if DEV_MODE or ctypes.windll.shell32.IsUserAnAdmin():
         try:
             start_services(ensure_probe=False)
             finish_probe()
@@ -155,12 +158,12 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
             cleanup_probe()
             raise
         return True
-    daemon_up = health(17777, "ga4ivpn-daemon")
+    daemon_up = health(DAEMON_PORT, "ga4ivpn-daemon")
     # When started via Windows autostart (--minimized), give the ONLOGON elevated task a few seconds
     # to bring up daemon.py so the user gets zero UAC prompts on login.
     if wait_for_autostart_daemon and not daemon_up:
         for _ in range(30):
-            daemon_up = health(17777, "ga4ivpn-daemon")
+            daemon_up = health(DAEMON_PORT, "ga4ivpn-daemon")
             if daemon_up:
                 break
             time.sleep(0.2)
@@ -214,7 +217,7 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
     return True
 
 
-SKATHI_EXE = ROOT / "skathi" / "dist" / "release" / "Ga4iVPN.exe"
+SKATHI_EXE = ROOT / "skathi/dist" / ("dev/Ga4iVPN-Dev.exe" if DEV_MODE else "release/Ga4iVPN.exe")
 
 
 def gui_environment(data: Path, *, minimized: bool = False):
@@ -222,6 +225,7 @@ def gui_environment(data: Path, *, minimized: bool = False):
     if not token:
         raise RuntimeError("Пустой токен API")
     env = dict(os.environ, GA4I_TOKEN=token)
+    env["GA4I_DEV"] = "1" if DEV_MODE else "0"
     if minimized:
         env["GA4I_MINIMIZED"] = "1"
     return env
@@ -291,6 +295,8 @@ if __name__ == "__main__":
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             start_services(ensure_probe="--no-probe" not in sys.argv[1:])
         else:
+            if DEV_MODE and not SKATHI_EXE.is_file():
+                raise RuntimeError("Соберите DEV-клиент командой bun run build:dev в skathi")
             from core.store import verify_binaries
             verify_binaries()
             DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -298,7 +304,7 @@ if __name__ == "__main__":
                 raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
             get_or_create_token()
             minimized = "--minimized" in sys.argv[1:]
-            if post_update and (find_gui() or health(17777)):
+            if post_update and (find_gui() or health(DAEMON_PORT)):
                 raise RuntimeError("Обнаружена работающая копия Ga4iVPN")
             if request_services(wait_for_autostart_daemon=minimized):
                 own_services = post_update
@@ -310,7 +316,7 @@ if __name__ == "__main__":
                         boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
                         if (not gui or gui.poll() is not None or not find_gui(gui.pid, visible=True)
                                 or not boot.get("ok") or boot.get("version") != expected
-                                or not health(17778, "ga4ivpn-probe")):
+                                or not health(PROBE_PORT, "ga4ivpn-probe")):
                             raise RuntimeError("Проверка окна или служб после обновления не пройдена")
                     logging.info("Update health check passed: %s", expected)
             elif post_update:
@@ -324,7 +330,7 @@ if __name__ == "__main__":
                 gui.terminate()
                 gui.wait(timeout=5)
             for _ in range(40):
-                if not health(17777) and not health(17778):
+                if not health(DAEMON_PORT) and not health(PROBE_PORT):
                     break
                 time.sleep(.2)
         elif "--quiet-errors" not in sys.argv:

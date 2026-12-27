@@ -18,12 +18,13 @@ from .platform import (
     CREATE_NEW_PROCESS_GROUP,
     CREATION_NO_WINDOW,
     assign_pid_to_job,
+    has_public_ipv6,
     is_admin,
     query_unbiased_time_sec,
     stop_orphan,
     stop_process_cleanly,
 )
-from .store import DATA_DIR, LOGS_DIR, RUNTIME_DIR, Store, rotate_log
+from .store import DEV_MODE, DATA_DIR, LOGS_DIR, RUNTIME_DIR, Store, rotate_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CORE_PID_FILE = DATA_DIR / "core.pid"
@@ -174,6 +175,7 @@ class Supervisor:
             split_mode = self._active_split_mode if running else (rr.get("split_mode") or "full_tunnel")
             return {
                 "connected": running,
+                "dev_mode": DEV_MODE,
                 "geo_status": geo_rules.status(
                     (self._geo_sources if running else []) + self._geo_missing,
                     self._geo_route if running else {},
@@ -243,6 +245,9 @@ class Supervisor:
             return False
 
     def start(self, node_id: str | None = None, *, tun_mode: bool = True, force_cold: bool = False) -> dict[str, Any]:
+        # Covers UI, hot-switch fallback, profile reload and watchdog restarts.
+        if DEV_MODE:
+            tun_mode = False
         with self.lock:
             nodes = self.store.get_nodes()
             if not nodes:
@@ -351,6 +356,8 @@ class Supervisor:
                 phys = detect_physical_interface(force=True)
             except TypeError:
                 phys = detect_physical_interface()
+            if DEV_MODE:
+                phys = {}  # Follow Windows routing, including an existing VPN.
             env = os.environ.copy()
 
             # Snapshot current session BEFORE overwriting active_*.json so rollback restores the working config.
@@ -400,6 +407,7 @@ class Supervisor:
             endpoint = None
             previous_endpoint = self._guard_endpoint
             sources = []
+            direct_ipv6 = True if (DEV_MODE or not tun_mode or not split.get("enabled", True)) else has_public_ipv6()
             if engine == "sing-box":
                 try:
                     cfg, tag_map = build_singbox_config(
@@ -412,6 +420,7 @@ class Supervisor:
                         routing_profile=routing_profile,
                         relay_node=relay_node,
                         split_mode=split_mode,
+                        direct_ipv6=direct_ipv6,
                     )
                     if protected:
                         endpoint = wfp.pin_server(cfg, engine, relay_id, self._pinned)
@@ -445,6 +454,7 @@ class Supervisor:
                         routing_profile=routing_profile,
                         relay_node=relay_node,
                         split_mode=split_mode,
+                        direct_ipv6=direct_ipv6,
                     )
                     if protected:
                         endpoint = wfp.pin_server(cfg, engine, relay_id, self._pinned)

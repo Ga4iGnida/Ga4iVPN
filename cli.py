@@ -18,10 +18,15 @@ import sys
 import requests
 from pathlib import Path
 
+import os
+
+if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
+    os.environ.setdefault("GA4I_DEV", "1")
+
+from core.rpc import DAEMON_URL
 from core.store import DATA_DIR
 
 TOKEN_FILE = DATA_DIR / "api_token.txt"
-DAEMON_URL = "http://127.0.0.1:17777"
 
 
 def call(method: str, path: str, body: dict | None = None, timeout: float = 90.0) -> dict:

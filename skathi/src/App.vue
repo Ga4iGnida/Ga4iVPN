@@ -6,7 +6,6 @@ import Arcade from "./arcade/Arcade.vue";
 import { mount } from "./arcade/controller.js";
 import { disposeVoice, playVoice, setVoiceVolume } from "./voice";
 
-const DAEMON_URL = "http://127.0.0.1:17777";
 const kernel = dlopen("kernel", {
   GetEnvironmentVariableW: { args: ["wstring", "buffer", "u32"], returns: "u32" },
   SetEnvironmentVariableW: { args: ["wstring", "wstring"], returns: "bool" },
@@ -21,6 +20,10 @@ function takeEnv(name: string): string {
 
 const token = takeEnv("GA4I_TOKEN");
 const startMinimized = takeEnv("GA4I_MINIMIZED") === "1";
+const devMode = takeEnv("GA4I_DEV") === "1";
+const APP_NAME = devMode ? "Ga4iVPN DEV" : "Ga4iVPN";
+const DAEMON_URL = devMode ? "http://127.0.0.1:18777" : "http://127.0.0.1:17777";
+const PROBE_URL = devMode ? "http://127.0.0.1:18778" : "http://127.0.0.1:17778";
 let trayIcons: { on?: string; off?: string; down?: string } = {};
 let lastTrayKey = "";
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -101,7 +104,7 @@ function hideToTray(notify = true): void {
     const message = lastConnected
       ? "Окно свёрнуто в трей — VPN продолжает работать. Полный выход: ПКМ по иконке в трее."
       : "Окно свёрнуто в трей. Полный выход: ПКМ по иконке в трее.";
-    void daemonCall("POST", "/api/notify", { title: "Ga4iVPN", message }, 3000);
+    void daemonCall("POST", "/api/notify", { title: APP_NAME, message }, 3000);
   }
 }
 
@@ -111,7 +114,7 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
   if (key === lastTrayKey) return;
   lastTrayKey = key;
   const icon = !up ? trayIcons.down : conn ? trayIcons.on : trayIcons.off;
-  const rawTip = `Ga4iVPN — ${conn ? "ON: " + nodeName : up ? "OFF" : "Ядро OFF"}`;
+  const rawTip = `${APP_NAME} — ${conn ? "ON: " + nodeName : up ? "OFF" : "Ядро OFF"}`;
   appTray.set({
     ...(icon ? { icon } : {}),
     tooltip: rawTip.length > 127 ? rawTip.slice(0, 126) + "…" : rawTip,
@@ -137,7 +140,7 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
                 console.error("shutdown failed:", res.error);
                 // Fallback: ensure probe_service isn't left orphaned if daemon is unreachable.
                 try {
-                  await fetch("http://127.0.0.1:17778/shutdown", {
+                  await fetch(`${PROBE_URL}/shutdown`, {
                     method: "POST",
                     headers: { Authorization: `Bearer ${token}` },
                   });

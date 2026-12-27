@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import json
+import os
 import platform
 import re
 import signal
@@ -22,6 +23,9 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
+    os.environ.setdefault("GA4I_DEV", "1")
 
 from core.migrate import detect_clients, extract_from_client, extract_from_text, merge_split_tun
 from core.parsers import fetch_subscription, parse_text_or_config
@@ -40,7 +44,7 @@ from core.rpc import (
     sanitize_node,
     send_json,
 )
-from core.store import DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
+from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
@@ -435,7 +439,7 @@ def _autostart_service_command() -> str:
 def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False) -> dict[str, Any]:
     # Strict microservice boundary: never execute probes inside the elevated daemon.
     if not is_service_up(PROBE_URL, timeout=1.0):
-        return {"ok": False, "results": {}, "via": "probe_service", "error": "Служба замеров недоступна (127.0.0.1:17778)"}
+        return {"ok": False, "results": {}, "via": "probe_service", "error": f"Служба замеров недоступна ({PROBE_URL})"}
     settings = STORE.get_settings()
     profile = settings.get("routing_profile") or "ru_direct"
     relay_id = (settings.get("ru_relay") or {}).get("relay_node_id") if profile == "ru_relay" else None
@@ -605,7 +609,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "split_tun": STORE.get_split_tun(),
                     "country_presets": COUNTRY_PRESETS,
                     "settings": _public_settings(),
-                    "autostart": get_autostart(),
+                    "autostart": False if DEV_MODE else get_autostart(),
                     "is_admin": is_admin(),
                     "logs": SUP.get_log_tail(80),
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
@@ -654,6 +658,9 @@ class DaemonHandler(BaseHTTPRequestHandler):
             body = read_json_body(self)
         except ValueError as exc:
             return send_json(self, 400, {"ok": False, "error": str(exc)})
+
+        if DEV_MODE and path in {"/api/autostart", "/api/update/download", "/api/update/apply"}:
+            return send_json(self, 403, {"ok": False, "error": "DEV: доступно только в Portable"})
 
         if path == "/api/prefs":
             try:
