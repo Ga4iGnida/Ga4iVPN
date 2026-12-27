@@ -297,9 +297,9 @@ def summarize_services(results: list[dict[str, Any]]) -> tuple[int | None, str]:
         return None, "Все сервисы мертвы ♂"
     if not failed:
         label = f"Все {len(results)} живы" if results else "Нет проверенных сервисов"
-        return avg, f"Пинг {avg} мс · {label}"
+        return avg, f"Ответ сервисов {avg} мс · {label}"
     dead_txt = ", ".join(f"{r['name']} не работает ({r['reason']})" for r in failed)
-    return avg, f"Пинг {avg} мс · {dead_txt}"
+    return avg, f"Ответ сервисов {avg} мс · {dead_txt}"
 
 
 def _build_temp_sb_probe(
@@ -401,6 +401,7 @@ def _probe_on_http_port(
 
     if full_services and t204["ok"]:
         avg, summary = summarize_services(svcs)
+        summary = f"HTTP 204: {t204['ms']} мс · {summary}"
     else:
         avg = t204["ms"]
         summary = f"HTTP 204: {avg} мс" if t204["ok"] else f"DEAD ({t204['reason']})"
@@ -425,6 +426,7 @@ def _probe_on_http_port(
         "perf_reason": perf.get("perf_reason"),
         "perf_score": score,
         "avg_ms": avg,
+        "service_avg_ms": avg if svcs else None,
         "services": svcs,
         "summary": summary,
     }

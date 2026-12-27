@@ -96,7 +96,7 @@ class Supervisor:
         self._watchdog_thread: threading.Thread | None = None
         self._consecutive_fails = 0
         self._last_switch_ts = float("-inf")
-        self._last_deep_ts = time.monotonic()
+        self._last_deep_ts = self._last_compare_ts = time.monotonic()
         self._proxy_err_ts: deque[float] = deque(maxlen=16)
         self._deep_check_due = False
         self._deep_trigger_ts = float("-inf")
@@ -413,7 +413,7 @@ class Supervisor:
                     if relay_id:
                         self._exit_status = "checking"
                     self._cancel_scan()
-                    self._last_switch_ts = self._last_deep_ts = time.monotonic()
+                    self._last_switch_ts = self._last_deep_ts = self._last_compare_ts = time.monotonic()
                     self.last_status_msg = (
                         f"RU RELAY · {relay_node['name']} → {node['name']}"
                         if routing_profile == "ru_relay" and relay_node
@@ -668,7 +668,7 @@ class Supervisor:
             self._last_phys_sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
             self._connected_since_mono = time.monotonic()
             self._connected_since_wall = int(time.time())
-            self._last_switch_ts = self._last_deep_ts = time.monotonic()
+            self._last_switch_ts = self._last_deep_ts = self._last_compare_ts = time.monotonic()
             self.last_status_msg = (
                 f"RU RELAY · {relay_node['name']} → {node['name']}"
                 if routing_profile == "ru_relay" and relay_node
@@ -1043,14 +1043,18 @@ class Supervisor:
         if mode not in ("fastest", "services", "rotate", "manual"):
             return {"ok": False, "error": "Неверный режим балансера"}
         patch: dict[str, Any] = {"mode": mode}
-        if mode == "manual":
-            patch["enabled"] = False
-            trigger = False
-        elif enabled is not None:
-            patch["enabled"] = bool(enabled)
         with self.lock:
+            auto = self.store.get_settings()["auto_switch"]
+            if mode == "manual":
+                patch["enabled"] = False
+                trigger = False
+            elif enabled is None:
+                patch["enabled"] = not auto.get("user_paused", False)
+            else:
+                patch.update(enabled=bool(enabled), user_paused=not enabled)
             self.save_settings({"auto_switch": patch})
-            self._set_balancer_action("Ручной выбор" if mode == "manual" else f"Режим: {mode}", record=True)
+            label = {"fastest": "Минимальный пинг", "services": "Сервисы", "rotate": "Ротация", "manual": "Ручной выбор"}[mode]
+            self._set_balancer_action(label + (" · авто вкл" if patch["enabled"] else " · авто выкл"), record=True)
             if trigger:
                 self.trigger_balancer(connect_if_idle=True)
             self._emit_status()
@@ -1244,7 +1248,8 @@ class Supervisor:
                     self._recovery_tick()
                 except Exception as exc:
                     self._log(f"Recovery error: {exc}")
-                if not auto.get("enabled") or (not deep_due and time.monotonic() - self._last_balance_mono < interval):
+                due = deep_due or self._comparison_due(auto) or time.monotonic() - self._last_balance_mono >= interval
+                if not auto.get("enabled") or not due:
                     continue
             self._last_balance_mono = time.monotonic()
             try:
@@ -1256,6 +1261,15 @@ class Supervisor:
                         self._balancer_last_action = "Ошибка цикла"
                         self._log(f"Balancer error: {exc}")
                         self._emit_status()
+
+    @staticmethod
+    def _compare_interval(auto: dict[str, Any]) -> int:
+        value = auto.get("compare_interval_sec")
+        return value if isinstance(value, int) and 60 <= value <= 3600 else 300
+
+    def _comparison_due(self, auto: dict[str, Any]) -> bool:
+        return bool(self.active_node_id and auto.get("mode") == "fastest"
+                    and time.monotonic() - self._last_compare_ts >= self._compare_interval(auto))
 
     def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         with self.lock:
@@ -1288,15 +1302,21 @@ class Supervisor:
                     scan = [n for n in scan if self._can_pin_offline(n)]
             if not scan:
                 self._balancer_state = "idle"
-                self._balancer_last_action = "Нет серверов"
+                self._set_balancer_action("Нет доступных серверов для проверки", record=True)
                 self._emit_status()
                 return
             self._balancer_state = "checking"
-            deep = self._deep_check_due or self._consecutive_fails > 0 or time.monotonic() - self._last_deep_ts >= 120
+            compare = self._comparison_due(auto)
+            deep = self._deep_check_due or self._consecutive_fails > 0 or (
+                mode != "fastest" and time.monotonic() - self._last_deep_ts >= 300)
+            if compare:
+                self._last_compare_ts = time.monotonic()
             self._deep_check_due = False
             self._emit_status()
 
         # Never hold the supervisor lock during network I/O.
+        current = None
+        cause = "по запросу"
         if nid and not force:
             # Recheck a failed deep sample on the next tick to respect fail_threshold.
             current_map = self._run_probe([nid], full_services=deep, perf_check=deep and perf)
@@ -1304,7 +1324,7 @@ class Supervisor:
                 with self.lock:
                     if generation == self._generation:
                         self._balancer_state = "degraded"
-                        self._balancer_last_action = "Служба замеров недоступна"
+                        self._set_balancer_action("Служба замеров недоступна", record=True)
                         self._emit_status()
                 return
             current = current_map.get(nid, {})
@@ -1313,7 +1333,6 @@ class Supervisor:
             with self.lock:
                 if generation != self._generation:
                     return
-                self._balancer_last_run = int(time.time())
                 if deep:
                     self._last_deep_ts = time.monotonic()
                 ready = time.monotonic() - self._last_switch_ts >= int(auto.get("cooldown_sec", 150))
@@ -1321,21 +1340,38 @@ class Supervisor:
                 if bad:
                     due = self._consecutive_fails >= int(auto.get("fail_threshold", 2))
                 else:
-                    due = mode == "rotate"
+                    due = mode == "rotate" or compare
+                cause = reason if bad else "ротация" if mode == "rotate" else "плановый поиск"
                 if not ready or not due:
+                    self._balancer_last_run = int(time.time())
                     self._balancer_state = "degraded" if bad else "ok"
-                    self._balancer_last_action = f"Сбой ({reason})" if bad else self._metric(current)
+                    text = self._metric(current)
+                    if bad:
+                        text = f"Сбой {self._consecutive_fails}/{auto.get('fail_threshold', 2)} · {reason}"
+                    if due and not ready:
+                        wait = int(auto.get("cooldown_sec", 150)) - int(time.monotonic() - self._last_switch_ts)
+                        text += f" · пауза ещё {wait} с"
+                        if compare:
+                            self._last_compare_ts += wait - self._compare_interval(auto)
+                    self._set_balancer_action(text, record=bad or due)
                     self._emit_status()
                     return
 
         # Shortlist on cheap HTTP 204 samples. Measure additional batches only
         # when earlier candidates all fail the actual service/performance policy.
-        results = self._run_probe([n["id"] for n in scan], full_services=False, perf_check=False)
+        with self.lock:
+            if generation != self._generation:
+                return
+            self._last_compare_ts = time.monotonic()
+        ids = [n["id"] for n in scan if current is None or n["id"] != nid]
+        results = self._run_probe(ids, full_services=False, perf_check=False) if ids else {}
+        if current is not None and results is not None:
+            results = {**results, nid: current}
         if results is None:
             with self.lock:
                 if generation == self._generation:
                     self._balancer_state = "degraded"
-                    self._balancer_last_action = "Служба замеров недоступна"
+                    self._set_balancer_action("Служба замеров недоступна", record=True)
                     self._emit_status()
             return
         initial_204 = results
@@ -1356,7 +1392,7 @@ class Supervisor:
         if mode == "services" or perf:
             measured = {}
             target_count = 3 if mode == "rotate" else 1
-            min_scan = 6 if (mode == "services" or (mode == "fastest" and perf)) else 0
+            min_scan = 6 if mode == "services" else 0
             for offset in range(0, len(eligible), 3):
                 with self.lock:
                     if generation != self._generation:
@@ -1367,7 +1403,7 @@ class Supervisor:
                     with self.lock:
                         if generation == self._generation:
                             self._balancer_state = "degraded"
-                            self._balancer_last_action = "Служба замеров недоступна"
+                            self._set_balancer_action("Служба замеров недоступна", record=True)
                             self._emit_status()
                     return
                 measured.update(batch_res)
@@ -1375,41 +1411,54 @@ class Supervisor:
                 if (
                     len(measured) >= min_scan
                     and len(good_ids) >= target_count
-                    and (mode == "rotate" or any(key != nid for key in good_ids))
+                    and (mode != "services" or any(key != nid for key in good_ids))
                 ):
                     break
             results = measured
         best = self._pick_candidate(scan, results, pick_auto, nid)
         # Hysteresis: in fastest mode, don't flap from a healthy active node for tiny ping gains.
         cur_p = (results.get(nid) or initial_204.get(nid)) if nid else None
-        if best and nid and best["id"] != nid and mode == "fastest" and cur_p:
+        current_node = next((n for n in scan if n["id"] == nid), None)
+        decision = f"{mode} · {cause} · серверов {len(scan)}"
+        if current_node:
+            decision += f" · текущий {self._node_label(current_node, scan)} ({self._metric(cur_p or {})})"
+        if best and best["id"] != nid:
             best_p = results[best["id"]]
-            if not self._is_degraded(cur_p, pick_auto)[0]:
-                cur_ms = cur_p.get("http204_ms")
-                best_ms = best_p.get("http204_ms")
-                if isinstance(cur_ms, int) and isinstance(best_ms, int):
-                    if not (best_ms < cur_ms * 0.85 and (cur_ms - best_ms) >= 20):
-                        best = next((n for n in scan if n["id"] == nid), best)
+            decision += f" · кандидат {self._node_label(best, scan)} ({self._metric(best_p)})"
+            if mode == "fastest" and current_node and cur_p and not self._is_degraded(cur_p, pick_auto)[0]:
+                cur_ms = cur_p["http204_ms"]
+                gain = cur_ms - best_p["http204_ms"]
+                decision += f" · выигрыш {gain} мс ({100 * gain / max(cur_ms, 1):.1f}%)"
+                if gain * 100 <= cur_ms * 15 or gain < 20:
+                    decision += " · нужно >15% и ≥20 мс"
+                    best = current_node
+        elif best:
+            alt = self._pick_candidate([n for n in scan if n["id"] != nid], results, pick_auto, None)
+            if alt:
+                decision += f" · альтернатива {self._node_label(alt, scan)} ({self._metric(results[alt['id']])})"
+            else:
+                decision += " · нет подходящей альтернативы"
         with self.lock:
             if generation != self._generation:
                 return
             self._balancer_last_run = int(time.time())
             if not best:
                 self._balancer_state = "degraded"
-                self._balancer_last_action = "Нет серверов, прошедших проверку"
+                self._set_balancer_action(decision + " · нет подходящих серверов", record=True)
             elif nid == best["id"] and self.is_running():
                 self._consecutive_fails = 0
                 self._balancer_state = "ok"
-                self._balancer_last_action = f"Лучший: {self._metric(results.get(nid) or cur_p or {})}"
+                self._set_balancer_action(decision + " · остаёмся", record=True)
             elif self.is_running() or connect_if_idle:
                 self._balancer_state = "switching"
                 metric = self._metric(results[best["id"]])
                 best_label = self._node_label(best, scan)
-                self._log(f"Balancer switching ({mode}) -> {best_label} ({metric})")
+                self._set_balancer_action(decision, record=True)
                 res = self.start(best["id"])
                 self._balancer_state = "ok" if res.get("ok") else "degraded"
+                action = "Горячее переключение" if res.get("hot") else "Подключение"
                 self._set_balancer_action(
-                    f"→ {best_label} ({metric})" if res.get("ok") else f"Ошибка: {res.get('error', '')[:40]}",
+                    f"{action} → {best_label} ({metric})" if res.get("ok") else f"Ошибка: {res.get('error', '')[:40]}",
                     record=True,
                 )
             else:
@@ -1434,7 +1483,8 @@ class Supervisor:
     @staticmethod
     def _metric(p: dict[str, Any]) -> str:
         spd = p.get("speed_mbps")
-        return f"{p.get('http204_ms')} мс" + (f" · {spd} Mbps" if isinstance(spd, (int, float)) else "")
+        latency = f"{p['http204_ms']} мс" if isinstance(p.get("http204_ms"), int) else "нет ответа"
+        return latency + (f" · {spd} Mbps" if isinstance(spd, (int, float)) else "")
 
     @staticmethod
     def _node_label(node: dict[str, Any], nodes: list[dict[str, Any]]) -> str:
@@ -1448,3 +1498,4 @@ class Supervisor:
         self._balancer_last_action = text
         if record and text:
             self._balancer_history.append({"ts": int(time.time()), "text": text})
+            self._log("Balancer · " + text)

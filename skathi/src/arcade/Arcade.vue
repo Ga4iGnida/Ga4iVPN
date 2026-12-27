@@ -270,13 +270,18 @@
         </div>
         <div class="card">
           <div class="row space-between">
-            <h2>Фоновый балансер (Health + Performance)</h2>
+            <h2>Фоновый балансер</h2>
             <label class="switch">
               <input type="checkbox" id="asEnabled" />
               <span>Включено</span>
             </label>
           </div>
+          <div class="hint" id="balancerMetrics"></div>
           <div class="grid-2">
+            <label class="field-block">
+              <span class="field-label">Поиск быстрого сервера · Билли (сек)</span>
+              <input type="number" id="asCompareInterval" class="input" min="60" max="3600" />
+            </label>
             <label class="field-block">
               <span class="field-label">Интервал проверки (сек):</span>
               <input type="number" id="asInterval" class="input" min="15" max="600" />
@@ -715,5 +720,5 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .node-badge.bad{background:#5c2626;color:#fca5a5}
 .selected .node-badge{background:#0003;color:inherit}
 .bal-history{display:flex;flex-direction:column;gap:2px;max-height:130px;overflow:auto;font:11.5px Consolas,monospace;color:var(--muted)}
-.bal-hist-row{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bal-hist-row{white-space:normal;overflow-wrap:anywhere;flex-shrink:0;line-height:1.45}
 </style>

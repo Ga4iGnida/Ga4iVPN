@@ -71,6 +71,125 @@ class BalancerTests(unittest.TestCase):
     def tick(self):
         self.sup._balance_once(self.sup._generation, False, False)
 
+    def test_compare_healthy_nodes_only_on_deadline(self):
+        self.online()
+        self.auto.update(compare_interval_sec=300)
+        self.sup._last_compare_ts = self.sup._last_deep_ts = 0
+        self.sup.start = Mock(return_value={"ok": True, "hot": True})
+        self.sup._run_probe = Mock(side_effect=[
+            {"a": probe(380)}, {"a": probe(380)},
+            {"b": probe(90), "c": probe(109), "d": probe(180)},
+            {"b": probe(90), "c": probe(109), "d": probe(180)},
+        ])
+        with patch("core.supervisor.time.monotonic", return_value=299) as clock:
+            self.tick()
+            self.sup.start.assert_not_called()
+            clock.return_value = 300
+            self.tick()
+        light = call(["a"], full_services=False, perf_check=False)
+        self.assertEqual(self.sup._run_probe.call_args_list, [
+            light, light, call(list("bcd"), full_services=False, perf_check=False),
+            call(list("bcd"), full_services=False, perf_check=True)])
+        self.sup.start.assert_called_once_with("b")
+        recent = " ".join(entry["text"] for entry in self.sup._balancer_history)
+        for word in ("380", "90", "290", "76.3%", "Горячее"):
+            self.assertIn(word, recent)
+
+    def test_mark_pauses_and_fighters_respect_explicit_disable(self):
+        self.sup._ensure_watchdog = Mock()
+        from core.store import _validate_settings_patch, default_settings
+        settings = default_settings()
+        self.sup.store.get_settings.side_effect = lambda: settings
+        def persist(delta):
+            settings.update(_validate_settings_patch(settings, delta))
+        self.sup.store.save_settings.side_effect = persist
+        for mode in ("fastest", "services", "rotate"):
+            self.assertFalse(self.sup.set_balancer_mode("manual")["settings"]["enabled"])
+            self.assertTrue(self.sup.set_balancer_mode(mode)["settings"]["enabled"])
+        self.sup.save_settings({"auto_switch": {"enabled": False}})
+        for mode in ("manual", "fastest", "services", "rotate"):
+            self.assertFalse(self.sup.set_balancer_mode(mode)["settings"]["enabled"])
+        self.sup.save_settings({"auto_switch": {"enabled": True}})
+        self.assertTrue(self.sup.set_balancer_mode("fastest")["settings"]["enabled"])
+        self.assertFalse(self.sup._balancer_force)
+        self.assertFalse(self.sup._balancer_connect_if_idle)
+
+    def test_quick_probe_does_not_rank_by_cached_speed(self):
+        with patch("core.rpc.get_or_create_token", return_value="test"), \
+             patch("core.store.Store", return_value=self.sup.store), \
+             patch("core.supervisor.Supervisor", return_value=self.sup):
+            daemon = runpy.run_path(str(Path(__file__).resolve().parents[1] / "daemon.py"))
+        self.sup.last_probe_map["a"] = probe(120, perf_ok=True, speed_mbps=.1,
+                                            services=[{"ok": True, "ms": 462}], service_avg_ms=462)
+        response = dict(ok=True, results={"a": probe(100)})
+        with patch.dict(daemon["run_probe_via_service"].__globals__, {
+                "api_request": Mock(return_value=response), "is_service_up": Mock(return_value=True)}):
+            current = self.sup._run_probe(["a"], full_services=False, perf_check=False)["a"]
+        self.assertNotIn("speed_mbps", current)
+        self.assertFalse(self.sup._is_degraded(current, self.auto)[0])
+        self.assertEqual(self.sup.last_probe_map["a"]["speed_mbps"], .1)
+        self.assertEqual(self.sup.last_probe_map["a"]["service_avg_ms"], 462)
+
+    def test_compare_interval_validation(self):
+        from core.store import _validate_settings_patch, default_settings
+        self.assertEqual(default_settings()["auto_switch"]["compare_interval_sec"], 300)
+        for value in (59, 3601, True):
+            with self.assertRaises(ValueError):
+                _validate_settings_patch(default_settings(), {"auto_switch": {"compare_interval_sec": value}})
+
+    def test_hysteresis_thresholds_and_no_repeat(self):
+        self.online()
+        self.auto.update(compare_interval_sec=60, perf_check=False)
+        for cur, other, switch in [(200, 170, False), (100, 81, False), (100, 80, True), (100, 106, False)]:
+            with self.subTest(cur=cur, other=other):
+                self.sup._last_compare_ts = 0
+                self.sup.start = Mock(return_value={"ok": True})
+                self.sup._run_probe = Mock(side_effect=[
+                    {"a": probe(cur)}, {"b": probe(other)}, {"a": probe(cur)}])
+                with patch("core.supervisor.time.monotonic", return_value=60):
+                    self.tick()
+                    self.tick()
+                self.assertEqual(self.sup.start.called, switch)
+                self.assertEqual(self.sup._run_probe.call_count, 3)
+                if not switch:
+                    self.assertIn("остаёмся", self.sup._balancer_history[-1]["text"])
+
+    def test_fastest_comparison_respects_cooldown(self):
+        self.online()
+        self.auto.update(compare_interval_sec=60, cooldown_sec=150, perf_check=False)
+        self.sup._last_compare_ts = self.sup._last_switch_ts = 0
+        self.sup.start = Mock(return_value={"ok": True})
+        self.sup._run_probe = Mock(side_effect=[{"a": probe(300)}, {"a": probe(300)}, {"b": probe(90)}])
+        with patch("core.supervisor.time.monotonic", return_value=60) as clock:
+            self.tick()
+            self.sup.start.assert_not_called()
+            self.assertIn("90 с", self.sup._balancer_last_action)
+            clock.return_value = 150
+            self.tick()
+            self.sup.start.assert_called_once_with("b")
+
+    def test_degradation_searches_before_timer(self):
+        self.online()
+        self.auto.update(perf_check=False, fail_threshold=2, compare_interval_sec=3600)
+        self.sup._last_compare_ts = 0
+        self.sup.start = Mock(return_value={"ok": True})
+        self.sup._run_probe = Mock(side_effect=[{"a": probe(480)}, {"a": probe(490)}, {"b": probe(90)}])
+        with patch("core.supervisor.time.monotonic", return_value=45):
+            self.tick()
+            self.sup.start.assert_not_called()
+            self.tick()
+        self.sup.start.assert_called_once_with("b")
+
+    def test_ping_and_service_average_are_separate(self):
+        checks = [dict(ms=x, ok=True) for x in (716, 454, 233, 314, 594)]
+        with patch.object(netprobe, "_http_204_test", return_value=dict(ok=True, ms=100, jitter_ms=1, reason="OK")), \
+             patch.object(netprobe, "_check_single_service", side_effect=checks):
+            result = netprobe._probe_on_http_port(1, [{}] * 5, 5, True)
+        self.assertEqual(result["http204_ms"], 100)
+        self.assertEqual(result["service_avg_ms"], 462)
+        self.assertIn("HTTP 204: 100", result["summary"])
+        self.assertNotIn("Пинг 462", result["summary"])
+
     def test_rotation_waits_for_cooldown(self):
         self.online()
         self.auto["mode"] = "rotate"

@@ -137,15 +137,20 @@ The policy does not cover boot, manual disconnect, app exit or a crash of the co
 
 ## Choose your fighter
 
-<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. Click **ϟ** to start a scan and enable background balancing. In **Настройки** you can unlink the fighter from the selection mode.
+<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. With fighter linking on, Mark pauses automation and Billy, Van or Ricardo restore it. To keep it off across fighter changes, clear **Настройки → Фоновый балансер → Включено** in an automatic mode and save. Changing fighters alone never connects the VPN.
+
+With automation enabled, **Подключить** runs server selection. Selecting an individual server connects to it directly. The default health check interval is 45 seconds. Billy compares eligible nodes every 300 seconds, adjustable from 60 to 3600 seconds. Lightweight HTTP 204 checks shortlist candidates before optional speed tests. Confirmed failures can trigger an earlier scan subject to the switching cooldown.
+
+Settings show recent decisions and separate warm HTTP 204 latency, jitter, speed and average response time across reachable services. The last detailed results remain visible between lightweight checks.
 
 | Fighter | Mode | How it works |
 | --- | --- | --- |
 | **Billy** | Самый быстрый · Fastest | Compares HTTP 204 latency. A healthy connection only switches for an improvement of more than 15% and at least 20 ms. |
 | **Van** | По сервисам · Services | Requires every selected service to work, then compares connection quality. An empty selection means all five services. |
 | **Ricardo** | По кругу · Rotate | Cycles through up to three top candidates in list order, respecting the configured cooldown. |
+| **Mark** | Вручную · Manual | Pauses background selection. Pick a server from the list. |
 
-The default interval for active server checks is 45 seconds. Extended checks run on connection, after a failure or roughly every five minutes. They test service availability and, when Performance Check is enabled, download 256 KB to measure throughput and time to first byte. The percentage beside the latency shows the share of successful probes over 24 hours.
+Each optional speed test downloads 256 KB. The percentage beside the latency shows the share of successful probes over 24 hours.
 
 <details>
 <summary><strong>Compact mode without portraits or voice clips</strong></summary>

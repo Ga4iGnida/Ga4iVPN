@@ -152,3 +152,52 @@ test("toggle presets without rewriting manual inputs", () => {
     assert.equal(vm.runInContext("presetDraft.has('steam')", context), selected);
   }
 });
+
+test("queued fighter changes restore the last mode without connecting", async () => {
+  const box = {};
+  const {context, calls} = setup(() => {
+    const mode = calls.at(-1)[1];
+    return {ok:true, settings:{mode, enabled:mode !== "manual"}};
+  });
+  context.document.getElementById = id => id === "asEnabled" ? box : null;
+  const manual = vm.runInContext("fighter = 3; syncBalancerMode()", context);
+  const fastest = vm.runInContext("fighter = 0; syncBalancerMode()", context);
+  await Promise.all([manual, fastest]);
+  assert.deepEqual(calls, [["set_balancer_mode","manual",undefined,false],
+                           ["set_balancer_mode","fastest",undefined,false]]);
+  assert.equal(box.checked, true);
+  assert.equal(box.disabled, false);
+  assert.equal(context.STATE.settings.auto_switch.mode, "fastest");
+});
+
+test("unlinked fighter does not change automation", () => {
+  const {context, calls} = setup(() => ({}));
+  context.document.getElementById = () => ({style:{}});
+  vm.runInContext("linked=false; saveArcade=()=>{}; chooseFighter(3)", context);
+  assert.deepEqual(calls, []);
+});
+
+test("main button routes automatic selection, manual selection and disconnect separately", async () => {
+  const {context, calls} = setup(() => ({ok:true,settings:{mode:"fastest", enabled:true}}));
+  context.changeConnection = id => calls.push(["connect", id]);
+  context.STATE.status = {connected:false, balancer:{enabled:true}};
+  await context.toggleMainConnection();
+  context.STATE.status.connected = true;
+  await context.toggleMainConnection();
+  context.STATE.status = {connected:false, balancer:{enabled:false}};
+  await context.toggleMainConnection();
+  assert.deepEqual(calls, [["set_balancer_mode","fastest",true,true],["connect",undefined],["connect",undefined]]);
+});
+
+test("hero distinguishes 204 latency, jitter and service timings when automation is off", () => {
+  const {context} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  context.STATE.status = {connected:true,node_id:"a",balancer:{mode:"fastest",enabled:false},
+    active_probe:{http204_ms:100, jitter_ms:1, speed_mbps:5.91,
+      services:[716,454,233,314,594].map(ms => ({ok:true,ms}))}};
+  vm.runInContext("renderServicesStrip=()=>{}; renderHero()", context);
+  assert.match(fields.balancerState.textContent, /авто выкл/);
+  assert.match(fields.balancerMetrics.textContent, /100 мс.*1 мс.*5.91.*462 мс.*5\/5/);
+  assert.equal(fields.currentPing.textContent, "100 мс");
+});

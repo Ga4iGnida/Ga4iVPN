@@ -124,6 +124,8 @@ def default_settings() -> dict[str, Any]:
             "min_speed_mbps": 0.5,
             "max_jitter_ms": 250,
             "interval_sec": 45,
+            "compare_interval_sec": 300,
+            "user_paused": False,
             "max_avg_ping_ms": 450,
             "fail_threshold": 2,
             "cooldown_sec": 150,
@@ -365,7 +367,7 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                 raise ValueError("auto_switch должен быть объектом")
             nxt = dict(cur["auto_switch"])
             for ak, av in v.items():
-                if ak in ("enabled", "perf_check", "allow_cross_engine"):
+                if ak in ("enabled", "perf_check", "allow_cross_engine", "user_paused"):
                     if not isinstance(av, bool):
                         raise ValueError(f"auto_switch.{ak} должен быть bool")
                     nxt[ak] = av
@@ -373,6 +375,8 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     if av not in ("fastest", "services", "rotate", "manual"):
                         raise ValueError("Неверный режим балансера")
                     nxt[ak] = av
+                elif ak == "compare_interval_sec":
+                    nxt[ak] = _clamp_int(av, 60, 3600, ak)
                 elif ak == "interval_sec":
                     nxt[ak] = _clamp_int(av, 15, 600, "interval_sec")
                 elif ak == "max_avg_ping_ms":
@@ -391,6 +395,12 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     nxt[ak] = [s for s in av if isinstance(s, str) and s in allowed_service_ids]
                 else:
                     raise ValueError(f"Неизвестный ключ auto_switch.{ak}")
+            if nxt["mode"] == "manual":
+                nxt["enabled"] = False
+            elif "enabled" in v and "user_paused" not in v:
+                nxt["user_paused"] = not nxt["enabled"]
+            if nxt.get("user_paused"):
+                nxt["enabled"] = False
             cur["auto_switch"] = nxt
         elif k == "clash_api_listen":
             cur[k] = _validate_loopback_listen(v, k)

@@ -118,13 +118,44 @@ function applyCompact() {
   if (home) home.textContent = compactMode ? "GA4iVPN" : "♂ GA4iVPN";
   if (compactMode) stopSpeech();
 }
+function showAutomation(auto) {
+  const box = $("asEnabled");
+  if (box) {
+    box.checked = !!auto.enabled;
+    box.disabled = auto.mode === "manual";
+  }
+}
+
+let modeChange = null;
 function syncBalancerMode(trigger = false) {
   if (!STATE.daemonUp) return;
   const mode = activeMode();
-  host.set_balancer_mode(mode, undefined, trigger)
-    .then(res => { if (!res?.ok) toast(res?.error || "Не удалось сменить режим", true); })
-    .catch(() => toast("Нет связи с ядром", true));
+  // Serialize rapid F2 presses so an older request cannot override the last choice.
+  const send = () => host.set_balancer_mode(mode, undefined, trigger);
+  const request = (modeChange ? modeChange.then(send) : send())
+    .then(res => {
+      if (!res?.ok) return toast(res?.error || "Не удалось сменить режим", true);
+      if (res.settings) {
+        STATE.settings.auto_switch = res.settings;
+        selectedMode = mode;
+        showAutomation(res.settings);
+      }
+      if (res.status) STATE.status = res.status;
+    })
+    .catch(() => toast("Нет связи с ядром", true))
+    .finally(() => { if (modeChange === request) modeChange = null; });
+  modeChange = request;
+  return request;
 }
+
+async function toggleMainConnection() {
+  if (!STATE.nodes.length && !STATE.status?.connected) return switchPanel("import");
+  if (modeChange) await modeChange;
+  const auto = STATE.status?.balancer || STATE.settings?.auto_switch;
+  if (!STATE.status?.connected && auto?.enabled && activeMode() !== "manual") return connectByProfile();
+  return changeConnection();
+}
+
 function stopSpeech() {
   clearTimeout(talkTimer);
   $("dialogue").classList.remove("speaking");
@@ -197,7 +228,7 @@ function chooseFighter(next, announce = true) {
     speak("select");
     toast(`${actor.name} · ${actor.label}: ${actor.hint}`);
     saveArcade();
-    syncBalancerMode(false);
+    if (linked) syncBalancerMode(false);
   } else line(actor.select, "");
 }
 function showSound() {
@@ -230,7 +261,7 @@ async function initArcade() {
     linked = e.target.checked;
     updateProfile();
     saveArcade();
-    syncBalancerMode(false);
+    if (linked) syncBalancerMode(false);
   };
   $("sound").onclick = () => {
     soundOn = !soundOn;
@@ -510,23 +541,36 @@ function renderHero() {
   const upEl = $("sessionUptime");
   if (upEl) upEl.textContent = online && st.connected_since ? formatDuration(st.connected_since) : "";
   const perfParts = [];
+  const services = probe?.services || [];
+  const samples = services.filter(x => x.ok && typeof x.ms === "number");
+  const mean = samples.length ? Math.round(samples.reduce((sum, x) => sum + x.ms, 0) / samples.length) : null;
+  const serviceAvg = probe?.service_avg_ms ?? mean;
+  if (typeof serviceAvg === "number") perfParts.push("Ответ сервисов " + serviceAvg + " мс");
+  if (services.length) perfParts.push("Доступность " + services.filter(x => x.ok).length + "/" + services.length);
+  const stats = $("balancerMetrics");
+  if (stats) stats.textContent = online ? [
+    "HTTP 204 " + (ms == null ? "—" : ms + " мс"),
+    "Джиттер " + (probe?.jitter_ms == null ? "—" : probe.jitter_ms + " мс"),
+    "Скорость " + (probe?.speed_mbps == null ? "—" : probe.speed_mbps + " Мбит/с"),
+    ...perfParts
+  ].join(" · ") : "Нет активного подключения";
   if (typeof probe?.speed_mbps === "number") perfParts.push(probe.speed_mbps + " Mbps");
   if (typeof probe?.jitter_ms === "number") perfParts.push("jitter " + probe.jitter_ms + " мс");
   if (typeof probe?.perf_score === "number" && probe.perf_score > 0) perfParts.push("score " + probe.perf_score);
   if (probe?.stability?.samples >= 2) perfParts.push(`stab ${Math.round(probe.stability.success_rate * 100)}%`);
   if (typeof probe?.stability?.success_rate_24h === "number") perfParts.push(`пробы 24ч ${probe.stability.success_rate_24h}%`);
   if (typeof probe?.stability?.success_rate_7d === "number") perfParts.push(`пробы 7д ${probe.stability.success_rate_7d}%`);
-  $("currentPing").title = [chainTitle, "HTTP 204", ...perfParts].filter(Boolean).join(" · ");
+  $("currentPing").title = [chainTitle, "HTTP 204 " + (ms == null ? "—" : ms + " мс"), ...perfParts].filter(Boolean).join(" · ");
   const bal = st.balancer || {};
   const balEl = $("balancerState");
   if (balEl) {
     const modeLabel = {fastest: "Быстрый", services: "Сервисы", rotate: "Ротация", manual: "Ручной"}[bal.mode] || "Авто";
     if (!STATE.daemonUp) balEl.textContent = "";
-    else if (bal.mode === "manual") balEl.textContent = "Ручной";
-    else if (!bal.enabled) balEl.textContent = "";
+    else if (bal.mode === "manual") balEl.textContent = "Ручной · авто выкл";
+    else if (!bal.enabled) balEl.textContent = modeLabel + " · авто выкл";
     else if (bal.state === "checking") balEl.textContent = `Авто (${modeLabel}) · проверка…`;
     else if (bal.state === "switching") balEl.textContent = `Авто (${modeLabel}) · переключение…`;
-    else balEl.textContent = bal.last_action ? `Авто · ${bal.last_action}` : `Авто (${modeLabel})`;
+    else balEl.textContent = "Авто · " + modeLabel + (bal.state === "degraded" ? " · сбой" : "");
     const histLines = formatBalHistory(bal.history).slice(0, 5);
     const baseTip = bal.mode === "manual"
       ? "Ручной режим: балансер и автопереключение выключены"
@@ -561,7 +605,7 @@ function box(cls, children, attrs) {
 function formatBalHistory(history) {
   return (Array.isArray(history) ? history : []).slice().reverse().map(item => {
     const dt = item?.ts ? new Date(item.ts * 1000) : null;
-    const hhmm = dt ? `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}` : "--:--";
+    const hhmm = dt ? `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}:${String(dt.getSeconds()).padStart(2, "0")}` : "--:--";
     return `${hhmm} · ${item?.text || ""}`;
   });
 }
@@ -967,7 +1011,8 @@ function renderAuto() {
       updateProfile();
     }
   }
-  document.getElementById("asEnabled").checked = !!a.enabled;
+  showAutomation(a);
+  $("asCompareInterval").value = a.compare_interval_sec || 300;
   document.getElementById("asInterval").value = a.interval_sec || 45;
   document.getElementById("asMaxPing").value = a.max_avg_ping_ms || 450;
   document.getElementById("asMinSpeed").value = a.min_speed_mbps ?? 0.5;
@@ -1134,13 +1179,16 @@ async function pollStatus() {
       STATE.status?.connected !== res.status?.connected ||
       STATE.status?.engine !== res.status?.engine;
     const prevChecked = STATE.status?.active_probe?.checked_at;
+    const finishedScan = res.status?.balancer?.last_run &&
+      res.status.balancer.last_run !== STATE.status?.balancer?.last_run &&
+      res.status.balancer.state !== "checking";
     const newChecked = res.status?.active_probe?.checked_at;
     if (revision !== connectionRevision) return;
     STATE.status = res.status;
     renderGeo();
     renderHero();
     if (changed) renderNodes();
-    if (newChecked && newChecked !== prevChecked) {
+    if (finishedScan || (newChecked && newChecked !== prevChecked)) {
       // Refresh node row pings when auto-probe completes
       const nr = await host.get_nodes();
       if (nr.ok && revision === connectionRevision) {
@@ -1470,10 +1518,7 @@ async function init() {
     renderNodes();
   };
 
-  document.getElementById("connectBtn").onclick = () => {
-    if (!STATE.nodes.length && !STATE.status?.connected) return switchPanel("import");
-    return changeConnection();
-  };
+  document.getElementById("connectBtn").onclick = toggleMainConnection;
 
   document.getElementById("probeAllBtn").onclick = async (e) => {
     const btn = e.currentTarget;
@@ -1919,6 +1964,7 @@ async function init() {
         perf_check: document.getElementById("asPerfCheck").checked,
         min_speed_mbps: clamp(document.getElementById("asMinSpeed").value, 0, 1000, 0.5),
         max_jitter_ms: Math.round(clamp(document.getElementById("asMaxJitter").value, 20, 2000, 250)),
+        compare_interval_sec: Math.round(clamp($("asCompareInterval").value, 60, 3600, 300)),
         interval_sec: Math.round(clamp(document.getElementById("asInterval").value, 15, 600, 45)),
         max_avg_ping_ms: Math.round(clamp(document.getElementById("asMaxPing").value, 80, 5000, 450)),
         fail_threshold: Math.round(clamp(document.getElementById("asFailCount").value, 1, 10, 2)),
@@ -1929,6 +1975,8 @@ async function init() {
     });
     if (!res.ok) return toast(res.error || "Не удалось сохранить настройки", true);
     STATE.settings = res.settings;
+    if (res.status) STATE.status = res.status;
+    showAutomation(res.settings.auto_switch);
     toast("Настройки балансера сохранены ♂");
   });
 

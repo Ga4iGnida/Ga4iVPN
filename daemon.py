@@ -173,6 +173,7 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
             merged = dict(res)
             if keep_services_on_quick and not res.get("services") and prev.get("services"):
                 merged["services"] = prev["services"]
+                merged["service_avg_ms"] = prev.get("service_avg_ms")
             if res.get("perf_ok") is None:
                 for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
                     if key in prev:
@@ -451,7 +452,7 @@ def _autostart_service_command() -> str:
     return f'"{pyw}" "{ROOT_DIR / "launcher.py"}" --services --data-dir "{DATA_DIR}"'
 
 
-def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False) -> dict[str, Any]:
+def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False, fresh_only: bool = False) -> dict[str, Any]:
     # Strict microservice boundary: never execute probes inside the elevated daemon.
     if not is_service_up(PROBE_URL, timeout=1.0):
         return {"ok": False, "results": {}, "via": "probe_service", "error": f"Служба замеров недоступна ({PROBE_URL})"}
@@ -500,7 +501,17 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
                 SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
             SUP._emit_status()
         merged = _merge_probes(results, keep_services_on_quick=not full_services)
-        return {"ok": True, "results": merged, "relay_probe": relay_probe, "via": "probe_service"}
+        if fresh_only:
+            # Keep the stability weighting, but never rank a new sample by cached throughput or services.
+            for nid, sample in results.items():
+                stability = merged[nid].get("stability") or {}
+                if stability.get("samples", 0) >= 3:
+                    sample["perf_score"] = compute_perf_score(
+                        http204_ok=bool(sample.get("http204_ok")), http204_ms=sample.get("http204_ms"),
+                        jitter_ms=sample.get("jitter_ms"), speed_mbps=sample.get("speed_mbps"),
+                        services=sample.get("services") or [], ttfb_ms=sample.get("ttfb_ms"),
+                        stability_rate=stability.get("success_rate"))
+        return {"ok": True, "results": results if fresh_only else merged, "relay_probe": relay_probe, "via": "probe_service"}
 
 
 def _trigger_auto_probe(node_id: str) -> None:
@@ -536,7 +547,7 @@ def _trigger_auto_probe(node_id: str) -> None:
 SUP.on_connected_hook = _trigger_auto_probe
 SUP.on_sub_refresh_hook = _scheduled_sub_refresh
 SUP.external_probe_fn = lambda node_ids, full_services, perf_check=False: run_probe_via_service(
-    node_ids, full_services=full_services, perf_check=perf_check
+    node_ids, full_services=full_services, perf_check=perf_check, fresh_only=True
 )
 
 
