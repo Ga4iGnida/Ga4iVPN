@@ -68,7 +68,7 @@ class Peer(socketserver.BaseRequestHandler):
             pass
 
 
-def exchange(port, addr, dns=False):
+def exchange(port, addr, dns=False, aaaa=False):
     ip = ipaddress.ip_address(addr)
     with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
         client.sendall(b"\x05\x01\x00")
@@ -78,12 +78,16 @@ def exchange(port, addr, dns=False):
         if dns:
             # DNS-over-TCP A query for wire.test
             query = bytes.fromhex("123401000001000000000000047769726504746573740000010001")
+            if aaaa:
+                query = query[:-4] + bytes.fromhex("001c0001")
             payload = len(query).to_bytes(2, "big") + query
         client.sendall(b"\x05\x01\x00" + (b"\x01" if ip.version == 4 else b"\x04")
                        + ip.packed + (53 if dns else 443).to_bytes(2, "big") + payload)
         if read_exact(client, 4)[1] != 0:
             return False
         read_exact(client, 6)
+        if aaaa:
+            return read_exact(client, int.from_bytes(read_exact(client, 2), "big"))
         return read_exact(client, 4) == b"PONG"
 
 
@@ -114,11 +118,16 @@ class WireTests(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
 
-    def config(self, engine, tun, mode="full_tunnel", dns=False):
+    def config(self, engine, tun, mode="full_tunnel", dns=False, ipv6="auto"):
         settings = store.default_settings()
+        settings["ipv6_mode"] = ipv6
         settings.update(local_mixed_port=self.port, local_socks_port=self.port + 1 if tun else self.port)
         args = dict(tun_mode=tun, routing_profile="ru_relay", relay_node=self.relay, split_mode=mode)
         split = store.default_split_tun()
+        if mode == "custom_split":
+            split.update(presets=["telegram", "steam"], route_overrides=[
+                dict(kind="domain", value="wire.test", target="proxy"),
+                dict(kind="ip", value="192.0.2.52", target="proxy")])
         if engine == "sing-box":
             cfg, _ = builders.build_singbox_config([self.relay, self.exit], "exit", split, settings,
                                                     **args)
@@ -139,14 +148,14 @@ class WireTests(unittest.TestCase):
         for engine in ("sing-box", "xray"):
             for mode in ("full_tunnel", "ru_direct_relay", "custom_split"):
                 with self.subTest(engine=engine, mode=mode):
-                    cmd = self.config(engine, True, mode)
+                    cmd = self.config(engine, True, mode, ipv6="off" if mode == "custom_split" else "auto")
                     cmd[1:2] = ["check"] if engine == "sing-box" else ["run", "-test"]
                     result = subprocess.run(cmd, capture_output=True, timeout=15, cwd=store.DEPS_DIR)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def exercise(self, engine, dns=False):
+    def exercise(self, engine, dns=False, blocked=False):
         log = self.enterContext((self.tmp / (engine + ".log")).open("w+b"))
-        proc = subprocess.Popen(self.config(engine, dns, dns=dns), cwd=store.DEPS_DIR, stdout=log, stderr=log)
+        proc = subprocess.Popen(self.config(engine, dns, dns=dns, ipv6="off" if blocked else "auto"), cwd=store.DEPS_DIR, stdout=log, stderr=log)
         try:
             for _ in range(100):
                 if proc.poll() is not None:
@@ -159,6 +168,21 @@ class WireTests(unittest.TestCase):
                     time.sleep(.04)
             else:
                 self.fail("SOCKS listener not ready")
+            if blocked:
+                try:
+                    passed = exchange(self.port, "2606:4700:4700::1111")
+                except OSError:
+                    passed = False
+                self.assertFalse(passed)
+                answer = exchange(self.port, "192.0.2.53", dns=True, aaaa=True)
+                self.assertEqual(answer[:2], bytes.fromhex("1234"))
+                self.assertTrue(answer[2] & 128)
+                self.assertEqual(answer[3] & 15, 0)
+                self.assertEqual(answer[6:8], bytes(2))
+                self.assertEqual(self.peer.events, [])
+                self.assertTrue(exchange(self.port, "1.1.1.1"))
+                self.assertIn(("1.1.1.1", 443), self.peer.events)
+                self.peer.events.clear()
             if dns:
                 try:
                     exchange(self.port, "192.0.2.53", dns=True)
@@ -187,6 +211,12 @@ class WireTests(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+    def test_ipv6_off_rejects_literal_and_answers_aaaa_locally(self):
+        for engine in ("sing-box", "xray"):
+            with self.subTest(engine=engine):
+                self.peer.events.clear()
+                self.exercise(engine, dns=True, blocked=True)
 
     def test_dns_over_chain(self):
         for engine in ("sing-box", "xray"):

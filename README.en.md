@@ -86,11 +86,19 @@ Open **Split-TUN → Режим маршрутизации** (routing mode). A s
 
 ### Geo databases and route checks
 
-In **Split-TUN**, RU Direct bypasses matching destinations in exclusion mode and tunnels matches in inclusion mode. Forced VPN domains take precedence for public addresses. RU combines a [domain list](https://github.com/v2fly/domain-list-community/blob/master/data/category-ru) and [IP networks](https://github.com/SagerNet/sing-geoip/tree/rule-set).
+In **Split-TUN**, RU Direct bypasses matching destinations in exclusion mode and tunnels matches in inclusion mode. RU combines a [domain list](https://github.com/v2fly/domain-list-community/blob/master/data/category-ru) and [IP networks](https://github.com/SagerNet/sing-geoip/tree/rule-set).
 
 The ZIP includes sing-box databases for all five presets. Background updates run weekly and retry after five minutes on failure. The last working cache remains available. Updates take effect on the next connection. If a custom list is unavailable and has no working copy, reconnect once it downloads.
 
 Connect with sing-box TUN, enter a domain or IP under **Split-TUN** and click **Проверить**. The forecast uses system DNS and up to four addresses, excluding process rules. Browser DNS and CDN addresses may differ. Xray uses separate DAT files.
+
+### Quick rules and IPv6
+
+With sing-box, open **Журнал → Соединения** (Log → Connections). Choose bypass or VPN for a single host or IP. The **.exe** button applies to all processes with that name. To remove a rule, click its × in **Split-TUN** and save. For RU Relay, select custom Split-TUN.
+
+For public destinations, exact hosts and IPs precede forced VPN domains, quick process rules, presets and regular lists, in that order. Presets keep their labeled direction in both modes. Older preset entries remain manual rules.
+
+With IPv6 set to Off, TUN captures and blocks IPv6 and the built-in DNS returns empty AAAA replies. Auto applies this behavior only when split routing is active and the provider has no usable IPv6.
 
 ### RU Relay
 

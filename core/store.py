@@ -154,6 +154,45 @@ def default_settings() -> dict[str, Any]:
     }
 
 
+SPLIT_PRESETS = [
+  {
+    "id": "steam",
+    "label": "Steam / Игры (обход)",
+    "kind": "direct",
+    "domains": ["steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com", "steamusercontent.com", "steamgames.com", "steam-chat.com", "steamserver.net", "valvesoftware.com"],
+    "procs": ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe", "dota2.exe", "PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExileSteam.exe", "PathOfExile_x64Steam.exe", "PathOfExile2.exe"],
+  },
+  {
+    "id": "yandex",
+    "label": "Яндекс (обход)",
+    "kind": "direct",
+    "domains": ["yandex.net", "yastatic.net", "yandex.com", "ya.ru", "yandex.ru"],
+    "procs": [],
+  },
+  {
+    "id": "banks",
+    "label": "Банки РФ (обход)",
+    "kind": "direct",
+    "domains": ["sberbank.ru", "sber.ru", "tbank.ru", "tinkoff.ru", "vtb.ru", "alfabank.ru", "gosuslugi.ru", "nalog.gov.ru", "nspk.ru"],
+    "procs": [],
+  },
+  {
+    "id": "telegram",
+    "label": "Telegram (VPN)",
+    "kind": "proxy",
+    "domains": ["t.me", "telegram.org", "telegram.me", "tdesktop.com", "telegra.ph", "web.telegram.org"],
+    "procs": ["Telegram.exe"],
+  },
+  {
+    "id": "discord",
+    "label": "Discord (VPN)",
+    "kind": "proxy",
+    "domains": ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discord.app"],
+    "procs": ["Discord.exe"],
+  },
+]
+
+
 def default_split_tun() -> dict[str, Any]:
     return {
         "enabled": True,
@@ -167,6 +206,8 @@ def default_split_tun() -> dict[str, Any]:
         "process_path": [],
         "process_path_regex": [],
         "proxy_override_domains": [],
+        "presets": [],
+        "route_overrides": [],
     }
 
 
@@ -533,6 +574,30 @@ class Store:
         if mode not in ("blacklist", "whitelist"):
             raise ValueError("mode должен быть blacklist или whitelist")
         cur["mode"] = mode
+        presets = cur["presets"]
+        known = {p["id"] for p in SPLIT_PRESETS}
+        if not isinstance(presets, list) or not all(isinstance(i, str) and i in known for i in presets):
+            raise ValueError("Неизвестный пресет Split-TUN")
+        cur["presets"] = list(dict.fromkeys(presets))
+        overrides = cur["route_overrides"]
+        if not isinstance(overrides, list):
+            raise ValueError("Ожидается список быстрых правил")
+        normalized = {}
+        for rule in overrides:
+            if not isinstance(rule, dict) or rule.get("target") not in ("proxy", "direct"):
+                raise ValueError("Некорректное направление правила")
+            kind, value = rule.get("kind"), rule.get("value")
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Пустое правило")
+            value = value.strip()
+            if kind == "ip" and "%" not in value:
+                value = str(ipaddress.ip_address(value))
+            elif kind == "domain" and _DOMAIN_RE.fullmatch(value) and value.strip("."):
+                value = value.lower().rstrip(".")
+            elif kind != "process" or not re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]+\.exe', value, re.I):
+                raise ValueError("Некорректное быстрое правило")
+            normalized[kind, value.lower()] = dict(kind=kind, value=value, target=rule["target"])
+        cur["route_overrides"] = list(normalized.values())
         # Validate and normalize lists
         for key in (
             "countries",

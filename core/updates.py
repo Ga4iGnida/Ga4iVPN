@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,7 +19,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.9.4"
+FALLBACK_VERSION = "2.13.1"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
@@ -54,7 +55,22 @@ def _set_progress(**kw: Any) -> None:
         _progress.update(kw)
 
 
+@lru_cache(maxsize=1)
+def _dev_version() -> str:
+    try:
+        rev = subprocess.run(
+            ["git", "-C", str(ROOT_DIR), "describe", "--tags", "--match", "v[0-9]*", "--long", "--dirty", "--always"],
+            capture_output=True, timeout=2, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout.decode("utf-8", "replace").strip()
+        return rev.removeprefix("v") + " DEV"
+    except (OSError, subprocess.SubprocessError):
+        return FALLBACK_VERSION + " DEV"
+
+
 def get_current_version() -> str:
+    from .store import DEV_MODE
+    if DEV_MODE:
+        return _dev_version()
     try:
         if SK_CONFIG.is_file():
             ver = str(json.loads(SK_CONFIG.read_text(encoding="utf-8")).get("version") or "").strip()

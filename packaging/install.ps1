@@ -94,7 +94,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Не удалось выставить ACL на $InstallDir"
 }
 
-$version = "2.9.4"
+$version = "2.13.1"
 try {
     $cfg = Get-Content -Raw -Encoding UTF8 (Join-Path $InstallDir "skathi\sk.config.json") | ConvertFrom-Json
     if ($cfg.version) { $version = [string]$cfg.version }

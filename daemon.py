@@ -45,7 +45,7 @@ from core.rpc import (
     sanitize_node,
     send_json,
 )
-from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
+from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
@@ -624,6 +624,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "subs": STORE.get_subs(),
                     "split_tun": STORE.get_split_tun(),
                     "country_presets": COUNTRY_PRESETS,
+                    "split_presets": SPLIT_PRESETS,
                     "settings": _public_settings(),
                     "autostart": False if DEV_MODE else get_autostart(),
                     "is_admin": is_admin(),

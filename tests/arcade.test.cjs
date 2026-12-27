@@ -100,3 +100,55 @@ test("update badge points to the updater and reports automatic verification", as
   assert.match(badge.title, /открыть обновление/);
   assert.match(status.textContent, /автоматически/);
 });
+
+test("connection rules preserve regex, paths, presets and both split modes", async () => {
+  for (const mode of ["blacklist", "whitelist"]) {
+    const {context, calls} = setup(() => ({ok:true, split_tun:calls.at(-1)[1]}));
+    vm.runInContext("renderSplitTun = () => {}; setTimeout = () => {}", context);
+    const original = {mode, process_name:["Game.exe"], process_path:["C:\\Game.exe"],
+      process_path_regex:["(?i).*exe"], presets:["steam"], domain_suffix:["ru"]};
+    context.STATE.split_tun = original;
+    const row = {host:"music.yandex.ru", process:"Game.exe", outbound:"direct", matched_by:"process"};
+    for (const action of ["proxy", "direct", "direct_proc", "proxy_proc"])
+      await context.applyConnRule(row, action);
+    await context.applyConnRule({host:"2001:db8::1"}, "proxy");
+    assert.equal(calls.length, 5);
+    assert.equal(calls[0][0], "save_split_tun");
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1)[1])), {...original, route_overrides:[
+      {kind:"domain", value:row.host, target:"direct"},
+      {kind:"process", value:row.process, target:"proxy"},
+      {kind:"ip", value:"2001:db8::1", target:"proxy"}]});
+  }
+});
+
+test("no misleading save under full tunnel, Kill Switch or disabled split", async () => {
+  const {context, calls, errors} = setup(() => ({}));
+  for (const status of [{kill_switch:true}, {kill_switch_active:true}, {routing_profile:"ru_exit"},
+    {routing_profile:"ru_relay", split_mode:"full_tunnel"}, {}]) {
+    context.STATE.status = status;
+    context.STATE.split_tun = {enabled:!!Object.keys(status).length};
+    await context.applyConnRule({host:"test.example"}, "direct");
+  }
+  assert.equal(errors.length, 5);
+  assert.equal(calls.length, 0);
+});
+
+test("DEV does not request release updates", async () => {
+  const {context, calls} = setup(() => ({}));
+  context.STATE.status = {dev_mode:true};
+  await context.checkUpdate(true);
+  assert.equal(calls.length, 0);
+});
+
+test("toggle presets without rewriting manual inputs", () => {
+  const {context} = setup(() => ({}));
+  const wrap = {replaceChildren(btn) {this.btn = btn;}};
+  context.document.getElementById = id => id === "splitPresetChips" ? wrap : null;
+  context.STATE.split_presets = [{id:"steam", label:"Steam", domains:["steam.test"], procs:["game.exe"]}];
+  vm.runInContext("element = () => ({})", context);
+  context.renderSplitPresetChips();
+  for (const selected of [true, false]) {
+    wrap.btn.onclick();
+    assert.equal(vm.runInContext("presetDraft.has('steam')", context), selected);
+  }
+});

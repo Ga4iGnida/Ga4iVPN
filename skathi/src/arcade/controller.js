@@ -442,6 +442,7 @@ function setLogsView(view) {
 
 function renderHero() {
   const st = STATE.status || {};
+  const dev = !!st.dev_mode;
   const online = STATE.daemonUp && st.connected;
   const empty = !STATE.nodes.length && !st.connected;
   if ($("killState")) $("killState").textContent = !STATE.daemonUp ? "· нет связи" :
@@ -454,11 +455,10 @@ function renderHero() {
   const btn = $("connectBtn");
   btn.disabled = !STATE.daemonUp || !!pending;
   const action = online ? "Отключить" : empty ? "Добавить сервер" : "Подключить";
-  $("statusLabel").textContent = pending || (!STATE.daemonUp ? "Нет связи с ядром" : online ? "VPN подключён" : "VPN отключён");
+  $("statusLabel").textContent = pending || (!STATE.daemonUp ? "Нет связи с ядром" : dev ? (online ? "Прокси включён" : "Прокси выключен") : online ? "VPN подключён" : "VPN отключён");
   $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
   btn.title = action;
   if ($("quick")) $("quick").disabled = !!pending || !STATE.daemonUp || empty || !!_probeTimer;
-  const dev = !!st.dev_mode;
   const tunReady = !!(st.is_admin ?? STATE.is_admin);
   $("mode").textContent = !empty && (dev || tunReady) ? (dev ? "PROXY" : "TUN") : "";
   $("liveState").classList.toggle("ready", !!(STATE.daemonUp && (dev || tunReady)));
@@ -540,7 +540,7 @@ function renderHero() {
   }
   $("daemonBadge").textContent = STATE.daemonUp ? "Ядро работает" : "Нет связи с ядром";
   $("probeBadge").textContent = STATE.probeUp ? "Служба замеров работает" : "Служба замеров не ответила вовремя";
-  $("adminBadge").textContent = (st.is_admin ?? STATE.is_admin) ? "Есть права администратора" : "Для TUN нужны права администратора";
+  $("adminBadge").textContent = dev ? "DEV · только локальный прокси" : (st.is_admin ?? STATE.is_admin) ? "Есть права администратора" : "Для TUN нужны права администратора";
   renderServicesStrip(empty || !STATE.daemonUp ? [] : probe?.services || []);
   $("servicesStrip").title = online ? "Последняя проверка на выбранном сервере" : "Результаты последнего замера. VPN не подключён.";
 }
@@ -886,87 +886,26 @@ function renderGeo() {
   if (el && el.textContent !== text) el.textContent = text;
 }
 
-const SPLIT_PRESETS = [
-  {
-    id: "steam",
-    label: "Steam / Игры (обход)",
-    kind: "direct",
-    domains: ["steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com", "steamusercontent.com", "steamgames.com", "steam-chat.com", "steamserver.net", "valvesoftware.com"],
-    procs: ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe", "dota2.exe", "PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExileSteam.exe", "PathOfExile_x64Steam.exe", "PathOfExile2.exe"],
-  },
-  {
-    id: "yandex",
-    label: "Яндекс (обход)",
-    kind: "direct",
-    domains: ["yandex.net", "yastatic.net", "yandex.com", "ya.ru", "yandex.ru"],
-    procs: [],
-  },
-  {
-    id: "banks",
-    label: "Банки РФ (обход)",
-    kind: "direct",
-    domains: ["sberbank.ru", "sber.ru", "tbank.ru", "tinkoff.ru", "vtb.ru", "alfabank.ru", "gosuslugi.ru", "nalog.gov.ru", "nspk.ru"],
-    procs: [],
-  },
-  {
-    id: "telegram",
-    label: "Telegram (VPN)",
-    kind: "proxy",
-    domains: ["t.me", "telegram.org", "telegram.me", "tdesktop.com", "telegra.ph", "web.telegram.org"],
-    dropProcsInBlacklist: ["Telegram.exe"],
-    procs: ["Telegram.exe"],
-  },
-  {
-    id: "discord",
-    label: "Discord (VPN)",
-    kind: "proxy",
-    domains: ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discord.app"],
-    dropProcsInBlacklist: [],
-    procs: [],
-  },
-];
-
-function hasAllItems(list, items) {
-  const set = new Set((list || []).map(x => String(x).toLowerCase()));
-  return items.every(x => set.has(x.toLowerCase()));
-}
+let presetDraft = new Set();
+let routeDraft = [];
 
 function renderSplitPresetChips() {
-  const wrap = $("splitPresetChips");
-  if (!wrap) return;
-  const mode = ($("stMode")?.value || "blacklist").toLowerCase();
-  const domEl = $("stDomains"), procEl = $("stProcs"), ovrEl = $("stOverride");
-  if (!domEl || !procEl || !ovrEl) return;
-  const curDom = linesToArr(domEl.value), curProc = linesToArr(procEl.value), curOvr = linesToArr(ovrEl.value);
-  wrap.replaceChildren(...SPLIT_PRESETS.map(p => {
-    const useOverride = mode === "blacklist" && p.kind === "proxy";
-    const domTarget = useOverride ? curOvr : curDom;
-    const domOk = !p.domains.length || hasAllItems(domTarget, p.domains);
-    const procOk = useOverride ? !(p.dropProcsInBlacklist || []).some(x => hasAllItems(curProc, [x])) : (!p.procs.length || hasAllItems(curProc, p.procs));
-    const active = domOk && procOk;
-    const text = mode === "whitelist" ? p.label.replace(" (обход)", "").replace(" (VPN)", "") : p.label;
-    const btn = element("button", active ? "chip active" : "chip", text, {type: "button", title: "Нажмите, чтобы добавить или снять правила в форме (сохраняется кнопкой «Сохранить Split-TUN»)"});
+  $("splitPresetChips")?.replaceChildren(...(STATE.split_presets || []).map(p => {
+    const active = presetDraft.has(p.id);
+    const btn = element("button", active ? "chip active" : "chip", p.label, {type:"button",
+      title: [...p.domains, ...p.procs].join(", ")});
     btn.onclick = () => {
-      let d = linesToArr(domEl.value), pr = linesToArr(procEl.value), ov = linesToArr(ovrEl.value);
-      if (useOverride) {
-        if (active) {
-          for (const item of p.domains) ov = dropItem(ov, item);
-        } else {
-          for (const item of p.domains) ov = addUnique(ov, item);
-          for (const item of (p.dropProcsInBlacklist || [])) pr = dropItem(pr, item);
-        }
-      } else {
-        if (active) {
-          for (const item of p.domains) d = dropItem(d, item);
-          for (const item of p.procs) pr = dropItem(pr, item);
-        } else {
-          for (const item of p.domains) d = addUnique(d, item);
-          for (const item of p.procs) pr = addUnique(pr, item);
-        }
-      }
-      domEl.value = arrToLines(d);
-      procEl.value = arrToLines(pr);
-      ovrEl.value = arrToLines(ov);
+      if (active) presetDraft.delete(p.id);
+      else presetDraft.add(p.id);
+      renderSplitPresetChips();
+    };
+    return btn;
+  }));
+  $("routeOverrides")?.replaceChildren(...routeDraft.map((rule, index) => {
+    const btn = element("button", "chip active", rule.value + (rule.target === "proxy" ? " → VPN ×" : " → обход ×"),
+      {type:"button", title:"Удалить правило и сохранить изменения кнопкой «Сохранить Split-TUN»"});
+    btn.onclick = () => {
+      routeDraft.splice(index, 1);
       renderSplitPresetChips();
     };
     return btn;
@@ -977,6 +916,8 @@ function renderSplitTun() {
   renderGeo();
   renderRoutingMode();
   const st = STATE.split_tun || {};
+  presetDraft = new Set(st.presets || []);
+  routeDraft = [...(st.route_overrides || [])];
   document.getElementById("stEnabled").checked = st.enabled !== false;
   document.getElementById("stMode").value = st.mode || "blacklist";
   document.getElementById("stGeosites").value = arrToLines(st.geosites);
@@ -1057,6 +998,16 @@ function renderAuto() {
   document.getElementById("pathXr").textContent = STATE.settings.xray_path || "";
   document.getElementById("pathTun").textContent = STATE.settings.tun_interface || "";
   const dev = !!STATE.status?.dev_mode;
+  if (dev) {
+    for (const id of ["asAutostart", "asAutoConnect", "killSwitch", "ipv6Mode", "routeCheck", "updateBadge", "checkUpdateBtn"]) {
+      const control = $(id);
+      if (control) {
+        control.disabled = true;
+        control.title = "Недоступно в DEV · локальный прокси";
+      }
+    }
+    $("updateStatus").textContent = "DEV · обновление через Git";
+  }
   if ($("daemonApiUrl")) $("daemonApiUrl").textContent = dev ? "http://127.0.0.1:18777" : "http://127.0.0.1:17777";
   if ($("probeApiUrl")) $("probeApiUrl").textContent = dev ? "http://127.0.0.1:18778" : "http://127.0.0.1:17778";
   if ($("appVersion")) $("appVersion").textContent = STATE.version || "—";
@@ -1066,6 +1017,7 @@ function renderAuto() {
 let lastUpdateUrl = "";
 let updateChecked = false;
 async function checkUpdate(silent = false) {
+  if (STATE.status?.dev_mode) return;
   const btn = $("checkUpdateBtn");
   const badge = $("updateBadge");
   const statusEl = $("updateStatus");
@@ -1218,96 +1170,20 @@ function isIpTarget(val) {
   return val.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(val);
 }
 
-function addUnique(list, item) {
-  const arr = Array.isArray(list) ? [...list] : [];
-  const low = item.toLowerCase();
-  return arr.some(x => String(x).toLowerCase() === low) ? arr : [...arr, item];
-}
-
-function dropItem(list, item) {
-  const low = item.toLowerCase();
-  return (Array.isArray(list) ? list : []).filter(x => String(x).toLowerCase() !== low);
-}
-
-function matchesPyRegex(pat, value) {
-  try {
-    const raw = String(pat || "");
-    const flags = raw.startsWith("(?i)") ? "i" : "";
-    return new RegExp(flags ? raw.slice(4) : raw, flags).test(value);
-  } catch {
-    return false;
-  }
-}
-
 async function applyConnRule(row, action) {
   const cur = STATE.split_tun || {};
-  const mode = (cur.mode || "blacklist").toLowerCase();
-  const next = {
-    enabled: cur.enabled !== false,
-    mode,
-    countries: [...(cur.countries || [])],
-    geosites: [...(cur.geosites || [])],
-    geoips: [...(cur.geoips || [])],
-    ip_cidr: [...(cur.ip_cidr || [])],
-    domain_suffix: [...(cur.domain_suffix || [])],
-    process_name: [...(cur.process_name || [])],
-    process_path: [...(cur.process_path || [])],
-    process_path_regex: [...(cur.process_path_regex || [])],
-    proxy_override_domains: [...(cur.proxy_override_domains || [])],
-  };
-  const host = row.host && !isIpTarget(row.host) ? row.host : "";
-  const ip = row.ip || (isIpTarget(row.host) ? row.host : "");
-  const cidr = ip ? (ip.includes(":") ? `${ip}/128` : `${ip}/32`) : "";
-  let label = "";
-  if (action === "direct_proc" && row.process) {
-    if (mode === "blacklist") next.process_name = addUnique(next.process_name, row.process);
-    else next.process_name = dropItem(next.process_name, row.process);
-    label = `${row.process} → в обход`;
-  } else if (action === "direct") {
-    if (host) {
-      if (mode === "blacklist") {
-        next.domain_suffix = addUnique(next.domain_suffix, host);
-        next.proxy_override_domains = dropItem(next.proxy_override_domains, host);
-      } else {
-        next.domain_suffix = dropItem(next.domain_suffix, host);
-        next.proxy_override_domains = dropItem(next.proxy_override_domains, host);
-      }
-      label = `${host} → в обход`;
-    } else if (cidr) {
-      next.ip_cidr = mode === "blacklist" ? addUnique(next.ip_cidr, cidr) : dropItem(next.ip_cidr, cidr);
-      label = `${cidr} → в обход`;
-    }
-  } else if (action === "proxy") {
-    if (row.outbound === "direct" && row.matched_by === "process") {
-      const removed = [];
-      if (row.process && next.process_name.some(x => String(x).toLowerCase() === row.process.toLowerCase())) {
-        next.process_name = dropItem(next.process_name, row.process);
-        removed.push(row.process);
-      }
-      if (row.process_path && next.process_path.some(x => String(x).toLowerCase() === row.process_path.toLowerCase())) {
-        next.process_path = dropItem(next.process_path, row.process_path);
-        removed.push("process_path");
-      }
-      if (row.process_path) {
-        const prevLen = next.process_path_regex.length;
-        next.process_path_regex = next.process_path_regex.filter(pat => !matchesPyRegex(pat, row.process_path));
-        if (next.process_path_regex.length < prevLen) removed.push("regex");
-      }
-      if (removed.length) {
-        label = `${row.process || "процесс"} → убран из обхода (${removed.join(", ")})`;
-      }
-    }
-    if (!label && host) {
-      if (mode === "blacklist") next.proxy_override_domains = addUnique(next.proxy_override_domains, host);
-      else next.domain_suffix = addUnique(next.domain_suffix, host);
-      label = `${host} → через VPN`;
-    } else if (!label && cidr) {
-      if (mode === "blacklist") next.ip_cidr = dropItem(dropItem(next.ip_cidr, ip), cidr);
-      else next.ip_cidr = addUnique(next.ip_cidr, cidr);
-      label = `${cidr} → через VPN`;
-    }
-  }
-  if (!label) return toast("Нет домена, IP или процесса для правила", true);
+  const st = STATE.status || {};
+  const profile = st.routing_profile || STATE.settings?.routing_profile;
+  if (cur.enabled === false || st.kill_switch || st.kill_switch_active || STATE.settings?.kill_switch ||
+      profile === "ru_exit" || (profile === "ru_relay" && (st.split_mode || STATE.settings?.ru_relay?.split_mode) !== "custom_split"))
+    return toast("Для быстрых правил нужен активный пользовательский Split-TUN без Kill Switch", true);
+  const target = action.startsWith("proxy") ? "proxy" : "direct";
+  const kind = action.endsWith("_proc") ? "process" : row.host && !isIpTarget(row.host) ? "domain" : "ip";
+  const value = kind === "process" ? row.process : kind === "domain" ? row.host : row.ip || row.host;
+  if (!value) return toast("Нет домена, IP или процесса для правила", true);
+  const rules = (cur.route_overrides || []).filter(r => r.kind !== kind || r.value.toLowerCase() !== value.toLowerCase());
+  const next = {...cur, route_overrides: [...rules, {kind, value, target}]};
+  const label = value + (target === "proxy" ? " → VPN" : " → в обход");
   const res = await host.save_split_tun(next);
   if (!res?.ok) return toast(res?.error || "Не удалось сохранить правило", true);
   STATE.split_tun = res.split_tun;
@@ -1357,9 +1233,14 @@ function renderConnections() {
         actions.push(bProc);
       }
     } else {
-      const bProxy = element("button", "btn sm", "Через VPN", {title: "Отправить домен/процесс через VPN"});
+      const bProxy = element("button", "btn sm", "Через VPN", {title: "Отправить домен/IP через VPN"});
       bProxy.onclick = () => withBusy(bProxy, () => applyConnRule(r, "proxy"));
       actions.push(bProxy);
+      if (r.process) {
+        const proc = element("button", "btn sm", ".exe", {title:"Через VPN для " + r.process});
+        proc.onclick = () => withBusy(proc, () => applyConnRule(r, "proxy_proc"));
+        actions.push(proc);
+      }
     }
     return element("div", "conn-row", null, {}, [
       element("div", "conn-main", null, {}, [
@@ -1713,6 +1594,8 @@ async function init() {
       enabled: document.getElementById("stEnabled").checked,
       mode: document.getElementById("stMode").value,
       countries,
+      presets: [...presetDraft],
+      route_overrides: routeDraft,
       geosites: linesToArr(document.getElementById("stGeosites").value),
       geoips: linesToArr(document.getElementById("stGeoips").value),
       domain_suffix: linesToArr(document.getElementById("stDomains").value),

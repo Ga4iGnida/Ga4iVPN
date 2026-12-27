@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import wfp, geo_rules
-from .builders import relay_engine, build_singbox_config, build_xray_config, write_runtime_json
+from .builders import effective_split_rules, relay_engine, build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import detect_physical_interface
 from .platform import (
     CREATE_NEW_PROCESS_GROUP,
@@ -33,7 +33,6 @@ _PROXY_ERR_RE = re.compile(
     r"|failed to process outbound traffic.*(?:i/o timeout|connection reset|refused|EOF|use of closed network connection))",
     re.I,
 )
-_LOCAL_DNS_RU_RE = re.compile(r"dns:\s*exchange failed for [^\s]+\.ru\.?\s+IN\b", re.I)
 CORE_PID_FILE = DATA_DIR / "core.pid"
 
 
@@ -493,7 +492,8 @@ class Supervisor:
             previous_endpoint = self._guard_endpoint
             sources = []
             ipv6_mode = str(settings.get("ipv6_mode") or "auto").lower()
-            need_ipv6_probe = tun_mode and not DEV_MODE and split.get("enabled", True) and ipv6_mode != "off"
+            split_active = effective_split_rules(split, routing_profile, split_mode).get("enabled", True)
+            need_ipv6_probe = tun_mode and not DEV_MODE and split_active and ipv6_mode != "off"
             direct_ipv6 = has_public_ipv6() if need_ipv6_probe else True
             if engine == "sing-box":
                 try:
@@ -759,7 +759,7 @@ class Supervisor:
         if not self.is_running():
             return
         line = ANSI_RE.sub("", raw.decode("utf-8", errors="ignore"))
-        if "outbound/direct" in line or "[direct]" in line or _LOCAL_DNS_RU_RE.search(line):
+        if "outbound/direct" in line or "[direct]" in line or "outbound/freedom" in line:
             return
         if "dns" in line.lower() and "dns: exchange failed" not in line.lower():
             return

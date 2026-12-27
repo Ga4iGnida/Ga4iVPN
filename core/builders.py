@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import geo_rules
-from .store import COUNTRY_PRESETS, RUNTIME_DIR, default_split_tun
+from .store import COUNTRY_PRESETS, SPLIT_PRESETS, RUNTIME_DIR, default_split_tun
 
 ROUTE_EXCLUDE_PRIVATE = [
     "127.0.0.0/8",
@@ -138,6 +138,35 @@ _SB_STRIP_KEYS = (
 )
 
 
+def effective_split_rules(split: dict[str, Any], profile: str, mode: str) -> dict[str, Any]:
+    if profile == "ru_exit":
+        return {"enabled": False}
+    if profile != "ru_relay" or mode == "custom_split":
+        return split
+    if mode == "ru_direct_relay":
+        return {**default_split_tun(), "proxy_override_domains": list(split.get("proxy_override_domains") or [])}
+    return {"enabled": False}
+
+
+def _priority_rules(split):
+    """Same precedence for routing and DNS. Keep stored lists independent."""
+    overrides = split.get("route_overrides") or []
+    for kind in ("domain", "ip", "process"):
+        for target in ("proxy", "direct"):
+            values = [r["value"] for r in overrides if r["kind"] == kind and r["target"] == target]
+            if values:
+                if kind == "ip":
+                    values = [v + ("/128" if ":" in v else "/32") for v in values]
+                yield kind, target, values
+        if kind == "ip" and split.get("proxy_override_domains"):
+            yield "suffix", "proxy", split["proxy_override_domains"]
+    for preset in SPLIT_PRESETS:
+        if preset["id"] in (split.get("presets") or []):
+            yield "suffix", preset["kind"], preset["domains"]
+            if preset["procs"]:
+                yield "process", preset["kind"], preset["procs"]
+
+
 def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: str) -> tuple[list[dict[str, Any]], str]:
     rules: list[dict[str, Any]] = [
         {"action": "sniff"},
@@ -151,9 +180,9 @@ def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: 
     target_outbound = "direct" if mode == "blacklist" else proxy_tag
     final_outbound = proxy_tag if mode == "blacklist" else "direct"
 
-    # Explicit proxy overrides (always go through VPN even in blacklist mode)
-    if split.get("proxy_override_domains"):
-        rules.append({"domain_suffix": split["proxy_override_domains"], "outbound": proxy_tag})
+    keys = {"domain": "domain", "suffix": "domain_suffix", "ip": "ip_cidr", "process": "process_name"}
+    for kind, target, values in _priority_rules(split):
+        rules.append({keys[kind]: values, "outbound": proxy_tag if target == "proxy" else "direct"})
 
     if split.get("ip_cidr"):
         rules.append({"ip_cidr": split["ip_cidr"], "outbound": target_outbound})
@@ -196,8 +225,13 @@ def _build_sb_dns(
     if split.get("enabled", True):
         mode = (split.get("mode") or "blacklist").lower()
         target_dns = local_tag if mode == "blacklist" else remote_tag
-        if split.get("proxy_override_domains"):
-            rules.append({"domain_suffix": split["proxy_override_domains"], "server": remote_tag})
+        for kind, target, values in _priority_rules(split):
+            if kind not in ("domain", "suffix"):
+                continue
+            match = {"domain" if kind == "domain" else "domain_suffix": values}
+            if strip_direct_aaaa and target == "direct":
+                rules.append({**match, "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})
+            rules.append({**match, "server": remote_tag if target == "proxy" else local_tag})
         if split.get("domain_suffix"):
             if strip_direct_aaaa and mode == "blacklist":
                 rules.append({"domain_suffix": split["domain_suffix"], "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})
@@ -328,20 +362,7 @@ def build_singbox_config(
             "listen_port": int(settings.get("local_mixed_port", 10809)),
         }
     ]
-    if routing_profile == "ru_exit":
-        effective_split: dict[str, Any] = {"enabled": False}
-    elif is_relay:
-        if split_mode == "ru_direct_relay":
-            effective_split = {
-                **default_split_tun(),
-                "proxy_override_domains": list(split.get("proxy_override_domains") or []),
-            }
-        elif split_mode == "custom_split":
-            effective_split = split
-        else:
-            effective_split = {"enabled": False}
-    else:
-        effective_split = split
+    effective_split = effective_split_rules(split, routing_profile, split_mode)
 
     tun_ipv6, strip_direct_aaaa = _resolve_tun_ipv6(settings, effective_split, direct_ipv6)
     if tun_mode:
@@ -349,9 +370,9 @@ def build_singbox_config(
         sb_tun = f"{base_tun}-sb" if not base_tun.endswith("-sb") else base_tun
         raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
         tun_addrs = list(settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]))
-        # Drop TUN IPv6 on IPv4-only hosts (auto) or when forced off so direct sockets never hit WSAEINVAL.
-        if not tun_ipv6:
-            tun_addrs = [a for a in tun_addrs if ":" not in str(a)] or ["172.19.0.1/30"]
+        # Capture IPv6 even when blocked so it cannot default to the physical NIC.
+        if not any(":" in str(a) for a in tun_addrs):
+            tun_addrs.append("fdfe:dcba:9876::1/126")
         inbounds.insert(
             0,
             {
@@ -369,6 +390,9 @@ def build_singbox_config(
 
     rs_defs, rs_tags = _collect_rule_sets(effective_split, settings)
     rules, final_ob = _build_sb_split_rules(effective_split, rs_tags, selector_tag)
+
+    if tun_mode and not tun_ipv6:
+        rules.insert(2, {"ip_version": 6, "action": "reject"})
 
     route: dict[str, Any] = {
         "rules": rules,
@@ -401,6 +425,9 @@ def build_singbox_config(
         "route": route,
         "experimental": experimental,
     }
+    if tun_mode and not tun_ipv6:
+        cfg["dns"]["rules"].insert(0, {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})
+        cfg["dns"]["strategy"] = "ipv4_only"
     return cfg, node_tag_map
 
 
@@ -417,8 +444,13 @@ def _build_xray_split_rules(split: dict[str, Any]) -> list[dict[str, Any]]:
 
     target = "direct" if mode == "blacklist" else "proxy"
 
-    if split.get("proxy_override_domains"):
-        rules.append({"type": "field", "domain": [f"domain:{d}" for d in split["proxy_override_domains"]], "outboundTag": "proxy"})
+    for kind, target_tag, values in _priority_rules(split):
+        if kind in ("domain", "suffix"):
+            prefix = "full:" if kind == "domain" else "domain:"
+            match = {"domain": [prefix + v for v in values]}
+        else:
+            match = {kind: values}
+        rules.append({"type": "field", **match, "outboundTag": target_tag})
 
     domains: list[str] = [f"domain:{d}" for d in (split.get("domain_suffix") or [])]
     ips: list[str] = list(split.get("ip_cidr") or [])
@@ -472,13 +504,11 @@ def _build_xray_dns(split: dict[str, Any]) -> dict[str, Any]:
     for gs in split.get("geosites") or []:
         domains.append(f"geosite:{gs.removeprefix('geosite-')}")
     servers: list[Any] = []
-    if split.get("proxy_override_domains"):
-        servers.append(
-            {
-                "address": "https://1.1.1.1/dns-query",
-                "domains": sorted({f"domain:{d}" for d in split["proxy_override_domains"]}),
-            }
-        )
+    for kind, target, values in _priority_rules(split):
+        if kind in ("domain", "suffix"):
+            prefix = "full:" if kind == "domain" else "domain:"
+            servers.append({"address": "localhost" if target == "direct" else "https://1.1.1.1/dns-query",
+                            "domains": [prefix + v for v in values]})
     if domains:
         servers.append(
             {
@@ -576,20 +606,7 @@ def build_xray_config(
     elif bind_ip:
         ob["sendThrough"] = bind_ip
 
-    if routing_profile == "ru_exit":
-        effective_split: dict[str, Any] = {"enabled": False}
-    elif is_relay:
-        if split_mode == "ru_direct_relay":
-            effective_split = {
-                **default_split_tun(),
-                "proxy_override_domains": list(split.get("proxy_override_domains") or []),
-            }
-        elif split_mode == "custom_split":
-            effective_split = split
-        else:
-            effective_split = {"enabled": False}
-    else:
-        effective_split = split
+    effective_split = effective_split_rules(split, routing_profile, split_mode)
 
     direct_ob: dict[str, Any] = {
         "tag": "direct",
@@ -604,13 +621,13 @@ def build_xray_config(
         base_tun = settings.get("tun_interface", "ga4ivpn-tun")
         xr_tun = f"{base_tun}-xr" if not base_tun.endswith("-xr") else base_tun
         raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
-        tun_ipv6, _ = _resolve_tun_ipv6(settings, effective_split, direct_ipv6)
+        tun_ipv6, strip_direct_aaaa = _resolve_tun_ipv6(settings, effective_split, direct_ipv6)
         tun_settings: dict[str, Any] = {
             "name": xr_tun,
             "MTU": min(9000, max(1280, int(raw_mtu))),
-            "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"] if tun_ipv6 else ["172.19.0.5/30"],
+            "gateway": ["172.19.0.5/30", "fdfe:dcba:9876::5/126"],
             "dns": ["1.1.1.1"],
-            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] if tun_ipv6 else ["0.0.0.0/1", "128.0.0.0/1"],
+            "autoSystemRoutingTable": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
         }
         if bind_interface:
             tun_settings["autoOutboundsInterface"] = bind_interface
@@ -619,7 +636,7 @@ def build_xray_config(
                 "tag": "tun-in",
                 "protocol": "tun",
                 "settings": tun_settings,
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+                "sniffing": {"enabled": True, "routeOnly": not tun_ipv6, "destOverride": ["http", "tls", "quic"]},
             }
         )
 
@@ -676,7 +693,19 @@ def build_xray_config(
         extra_outbounds.append(frag_ob)
 
     dns_cfg = {**_build_xray_dns(effective_split), "tag": "dns-internal"} if tun_mode else {"servers": ["https://1.1.1.1/dns-query"]}
-    if tun_mode and is_relay:
+    routing_rules = _build_xray_split_rules(effective_split) if tun_mode else []
+    dns_out = {"tag": "dns-out", "protocol": "dns"}
+    if tun_mode and not tun_ipv6:
+        routing_rules.insert(2, {"type": "field", "ip": ["::/0"], "outboundTag": "block"})
+        dns_cfg["queryStrategy"] = "UseIPv4"
+        dns_out["settings"] = {"rules": [{"action": "return", "qType": 28, "rCode": 0}]}
+    elif tun_mode and strip_direct_aaaa:
+        for i, server in enumerate(dns_cfg["servers"]):
+            if server == "localhost":
+                dns_cfg["servers"][i] = {"address": "localhost", "queryStrategy": "UseIPv4"}
+            elif isinstance(server, dict) and server.get("address") == "localhost":
+                server["queryStrategy"] = "UseIPv4"
+    if tun_mode:
         # Never retry a failed DoH lookup on a domain-specific system resolver.
         dns_cfg["disableFallbackIfMatch"] = True
         for server in dns_cfg["servers"]:
@@ -696,12 +725,12 @@ def build_xray_config(
             *([relay_ob] if relay_ob is not None else []),
             direct_ob,
             *extra_outbounds,
-            *([{"tag": "dns-out", "protocol": "dns"}] if tun_mode else []),
+            *([dns_out] if tun_mode else []),
             {"tag": "block", "protocol": "blackhole"},
         ],
         "routing": {
             "domainStrategy": "IPIfNonMatch",
-            "rules": _build_xray_split_rules(effective_split) if tun_mode else [],
+            "rules": routing_rules,
         },
     }
 

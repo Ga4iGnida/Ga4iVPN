@@ -157,8 +157,9 @@
           </div>
 
           <div class="field-block">
-            <div class="field-label">Быстрые пресеты (добавляют/снимают в полях формы):</div>
+            <div class="field-label">Пресеты · направление указано на кнопке, ручные правила сохраняются</div>
             <div id="splitPresetChips" class="chips"></div>
+            <div id="routeOverrides" class="chips"></div>
           </div>
 
           <div class="field-block">
@@ -200,7 +201,7 @@
           </div>
 
           <div class="field-block">
-            <label class="field-label" for="stOverride">Всегда через VPN, независимо от исключений</label>
+            <label class="field-label" for="stOverride">Через VPN · ниже приоритета точных правил соединений</label>
             <textarea id="stOverride" class="textarea sm" placeholder="chatgpt.com"></textarea>
           </div>
 
@@ -260,8 +261,8 @@
           <div class="row">
             <label class="field-label" for="ipv6Mode">IPv6 в TUN:</label>
             <select id="ipv6Mode" class="input select" aria-label="IPv6 в TUN">
-              <option value="auto">Авто (IPv4-only в split без IPv6 провайдера)</option>
-              <option value="off">Выкл (всегда IPv4-only TUN)</option>
+              <option value="auto">Авто (блокировать IPv6 в Split-TUN без IPv6 у провайдера)</option>
+              <option value="off">Выкл (перехватывать и блокировать IPv6 в TUN)</option>
               <option value="on">Вкл (dual-stack TUN, без AAAA на direct без IPv6)</option>
             </select>
           </div>

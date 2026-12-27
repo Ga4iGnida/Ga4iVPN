@@ -230,6 +230,11 @@ def diagnose(route, value):
             geo = next((t for t in rule.get("rule_set", []) if t in matches), None)
             if rule.get("ip_is_private") and not ip.is_global:
                 reason = "локальная сеть"
+            elif rule.get("action") == "reject" and rule.get("ip_version") == ip.version:
+                target, reason = "block", "IPv6 отключён"
+                break
+            elif host in rule.get("domain", []):
+                reason = "точный домен " + host
             elif suffix:
                 reason = "домен " + suffix
             elif cidr or geo:
@@ -238,7 +243,7 @@ def diagnose(route, value):
                 continue
             target = rule["outbound"]
             break
-        label = "DIRECT" if target == "direct" else "VPN"
+        label = {"direct": "DIRECT", "block": "BLOCK"}.get(target, "VPN")
         lines.append(f"{ip} → {label} · {reason} · базы: {', '.join(matches) or '—'}")
     if len(addresses) > 4:
         lines.append(f"Показано 4 из {len(addresses)} адресов")
