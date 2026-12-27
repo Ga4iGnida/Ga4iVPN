@@ -241,6 +241,73 @@
 
       <!-- TAB: AUTO-SWITCH -->
       <section class="tab" id="tab-auto">
+        <div class="card" id="balanceDeck">
+          <div class="row balanceHead">
+            <h2>Фоновый балансер</h2>
+            <label id="autoSwitch" class="switch" title="Применяется сразу">
+              <input type="checkbox" id="asEnabled" aria-label="Фоновый балансер" />
+              <b id="autoCaption">Выкл</b>
+            </label>
+            <span id="autoNotice" role="status"></span>
+            <div class="row balanceActions">
+              <button class="btn btn-gold" id="saveAutoBtn" title="Включение и выбор режима применяются сразу">Сохранить параметры</button>
+              <button class="btn" id="runBalancerBtn">Проверить сейчас</button>
+            </div>
+          </div>
+          <div class="balanceReadout">
+            <div class="row">
+              <strong id="autoProfile"></strong>
+              <span>Проверка <b id="checkClock">—</b></span>
+              <span>Сравнение <b id="compareClock">—</b></span>
+            </div>
+            <div id="balancerMetrics"></div>
+          </div>
+          <div class="balanceColumns">
+            <div class="balanceSetup">
+              <div class="row">
+                <label for="asMode">Режим</label>
+                <select id="asMode" class="input select">
+                  <option value="fastest">Самый быстрый</option>
+                  <option value="services">По сервисам</option>
+                  <option value="rotate">По кругу</option>
+                  <option value="manual">Вручную</option>
+                </select>
+              </div>
+              <label class="switch"><input type="checkbox" id="linkProfile" checked /> Менять режим вместе с бойцом</label>
+              <div class="balanceOptions">
+                <div class="tuneGrid">
+                <label class="tune">Проверка, с<input type="number" id="asInterval" class="input" min="15" max="600" /></label>
+                <label class="tune">Поиск Билли, с<input type="number" id="asCompareInterval" class="input" min="60" max="3600" /></label>
+                <label class="tune">Макс. пинг, мс<input type="number" id="asMaxPing" class="input" min="80" max="5000" /></label>
+                <label class="tune">Макс. джиттер, мс<input type="number" id="asMaxJitter" class="input" min="20" max="2000" /></label>
+                <label class="tune">Ошибок подряд<input type="number" id="asFailCount" class="input" min="1" max="10" /></label>
+                <label class="tune">Пауза после смены, с<input type="number" id="asCooldown" class="input" min="0" max="1800" /></label>
+                <label class="tune">Мин. скорость, Мбит/с<input type="number" id="asMinSpeed" class="input" min="0" max="1000" step="0.1" /></label>
+                </div>
+                <label class="switch"><input type="checkbox" id="asPerfCheck" checked /> Тест скорости и времени ответа · 256 КБ</label>
+                <label class="switch"><input type="checkbox" id="asCrossEngine" /> Переключаться между sing-box и Xray</label>
+                <div class="field-block" id="requiredServices">
+                  <div class="field-label">Обязательные сервисы для Вана · пустой выбор означает все пять</div>
+                  <div id="reqSvcChips" class="chips"></div>
+                </div>
+              </div>
+            </div>
+            <div class="balanceSide">
+              <div class="balanceOptions">
+                <label class="switch"><input type="checkbox" id="asGameMode" /> Игровой режим</label>
+                <div class="hint" id="gameStatus"></div>
+                <label class="field-block" id="gameList">
+                  <span class="field-label">Игры · одно имя .exe на строку</span>
+                  <textarea id="asGames" class="textarea sm" spellcheck="false" placeholder="PathOfExile.exe"></textarea>
+                </label>
+              </div>
+              <div class="field-block">
+                <h3>Решения балансера</h3>
+                <div id="balancerHistory" class="bal-history"></div>
+              </div>
+            </div>
+          </div>
+        </div>
         <div class="card">
           <h3>Общие настройки</h3>
           <label class="switch"><input type="checkbox" id="compactMode" /> Компактный классический вид (без аркадной темы и озвучки)</label>
@@ -248,16 +315,6 @@
           <label class="switch"><input type="checkbox" id="asRecovery" checked /> Автовосстановление соединения (после краша ядра, сна и смены сети)</label>
           <label class="switch"><input type="checkbox" id="asAutostart" /> Автозапуск с Windows (свёрнутым в трей, без UAC через Планировщик)</label>
           <label class="switch"><input type="checkbox" id="asAutoConnect" /> Подключаться автоматически при запуске приложения</label>
-          <label class="switch"><input type="checkbox" id="linkProfile" checked /> Менять режим балансера вместе с бойцом</label>
-          <div class="row">
-            <label class="field-label" for="asMode">Режим балансера:</label>
-            <select id="asMode" class="input select" aria-label="Режим балансера">
-              <option value="fastest">Самый быстрый (минимальный пинг + гистерезис)</option>
-              <option value="services">По сервисам (критичные сервисы + лучший Score)</option>
-              <option value="rotate">По кругу (ротация топ-3 здоровых серверов)</option>
-              <option value="manual">Вручную (без балансера — выбор сервера руками)</option>
-            </select>
-          </div>
           <div class="row">
             <label class="field-label" for="ipv6Mode">IPv6 в TUN:</label>
             <select id="ipv6Mode" class="input select" aria-label="IPv6 в TUN">
@@ -266,80 +323,11 @@
               <option value="on">Вкл (dual-stack TUN, без AAAA на direct без IPv6)</option>
             </select>
           </div>
-          <div class="hint">Балансер работает полностью в фоне в <code>daemon.py</code>. Нажмите кнопку с молнией или включите переключатель ниже — клиент сам будет следить за здоровьем и скоростью, без блокирующих окон.</div>
-        </div>
-        <div class="card">
-          <div class="row space-between">
-            <h2>Фоновый балансер</h2>
-            <label class="switch">
-              <input type="checkbox" id="asEnabled" />
-              <span>Включено</span>
-            </label>
-          </div>
-          <div class="hint" id="balancerMetrics"></div>
-          <div class="grid-2">
-            <label class="field-block">
-              <span class="field-label">Поиск быстрого сервера · Билли (сек)</span>
-              <input type="number" id="asCompareInterval" class="input" min="60" max="3600" />
-            </label>
-            <label class="field-block">
-              <span class="field-label">Интервал проверки (сек):</span>
-              <input type="number" id="asInterval" class="input" min="15" max="600" />
-            </label>
-            <label class="field-block">
-              <span class="field-label">Макс. пинг (мс):</span>
-              <input type="number" id="asMaxPing" class="input" min="80" max="5000" />
-            </label>
-            <label class="field-block">
-              <span class="field-label">Мин. скорость (Mbps):</span>
-              <input type="number" id="asMinSpeed" class="input" min="0" max="1000" step="0.1" />
-            </label>
-            <label class="field-block">
-              <span class="field-label">Макс. джиттер (мс):</span>
-              <input type="number" id="asMaxJitter" class="input" min="20" max="2000" />
-            </label>
-            <label class="field-block">
-              <span class="field-label">Ошибок подряд до переключения:</span>
-              <input type="number" id="asFailCount" class="input" min="1" max="10" />
-            </label>
-            <label class="field-block">
-              <span class="field-label">Пауза между переключениями (сек):</span>
-              <input type="number" id="asCooldown" class="input" min="0" max="1800" />
-            </label>
-          </div>
-          <label class="switch mt">
-            <input type="checkbox" id="asGameMode" />
-            Игровой режим · сохранять рабочее подключение во время игры
-          </label>
-          <div class="field-block">
-            <label class="field-label" for="asGames">Игровые процессы · одно имя .exe на строку</label>
-            <textarea id="asGames" class="textarea sm" spellcheck="false" placeholder="PathOfExile.exe"></textarea>
-            <div class="hint" id="gameStatus"></div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="asPerfCheck" checked />
-            <span>Включить <b>Performance Check</b> (замер скорости 256 KB, TTFB и джиттера)</span>
-          </label>
-          <label class="switch mt">
-            <input type="checkbox" id="asCrossEngine" />
-            <span>Разрешить переключение между <b>sing-box</b> ↔ <b>xray</b></span>
-          </label>
-          <div class="field-block mt">
-            <div class="field-label">Критичные сервисы <small>(если не выбрано ни одного — проверяются все 5)</small>:</div>
-            <div id="reqSvcChips" class="chips"></div>
-          </div>
-          <div class="row mt">
-            <button class="btn btn-gold" id="saveAutoBtn">Сохранить настройки</button>
-            <button class="btn" id="runBalancerBtn">Проверить сейчас в фоне</button>
+          <div class="row">
             <button class="btn" id="exportProfileBtn">Экспорт профиля</button>
             <button class="btn" id="importProfileBtn">Импорт профиля</button>
           </div>
-          <div class="field-block mt">
-            <div class="field-label">Последние действия балансера:</div>
-            <div id="balancerHistory" class="bal-history"></div>
-          </div>
         </div>
-
         <div class="card" id="updateCard">
           <h3>Микросервисы и ядра</h3>
           <div class="kv"><span>версия:</span><code id="appVersion">—</code></div>
@@ -730,4 +718,43 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .selected .node-badge{background:#0003;color:inherit}
 .bal-history{display:flex;flex-direction:column;gap:2px;max-height:130px;overflow:auto;font:11.5px Consolas,monospace;color:var(--muted)}
 .bal-hist-row{white-space:normal;overflow-wrap:anywhere;flex-shrink:0;line-height:1.45}
+
+#tab-auto .card{width:100%;max-width:1120px;flex-shrink:0;margin-inline:auto}
+#balanceDeck{gap:8px}
+#balanceDeck h2{font:19px Russo,sans-serif}
+.balanceHead{gap:10px 14px}
+.balanceActions{margin-left:auto;gap:8px;flex-wrap:nowrap}
+#autoSwitch{padding:6px 12px 6px 9px;min-width:94px;background:#303339;border:1px solid #676a70;box-shadow:inset 0 -2px #1a1c20;border-radius:3px}
+#autoSwitch:hover{border-color:var(--blue)}
+#autoSwitch input{height:20px;width:20px;accent-color:var(--green)}
+#autoSwitch b{font:15px Russo,sans-serif}
+#autoSwitch.on{background:#203729;border-color:#62946a;color:var(--green)}
+#autoSwitch.busy{color:var(--blue)}
+#autoNotice{font-size:13px;color:var(--muted)}
+#autoNotice.error,#balancerState.error{color:var(--red)}
+#balancerState.off,#balancerState.hold{color:var(--blue)}
+.balanceReadout{background:#0e1013;border:1px solid #393e43;border-left:4px solid var(--blue);padding:8px 14px;display:flex;flex-direction:column;gap:6px;color:#c3c6cb}
+.balanceReadout .row{gap:8px 26px}
+.balanceReadout b,#balancerMetrics{font:14px Consolas,monospace}
+.balanceReadout b{color:var(--white);margin-left:5px}
+#autoProfile{color:var(--blue);font:15px Russo,sans-serif}
+#balancerMetrics{font-size:13px;line-height:1.45}
+.balanceColumns{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:20px}
+.balanceSetup,.balanceSide,.balanceOptions{display:flex;flex-direction:column;min-width:0;gap:8px}
+.balanceSide{border-left:1px solid var(--border);padding-left:18px}
+#balanceDeck.inactive .balanceOptions{opacity:.65}
+#balanceDeck.inactive .balanceOptions:focus-within{opacity:1}
+.tuneGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px}
+.tune{display:flex;align-items:center;justify-content:space-between;gap:5px;color:#d4d6da;font-size:13px}
+.tune input{width:75px;flex-shrink:0;text-align:right;font:14px Consolas,monospace;padding:4px 5px}
+#asGames{height:82px;resize:vertical;line-height:1.3}
+#balanceDeck .bal-history{max-height:175px;font-size:12px;gap:6px;color:#c4c6ca}
+#balanceDeck .bal-hist-row{padding-bottom:5px;border-bottom:1px solid var(--border)}
+#balanceDeck .bal-hist-row:first-child{color:var(--white)}
+@media(max-width:940px){
+ .balanceActions{margin-left:0}
+ .balanceColumns{grid-template-columns:minmax(0,1fr);gap:12px}
+ .balanceSide{padding:10px 0 0;border-left:0;border-top:1px solid var(--border)}
+ .tuneGrid{column-gap:24px}
+}
 </style>

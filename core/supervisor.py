@@ -165,6 +165,26 @@ class Supervisor:
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def _balancer_schedule(self, auto, running):
+        """Remaining seconds on the watchdog's monotonic clock, independent of wall time."""
+        schedule = {"check_in_sec": None, "compare_in_sec": None}
+        if not running or not auto.get("enabled") or auto.get("mode") == "manual":
+            return schedule
+        if self._balancer_state in ("checking", "switching"):
+            return schedule
+        now = time.monotonic()
+        try:
+            interval = max(15, int(auto.get("interval_sec", 45)))
+        except (TypeError, ValueError, OverflowError):
+            interval = 45
+        check = 0 if self._deep_check_due or self._balancer_force else self._last_balance_mono + interval - now
+        if auto.get("mode") == "fastest" and not self._game_hold:
+            comparison = self._last_compare_ts + self._compare_interval(auto) - now
+            schedule["compare_in_sec"] = max(0, comparison)
+            check = min(check, comparison)
+        schedule["check_in_sec"] = max(0, check)
+        return schedule
+
     def get_status(self) -> dict[str, Any]:
         with self.lock:
             running = self.is_running()
@@ -217,6 +237,7 @@ class Supervisor:
                     "perf_check": bool(auto.get("perf_check", True)),
                     "state": self._balancer_state,
                     "game_hold": self._game_hold,
+                    **self._balancer_schedule(auto, running),
                     "last_run": self._balancer_last_run,
                     "last_action": self._balancer_last_action,
                     "history": list(self._balancer_history),

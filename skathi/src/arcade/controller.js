@@ -118,11 +118,89 @@ function applyCompact() {
   if (home) home.textContent = compactMode ? "GA4iVPN" : "♂ GA4iVPN";
   if (compactMode) stopSpeech();
 }
+let autoSaving = false;
+let clockSample = null;
+let clockStart = 0;
+
+function clockText(seconds, elapsed) {
+  if (!Number.isFinite(seconds)) return "—";
+  const left = Math.ceil(seconds - elapsed);
+  if (left <= 0) return "скоро";
+  return String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0");
+}
+
+function updateClocks(now = Date.now()) {
+  const bal = STATE.status?.balancer;
+  if (bal !== clockSample) {
+    clockSample = bal;
+    clockStart = now;
+  }
+  const elapsed = Math.max(0, now - clockStart) / 1000;
+  const active = STATE.daemonUp && STATE.status?.connected && bal?.enabled && bal.mode !== "manual";
+  const checking = ["checking", "switching"].includes(bal?.state);
+  const check = $("checkClock"), compare = $("compareClock");
+  if (check) check.textContent = !active ? "—" : checking ? "идёт" : clockText(bal.check_in_sec, elapsed);
+  if (compare) compare.textContent = !active ? "—" : bal.game_hold ? "пауза" :
+    bal.mode !== "fastest" ? "—" : checking ? "…" : clockText(bal.compare_in_sec, elapsed);
+}
+
 function showAutomation(auto) {
+  if (!auto) return;
+  const manual = auto.mode === "manual";
+  const on = !!auto.enabled && !manual;
   const box = $("asEnabled");
   if (box) {
-    box.checked = !!auto.enabled;
-    box.disabled = auto.mode === "manual";
+    if (!autoSaving) box.checked = on;
+    box.disabled = autoSaving || manual || !STATE.daemonUp || !!modeChange;
+  }
+  const toggle = $("autoSwitch");
+  toggle?.classList?.toggle("on", on && !autoSaving);
+  toggle?.classList?.toggle("busy", autoSaving);
+  if ($("autoCaption")) $("autoCaption").textContent = autoSaving ? "…" : on ? "Вкл" : "Выкл";
+  const notice = $("autoNotice");
+  const failed = auto.state === "degraded";
+  if (notice) {
+    notice.classList?.toggle("error", !!failed || !STATE.daemonUp);
+    notice.textContent = !STATE.daemonUp ? "Нет связи со службой" : autoSaving ? "Сохраняю…" :
+      manual ? "Выберите автоматический режим" : !on ? "Автоподбор выключен" :
+      auto.game_hold ? "Игра · смена на паузе" : auto.state === "switching" ? "Смена сервера" :
+      auto.state === "checking" ? "Проверка серверов…" : failed ? "Сбой · см. решения" :
+      STATE.status?.connected ? "Работает" : "Ожидает подключения";
+  }
+  $("balancerState")?.classList?.toggle("off", !on);
+  $("balancerState")?.classList?.toggle("hold", !!auto.game_hold);
+  $("balancerState")?.classList?.toggle("error", on && failed);
+  $("balanceDeck")?.classList?.toggle("inactive", !on);
+  if ($("autoProfile")) {
+    const profile = fighters[modeIndex(auto.mode)];
+    $("autoProfile").textContent = (linked ? profile.name + " · " : "") + profile.label;
+  }
+  updateClocks();
+}
+
+async function changeAutomation(input) {
+  if (autoSaving || modeChange || !STATE.daemonUp) return;
+  const want = input.checked;
+  const prev = STATE.status?.balancer || STATE.settings.auto_switch;
+  if (!prev || prev.mode === "manual") return showAutomation(prev);
+  autoSaving = true;
+  connectionRevision++;
+  showAutomation(prev);
+  try {
+    const res = await host.save_settings({auto_switch:{enabled:want}});
+    if (!res?.ok || res.settings?.auto_switch?.enabled !== want || res.status?.balancer?.enabled !== want) {
+      return toast(res?.error || "Служба не подтвердила смену режима", true);
+    }
+    STATE.settings.auto_switch = res.settings.auto_switch;
+    STATE.status = res.status;
+    toast(want ? "Балансер включён" : "Балансер выключен");
+  } catch {
+    toast("Нет ответа службы. Проверьте состояние балансера.", true);
+  } finally {
+    connectionRevision++;
+    autoSaving = false;
+    showAutomation(STATE.status?.balancer || prev);
+    if ($("hero")) renderHero();
   }
 }
 
@@ -135,16 +213,22 @@ function syncBalancerMode(trigger = false) {
   const request = (modeChange ? modeChange.then(send) : send())
     .then(res => {
       if (!res?.ok) return toast(res?.error || "Не удалось сменить режим", true);
+      if (res.status) STATE.status = res.status;
       if (res.settings) {
         STATE.settings.auto_switch = res.settings;
         selectedMode = mode;
-        showAutomation(res.settings);
+        showAutomation(res.status?.balancer || res.settings);
       }
-      if (res.status) STATE.status = res.status;
     })
     .catch(() => toast("Нет связи с ядром", true))
-    .finally(() => { if (modeChange === request) modeChange = null; });
+    .finally(() => {
+      if (modeChange === request) {
+        modeChange = null;
+        showAutomation(STATE.status?.balancer || STATE.settings?.auto_switch);
+      }
+    });
   modeChange = request;
+  if ($("asEnabled")) $("asEnabled").disabled = true;
   return request;
 }
 
@@ -452,6 +536,7 @@ function switchPanel(tab) {
   $("panelTitle").textContent = {import:"Импорт серверов",split:"Split-TUN",auto:"Настройки и автовыбор",logs:"Журнал"}[openTab] || "";
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + openTab));
   document.querySelectorAll("[data-open]").forEach(b => b.setAttribute("aria-expanded", String(b.dataset.open === openTab)));
+  if (openTab === "auto") updateClocks();
   if (openTab === "import") $("importText").focus();
   if (openTab === "logs") {
     if (logsView === "conns") void refreshConnections();
@@ -562,6 +647,7 @@ function renderHero() {
   if (typeof probe?.stability?.success_rate_7d === "number") perfParts.push(`пробы 7д ${probe.stability.success_rate_7d}%`);
   $("currentPing").title = [chainTitle, "HTTP 204 " + (ms == null ? "—" : ms + " мс"), ...perfParts].filter(Boolean).join(" · ");
   const bal = st.balancer || {};
+  showAutomation(st.balancer || STATE.settings?.auto_switch);
   const balEl = $("balancerState");
   if (balEl) {
     const modeLabel = {fastest: "Быстрый", services: "Сервисы", rotate: "Ротация", manual: "Ручной"}[bal.mode] || "Авто";
@@ -1147,7 +1233,7 @@ function renderLogs(lines) {
 
 let connectionRevision = 0;
 async function pollStatus() {
-  if (pending) return;
+  if (pending || autoSaving) return;
   _pollTick++;
   // Slow down polling to every ~15s when hidden in system tray to save CPU/disk/battery.
   if (host.is_window_hidden?.() && _pollTick % 5 !== 0) return;
@@ -1705,6 +1791,8 @@ async function init() {
     }
   };
 
+  if ($("asEnabled")) $("asEnabled").onchange = e => changeAutomation(e.target);
+
   if ($("asRecovery")) $("asRecovery").onchange = async (e) => {
     const want = e.target.checked;
     const res = await host.save_settings({ auto_recovery: want });
@@ -1960,13 +2048,8 @@ async function init() {
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
     };
     const req = [...document.querySelectorAll("#reqSvcChips .chip.active")].map(c => c.dataset.sid);
-    const chosenMode = ($("asMode")?.value && BALANCER_MODES.includes($("asMode").value)) ? $("asMode").value : activeMode();
     const res = await host.save_settings({
-      auto_recovery: $("asRecovery") ? $("asRecovery").checked : true,
-      auto_connect: $("asAutoConnect") ? $("asAutoConnect").checked : false,
       auto_switch: {
-        enabled: document.getElementById("asEnabled").checked,
-        mode: chosenMode,
         game_mode: $("asGameMode").checked,
         game_processes: linesToArr($("asGames").value),
         perf_check: document.getElementById("asPerfCheck").checked,
@@ -1984,7 +2067,7 @@ async function init() {
     if (!res.ok) return toast(res.error || "Не удалось сохранить настройки", true);
     STATE.settings = res.settings;
     if (res.status) STATE.status = res.status;
-    showAutomation(res.settings.auto_switch);
+    showAutomation(res.status?.balancer || res.settings.auto_switch);
     toast("Настройки балансера сохранены ♂");
   });
 
@@ -2114,7 +2197,11 @@ async function init() {
     void checkUpdate(true);
   }
 
-  return setInterval(pollStatus, 3000);
+  let ticks = 0;
+  return setInterval(() => {
+    if (++ticks % 3 === 0) void pollStatus();
+    if (openTab === "auto" && !host.is_window_hidden?.()) updateClocks();
+  }, 1000);
 }
 
 
