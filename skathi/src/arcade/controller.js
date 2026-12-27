@@ -568,7 +568,7 @@ function formatBalHistory(history) {
 
 function renderBalancerHistory(history) {
   const el = $("balancerHistory");
-  if (!el) return;
+  if (!el || typeof el.replaceChildren !== "function" || typeof document.createElement !== "function") return;
   const lines = formatBalHistory(history);
   if (!lines.length) {
     el.replaceChildren(element("div", "hint", "Пока пусто."));
