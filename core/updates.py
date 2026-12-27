@@ -1,7 +1,6 @@
-"""Check GitHub Releases for newer Ga4iVPN versions (read-only, never auto-executes)."""
+"""GitHub release checks, verified downloads and staged installer handoff."""
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import os
@@ -19,7 +18,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.9.2"
+FALLBACK_VERSION = "2.9.3"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
@@ -55,25 +54,7 @@ def _set_progress(**kw: Any) -> None:
         _progress.update(kw)
 
 
-@functools.lru_cache(maxsize=1)
-def _git_tag_version() -> str:
-    if not (ROOT_DIR / ".git").exists():
-        return ""
-    try:
-        r = subprocess.run(
-            ["git", "-C", str(ROOT_DIR), "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*", "HEAD"],
-            capture_output=True, text=True, timeout=2,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        tag = r.stdout.strip().lstrip("vV")
-        return tag if r.returncode == 0 and re.fullmatch(r"\d+\.\d+\.\d+", tag) else ""
-    except Exception:
-        return ""
-
-
 def get_current_version() -> str:
-    if tag := _git_tag_version():
-        return tag
     try:
         if SK_CONFIG.is_file():
             ver = str(json.loads(SK_CONFIG.read_text(encoding="utf-8")).get("version") or "").strip()
@@ -189,7 +170,10 @@ def download_and_verify_update(
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Download latest release zip with progress and verify SHA-256 (never auto-executes)."""
-    _set_progress(state="checking", downloaded=0, total=0, version="", path="", sha256="", error="")
+    with _PROGRESS_LOCK:
+        if _progress["state"] in {"checking", "downloading", "verifying", "installing"}:
+            return {"ok": False, "error": "Обновление уже выполняется"}
+        _progress.update(state="checking", downloaded=0, total=0, version="", path="", sha256="", error="")
     info = check_for_update(force=True)
     if not info.get("ok"):
         err = info.get("error") or "Не удалось проверить обновления"
@@ -208,10 +192,10 @@ def download_and_verify_update(
         _set_progress(state="error", error=err)
         return {"ok": False, "error": err}
 
-    target_dir.mkdir(parents=True, exist_ok=True)
     dest = target_dir / asset_name
     part = target_dir / f".{asset_name}.part"
     try:
+        target_dir.mkdir(parents=True, exist_ok=True)
         with requests.Session() as sess:
             sess.trust_env = False
             with sess.get(sha_url, timeout=timeout, stream=True) as sr:
@@ -278,111 +262,72 @@ def download_and_verify_update(
         return {"ok": False, "error": err}
 
 
-def _ps_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+def _extract(archive, stage, expected, version):
+    from .updater import checked, verify_release
+
+    with archive.open("rb") as stream:
+        if not re.fullmatch("[a-f0-9]{64}", expected) or hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError("Контрольная сумма архива изменилась")
+        stream.seek(0)
+        prefix = f"Ga4iVPN-{version}-win-x64/"
+        with zipfile.ZipFile(stream) as zf:
+            if sum(item.file_size for item in zf.infolist()) > 1024**3:
+                raise ValueError("Слишком большой архив")
+            for item in zf.infolist():
+                if not item.filename.startswith(prefix):
+                    raise ValueError("Неверная структура архива")
+                path = checked(stage / prefix, item.filename[len(prefix):])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(item) as src, path.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+    root = stage / prefix
+    verify_release(root)
+    if json.loads((root / "skathi/sk.config.json").read_text("utf-8"))["version"] != version:
+        raise ValueError("Версия архива не совпадает с релизом")
+    return root
 
 
 def install_update_and_restart(zip_path: Path, expected_sha256: str, *, downloads_dir: Path) -> dict[str, Any]:
-    """Re-verify SHA-256, stage extraction safely, and spawn detached updater preserving data/."""
-    if os.name != "nt":
-        return {"ok": False, "error": "Автоустановка поддерживается только на Windows"}
+    """The daemon only shuts down after the independent installer signals readiness."""
+    stage = proc = None
+    with _PROGRESS_LOCK:
+        if _progress["state"] != "ready":
+            return {"ok": False, "error": "Обновление не готово или уже запущено"}
+        version = _progress["version"]
+        _progress.update(state="installing", error="")
     try:
-        resolved_zip = zip_path.resolve(strict=True)
-        if not resolved_zip.is_relative_to(downloads_dir.resolve()):
-            return {"ok": False, "error": "Недопустимый путь архива обновления"}
-    except OSError:
-        return {"ok": False, "error": "Архив обновления не найден"}
-
-    expected = (expected_sha256 or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", expected):
-        return {"ok": False, "error": "Отсутствует проверенная контрольная сумма SHA-256"}
-
-    _set_progress(state="installing", error="")
-    stage_dir: Path | None = None
-    try:
-        with resolved_zip.open("rb") as fh:
-            actual = hashlib.file_digest(fh, "sha256").hexdigest()
-        if actual != expected:
-            err = "Контрольная сумма архива изменилась — установка отменена"
-            _set_progress(state="error", error=err)
-            return {"ok": False, "error": err}
-
-        stage_dir = Path(tempfile.mkdtemp(prefix="ga4ivpn-upd-")).resolve()
-        with zipfile.ZipFile(resolved_zip) as zf:
-            for member in zf.infolist():
-                target = (stage_dir / member.filename).resolve()
-                if not target.is_relative_to(stage_dir):
-                    raise ValueError(f"Небезопасный путь в архиве: {member.filename}")
-            zf.extractall(stage_dir)
-
-        entries = [p for p in stage_dir.iterdir() if p.is_dir()]
-        src_root = entries[0] if len(entries) == 1 and (entries[0] / "start.bat").is_file() else stage_dir
-        if not (src_root / "start.bat").is_file() or not (src_root / "skathi" / "dist" / "release" / "Ga4iVPN.exe").is_file():
-            raise ValueError("В архиве отсутствуют обязательные файлы Ga4iVPN")
-        if (src_root / "data").exists():
-            raise ValueError("В архиве обнаружена папка data — установка отменена")
-
-        script_path = stage_dir / "_apply_update.ps1"
-        dst_root = ROOT_DIR.resolve()
-        ps_script = f"""$ErrorActionPreference = 'Stop'
-$src = {_ps_quote(str(src_root))}
-$dst = {_ps_quote(str(dst_root))}
-$stage = {_ps_quote(str(stage_dir))}
-$daemonPid = {os.getpid()}
-$deadline = (Get-Date).AddSeconds(25)
-while ((Get-Date) -lt $deadline) {{
-    $alive = $false
-    if (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue) {{ $alive = $true }}
-    $prefix = $dst.TrimEnd('\\') + '\\'
-    $holders = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{
-        $_.ProcessId -ne $PID -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
-    }})
-    if ($holders.Count -gt 0) {{ $alive = $true }}
-    if (-not $alive) {{ break }}
-    Start-Sleep -Milliseconds 300
-}}
-Start-Sleep -Milliseconds 400
-& robocopy.exe $src $dst /E /XD data /R:6 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
-if ($LASTEXITCODE -ge 8) {{ exit $LASTEXITCODE }}
-$pyw = Join-Path $dst 'runtime\\pythonw.exe'
-$launcher = Join-Path $dst 'launcher.py'
-if ((Test-Path -LiteralPath $pyw) -and (Test-Path -LiteralPath $launcher)) {{
-    Start-Process -FilePath $pyw -ArgumentList @($launcher) -WorkingDirectory $dst
-}} else {{
-    Start-Process -FilePath (Join-Path $dst 'start.bat') -WorkingDirectory $dst
-}}
-Start-Sleep -Milliseconds 300
-Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-"""
-        script_path.write_text(ps_script, encoding="utf-8-sig")
-        flags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version) or parse_version(version) <= parse_version(get_current_version()):
+            raise ValueError("Требуется более новая версия")
+        if zip_path.resolve(strict=True).parent != downloads_dir.resolve():
+            raise ValueError("Недопустимый путь архива")
+        stage = Path(tempfile.mkdtemp(prefix="ga4ivpn-upd-")).resolve()
+        src = _extract(zip_path, stage, expected_sha256, version)
+        data = downloads_dir.resolve().parent
+        proc = subprocess.Popen(
+            [str(src / "runtime/python.exe"), "-I", "-B", str(src / "core/updater.py"),
+             "--auto", "--target", str(ROOT_DIR), "--data", str(data)],
+            cwd=src, creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True,
         )
-        subprocess.Popen(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script_path),
-            ],
-            cwd=str(stage_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-            close_fds=True,
-        )
+        deadline = time.monotonic() + 40
+        while not (stage / "ready").exists():
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("Установщик не подтвердил запуск. См. data/logs/update.log")
+            time.sleep(.1)
+        (stage / "go").touch()
         return {"ok": True, "restarting": True}
     except Exception as exc:
-        if stage_dir and stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
-        err = f"Не удалось установить обновление: {exc}"
-        _set_progress(state="error", error=err)
-        return {"ok": False, "error": err}
+        if proc and proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+        if stage:
+            shutil.rmtree(stage, ignore_errors=True)
+        try:
+            log = downloads_dir.parent / "logs/update.log"
+            log.parent.mkdir(exist_ok=True, parents=True)
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} staging failed: {exc}\n")
+        except (ValueError, OSError):
+            pass
+        error = f"Не удалось начать установку: {exc}"
+        _set_progress(state="error", error=error)
+        return {"ok": False, "error": error}

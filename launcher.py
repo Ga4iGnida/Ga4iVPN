@@ -74,7 +74,7 @@ def _spawn_service(name):
     return proc, log
 
 
-def _wait_service(proc, name, log, ready):
+def _wait_service(proc, log, name, ready):
     deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
         if ready(proc.pid):
@@ -145,11 +145,15 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
 
     def finish_probe():
         if started_probe:
-            _wait_service(started_probe[0], "probe_service", started_probe[1], lambda pid: health(17778, "ga4ivpn-probe"))
+            _wait_service(*started_probe, "probe_service", lambda pid: health(17778, "ga4ivpn-probe"))
 
     if ctypes.windll.shell32.IsUserAnAdmin():
-        start_services(ensure_probe=False)
-        finish_probe()
+        try:
+            start_services(ensure_probe=False)
+            finish_probe()
+        except Exception:
+            cleanup_probe()
+            raise
         return True
     daemon_up = health(17777, "ga4ivpn-daemon")
     # When started via Windows autostart (--minimized), give the ONLOGON elevated task a few seconds
@@ -179,6 +183,8 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
         ]
 
     elevated_args = [str(ROOT / "launcher.py"), "--services", "--no-probe", "--data-dir", str(DATA_DIR)]
+    if "--post-update" in sys.argv:
+        elevated_args.append("--quiet-errors")
     user_sid = get_current_user_sid()
     if user_sid:
         elevated_args.extend(["--user-sid", user_sid])
@@ -253,7 +259,7 @@ def show_gui(minimized: bool = False):
                 handle, pid = found
                 ui.SetForegroundWindow(wt.HWND(handle))
                 logging.info("Confirmed visible GUI PID %s HWND %s", pid, handle)
-                return
+                return proc
             if proc.poll() is not None:
                 break
             time.sleep(.05)
@@ -277,6 +283,9 @@ if __name__ == "__main__":
     rotate_log(LOGS / "launcher.log", max_bytes=1_000_000, backups=2)
     logging.basicConfig(filename=LOGS / "launcher.log", encoding="utf-8", level=logging.INFO,
                         format="%(asctime)s %(process)d %(message)s")
+    post_update = "--post-update" in sys.argv[1:]
+    gui = None
+    own_services = False
     try:
         if "--services" in sys.argv[1:]:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -289,10 +298,36 @@ if __name__ == "__main__":
                 raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
             get_or_create_token()
             minimized = "--minimized" in sys.argv[1:]
+            if post_update and (find_gui() or health(17777)):
+                raise RuntimeError("Обнаружена работающая копия Ga4iVPN")
             if request_services(wait_for_autostart_daemon=minimized):
-                show_gui(minimized=minimized)
+                own_services = post_update
+                gui = show_gui(minimized=minimized)
+                if post_update:
+                    expected = sys.argv[sys.argv.index("--post-update") + 1]
+                    for _ in range(3):
+                        time.sleep(.65)
+                        boot = api_request(DAEMON_URL, "GET", "/api/bootstrap", timeout=4)
+                        if (not gui or gui.poll() is not None or not find_gui(gui.pid, visible=True)
+                                or not boot.get("ok") or boot.get("version") != expected
+                                or not health(17778, "ga4ivpn-probe")):
+                            raise RuntimeError("Проверка окна или служб после обновления не пройдена")
+                    logging.info("Update health check passed: %s", expected)
+            elif post_update:
+                raise RuntimeError("Запуск отменён")
     except Exception as exc:
         logging.exception("Launch failed")
-        ui.MessageBoxW(None, str(exc), "Ga4iVPN", 16)
+        if post_update:
+            if own_services:
+                api_request(DAEMON_URL, "POST", "/api/shutdown", {}, timeout=5)
+            if gui and gui.poll() is None:
+                gui.terminate()
+                gui.wait(timeout=5)
+            for _ in range(40):
+                if not health(17777) and not health(17778):
+                    break
+                time.sleep(.2)
+        elif "--quiet-errors" not in sys.argv:
+            ui.MessageBoxW(None, str(exc), "Ga4iVPN", 16)
         raise
 

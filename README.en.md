@@ -50,6 +50,12 @@ The [installer](packaging/install.ps1) places the app in `%ProgramFiles%\Ga4iVPN
 
 </details>
 
+### Upgrading from 2.9.2
+
+If the old updater closes without installing, exit from the tray and extract the verified new ZIP into a **separate directory**. Run **upgrade-2.9.2.bat** there (as administrator for Program Files), enter the old folder containing **start.bat** and press Enter. Approve the service prompt and wait for your server list. The old folder name may still include the previous version number.
+
+From 2.9.3 onward use the in-app updater. It verifies SHA-256, backs up changed files and profile data under data/backups, checks the window and services and restores the previous files on installation failure. See data/logs/update.log for errors. Backups contain private settings.
+
 ## First connection
 
 **Have a subscription URL?** Copy it and click **Вставить из буфера и подключиться** (paste and connect) on the empty server screen. The client imports the list and starts server selection.

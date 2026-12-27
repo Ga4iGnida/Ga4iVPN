@@ -1591,7 +1591,7 @@ async function init() {
         }
       }
     }
-    show("Установка и перезапуск…", 100);
+    show("Распаковка и проверка установщика…", 100);
     if (stEl) stEl.textContent = "Установка и перезапуск…";
     const applied = await host.apply_update();
     if (!applied?.ok) {

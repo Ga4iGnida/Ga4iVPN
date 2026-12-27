@@ -44,7 +44,6 @@ from core.store import DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, Store
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
-    _ps_quote,
     check_for_update,
     download_and_verify_update,
     get_current_version,
@@ -561,6 +560,10 @@ def _is_allowed_open_path(raw_path: str) -> Path | None:
     if any(target == r or target.is_relative_to(r) for r in allowed_roots) and target.exists():
         return target
     return None
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 class DaemonHandler(BaseHTTPRequestHandler):
