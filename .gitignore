@@ -22,3 +22,8 @@ skathi/web/
 *.tmp
 .DS_Store
 Thumbs.db
+
+# Generated when the portable updater runs in a source checkout
+/runtime/
+/manifest.json
+/packaging/*-source.zip

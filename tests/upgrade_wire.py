@@ -1,4 +1,4 @@
-"""Exercise the actual ZIP on a disposable v2.9.2 installation. No TUN, UI or UAC on CI."""
+"""Exercise the actual ZIP on a disposable previous installation. No TUN, UI or UAC on CI."""
 import hashlib
 import json
 import os
@@ -11,7 +11,10 @@ import zipfile
 
 from core import updater, updates
 
-BASE = "5b2be1fb7dad0039957804c931e67c6ea9d62c55b60d1775ac1d82c92fca2625"
+BASES = {
+    "2.9.2": "5b2be1fb7dad0039957804c931e67c6ea9d62c55b60d1775ac1d82c92fca2625",
+    "2.9.3": "210e1aa17e3c5bcfd03458254d91b48e870087468f376d6c02f4ff417b74697a",
+}
 
 
 def smoke(dst, data, expected):
@@ -29,13 +32,14 @@ print(updates.get_current_version())
 
 
 def exercise(old, new):
-    assert updater.digest(old) == BASE
+    before = old.stem.split("-")[1]
+    assert updater.digest(old) == BASES[before]
     with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp) / "Переход с 2.9.2"
+        root = Path(temp) / f"Переход с {before}"
         with zipfile.ZipFile(old) as z:
             z.extractall(root)
         dst = root / old.stem
-        assert updater.version(dst) == "2.9.2"
+        assert updater.version(dst) == before
         version = new.stem.split("-")[1]
         src = updates._extract(new, root / "new", updater.digest(new), version)
         data = dst / "data"
@@ -45,8 +49,8 @@ def exercise(old, new):
             updater.install(src, dst, data, updater.verify_release(src), data / "backup")
         assert updater.verify_release(dst) == updater.verify_release(src)
         assert not json.loads((data / "settings.json").read_text())["auto_connect"]
-        assert updater.version(data / "backup/files") == "2.9.2"
-        print("Verified upgrade from v2.9.2 to", version)
+        assert updater.version(data / "backup/files") == before
+        print(f"Verified upgrade from v{before} to", version)
 
 
 if __name__ == "__main__":

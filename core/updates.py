@@ -18,7 +18,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.9.3"
+FALLBACK_VERSION = "2.9.4"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
@@ -125,7 +125,7 @@ def check_for_update(current: str | None = None, timeout: float = 8.0, *, force:
     if not html_url.startswith(REPO_WEB_PREFIX):
         html_url = f"{REPO_WEB_PREFIX}releases"
 
-    asset_name = ""
+    asset_name = f"Ga4iVPN-{latest}-win-x64.zip"
     asset_url = ""
     asset_size = 0
     sha256_url = ""
@@ -134,13 +134,11 @@ def check_for_update(current: str | None = None, timeout: float = 8.0, *, force:
             continue
         name = str(asset.get("name") or "")
         url = str(asset.get("browser_download_url") or "")
-        if not url.startswith(DOWNLOAD_PREFIX):
+        if url != f"{DOWNLOAD_PREFIX}{tag}/{name}":
             continue
-        low = name.lower()
-        if low.endswith(".sha256"):
+        if name == asset_name + ".sha256":
             sha256_url = url
-        elif low.endswith("win-x64.zip") or (not asset_url and low.endswith(".zip")):
-            asset_name = name
+        elif name == asset_name:
             asset_url = url
             asset_size = int(asset.get("size") or 0)
 

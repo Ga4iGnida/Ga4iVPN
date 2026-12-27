@@ -944,9 +944,9 @@ async function checkUpdate(silent = false) {
       if (badge) {
         badge.classList.add("available");
         badge.textContent = `↑ v${res.latest}`;
-        badge.title = `Доступно обновление ${res.latest} · Нажмите, чтобы скопировать ссылку`;
+        badge.title = `Доступно обновление ${res.latest} · Нажмите, чтобы открыть обновление`;
       }
-      if (statusEl) statusEl.textContent = `Доступна ${res.latest} (проверьте SHA-256)`;
+      if (statusEl) statusEl.textContent = `Доступна ${res.latest} · SHA-256 проверяется автоматически`;
       if (copyBtn) copyBtn.classList.toggle("hidden", !lastUpdateUrl);
       if ($("downloadUpdateBtn")) $("downloadUpdateBtn").classList.toggle("hidden", !res.asset_url || !res.sha256_url);
       toast(`Доступно обновление Ga4iVPN ${res.latest}`);
@@ -1561,10 +1561,19 @@ async function init() {
         barWrap?.classList.add("hidden");
         return toast(start?.error || "Ошибка загрузки обновления", true);
       }
+      let missing = 0;
       while (true) {
         await new Promise(r => setTimeout(r, 300));
         const resp = await host.get_update_progress();
         const p = resp?.progress || {};
+        if (!p.state || p.state === "idle") {
+          if (++missing < 5) continue;
+          barWrap?.classList.add("hidden");
+          const msg = "Нет данных о загрузке. Проверьте связь со службой и повторите попытку.";
+          if (stEl) stEl.textContent = msg;
+          return toast(msg, true);
+        }
+        missing = 0;
         if (p.state === "checking") {
           show("Проверка релиза…", 0);
         } else if (p.state === "downloading") {
@@ -1592,7 +1601,7 @@ async function init() {
       }
     }
     show("Распаковка и проверка установщика…", 100);
-    if (stEl) stEl.textContent = "Установка и перезапуск…";
+    if (stEl) stEl.textContent = "Дождитесь открытия установщика";
     const applied = await host.apply_update();
     if (!applied?.ok) {
       barWrap?.classList.add("hidden");

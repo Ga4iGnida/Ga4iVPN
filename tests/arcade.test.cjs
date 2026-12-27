@@ -90,3 +90,13 @@ test("geo status shows retry, recovery and disconnected state", () => {
   context.renderGeo();
   assert.match(el.textContent, /при подключении/);
 });
+
+test("update badge points to the updater and reports automatic verification", async () => {
+  const {context} = setup(() => ({ok:true,current:"2.9.3",latest:"2.9.4",available:true,
+    url:"release",asset_url:"archive",sha256_url:"checksum"}));
+  const badge = {classList:{add(){}}}, status = {};
+  context.document.getElementById = id => ({updateBadge:badge,updateStatus:status})[id];
+  await context.checkUpdate();
+  assert.match(badge.title, /открыть обновление/);
+  assert.match(status.textContent, /автоматически/);
+});

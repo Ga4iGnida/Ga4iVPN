@@ -81,6 +81,20 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 updates._extract(path, self.src, checksum, "2.9.3")
 
+    def test_matching_archive_and_checksum_only(self):
+        tag = "v2.9.4"
+        name = "Ga4iVPN-2.9.4-win-x64.zip"
+        prefix = updates.DOWNLOAD_PREFIX + tag + "/"
+        assets = [dict(name=n, browser_download_url=prefix+n) for n in
+                  (name, name+".sha256", "other-win-x64.zip", "other.sha256")]
+        assets.append(dict(name=name, browser_download_url=updates.DOWNLOAD_PREFIX+"v2.9.2/"+name))
+        with patch.object(updates, "_cache", None), patch.object(updates.requests, "Session") as session:
+            resp = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            resp.iter_content.return_value = [json.dumps({"tag_name": tag, "assets": assets}).encode()]
+            result = updates.check_for_update("2.9.3")
+        self.assertEqual(result["asset_url"], prefix+name)
+        self.assertEqual(result["sha256_url"], prefix+name+".sha256")
+
     def test_version_ignores_git(self):
         with patch.object(updates, "SK_CONFIG", self.src / updater.CONFIG), \
              patch("subprocess.run", side_effect=AssertionError):
