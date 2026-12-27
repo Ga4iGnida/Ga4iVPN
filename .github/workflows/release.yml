@@ -176,7 +176,7 @@ jobs:
           & "$root\runtime\python.exe" -c "import runpy,unittest,sys; cases=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for f in ('test_relay_wire.py','test_wfp.py','test_geo.py') for c in runpy.run_path('tests/'+f).values() if isinstance(c,type) and issubclass(c,unittest.TestCase)); r=unittest.TextTestRunner(verbosity=2).run(cases); sys.exit(not r.wasSuccessful() or bool(r.skipped) or not r.testsRun)"
           $previous = Join-Path $env:RUNNER_TEMP 'Ga4iVPN-2.9.2-win-x64.zip'
           Invoke-WebRequest 'https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v2.9.2/Ga4iVPN-2.9.2-win-x64.zip' -OutFile $previous
-          python -c "import runpy;runpy.run_path('tests/upgrade_wire.py',run_name='__main__')" $previous $zip
+          & "$root\runtime\python.exe" -c "import runpy;runpy.run_path('tests/upgrade_wire.py',run_name='__main__')" $previous $zip
           New-Item -ItemType Directory -Path out
           Copy-Item -LiteralPath $zip,"$zip.sha256" -Destination out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
