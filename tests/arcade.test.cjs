@@ -201,3 +201,33 @@ test("hero distinguishes 204 latency, jitter and service timings when automation
   assert.match(fields.balancerMetrics.textContent, /100 мс.*1 мс.*5.91.*462 мс.*5\/5/);
   assert.equal(fields.currentPing.textContent, "100 мс");
 });
+
+test("game hold shows the matched process and leaves VPN connected", () => {
+  const {context, calls} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  context.STATE.status = {connected:true,node_id:"a",balancer:{mode:"fastest",enabled:true,game_hold:"PathOfExile.exe"}};
+  vm.runInContext("renderServicesStrip=()=>{}; renderHero()", context);
+  assert.match(fields.balancerState.textContent, /Игра/);
+  assert.match(fields.gameStatus.textContent, /PathOfExile.exe/);
+  context.STATE.status.balancer.game_hold = "";
+  context.renderHero();
+  assert.doesNotMatch(fields.gameStatus.textContent, /PathOfExile.exe/);
+  assert.equal(calls.length, 0);
+});
+
+test("game preferences save names without triggering a network scan", async () => {
+  const {context, calls} = setup(() => ({ok:true,settings:{auto_switch:{enabled:true,mode:"fastest"}}}));
+  const fields = {asGames:{value:"Game.exe\r\n\n PathOfExile.exe "},asGameMode:{checked:true}};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  context.document.querySelectorAll = () => [];
+  const start = code.indexOf('document.getElementById("saveAutoBtn").onclick');
+  const end = code.indexOf('document.getElementById("runBalancerBtn").onclick',start);
+  vm.runInContext("withBusy = (_, fn) => fn();" + code.slice(start,end),context);
+  await fields.saveAutoBtn.onclick({});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "save_settings");
+  const auto = calls[0][1].auto_switch;
+  assert.equal(auto.game_mode,true);
+  assert.deepEqual([...auto.game_processes],["Game.exe","PathOfExile.exe"]);
+});

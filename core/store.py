@@ -126,6 +126,11 @@ def default_settings() -> dict[str, Any]:
             "interval_sec": 45,
             "compare_interval_sec": 300,
             "user_paused": False,
+            "game_mode": False,
+            "game_processes": [
+                "PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExileSteam.exe",
+                "PathOfExile_x64Steam.exe", "PathOfExile2.exe", "PathOfExile2Steam.exe",
+            ],
             "max_avg_ping_ms": 450,
             "fail_threshold": 2,
             "cooldown_sec": 150,
@@ -367,7 +372,7 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                 raise ValueError("auto_switch должен быть объектом")
             nxt = dict(cur["auto_switch"])
             for ak, av in v.items():
-                if ak in ("enabled", "perf_check", "allow_cross_engine", "user_paused"):
+                if ak in ("enabled", "perf_check", "allow_cross_engine", "user_paused", "game_mode"):
                     if not isinstance(av, bool):
                         raise ValueError(f"auto_switch.{ak} должен быть bool")
                     nxt[ak] = av
@@ -375,6 +380,15 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     if av not in ("fastest", "services", "rotate", "manual"):
                         raise ValueError("Неверный режим балансера")
                     nxt[ak] = av
+                elif ak == "game_processes":
+                    if not isinstance(av, list) or len(av) > 128:
+                        raise ValueError("Укажите до 128 имён игровых процессов")
+                    games = {}
+                    for name in av:
+                        if not isinstance(name, str) or not re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]{1,251}\.exe', name.strip(), re.I):
+                            raise ValueError("Для игры укажите имя файла .exe без пути")
+                        games.setdefault(name.strip().casefold(), name.strip())
+                    nxt[ak] = list(games.values())
                 elif ak == "compare_interval_sec":
                     nxt[ak] = _clamp_int(av, 60, 3600, ak)
                 elif ak == "interval_sec":
@@ -395,6 +409,8 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     nxt[ak] = [s for s in av if isinstance(s, str) and s in allowed_service_ids]
                 else:
                     raise ValueError(f"Неизвестный ключ auto_switch.{ak}")
+            if nxt.get("game_mode") and not nxt.get("game_processes"):
+                raise ValueError("Добавьте хотя бы один процесс для игрового режима")
             if nxt["mode"] == "manual":
                 nxt["enabled"] = False
             elif "enabled" in v and "user_paused" not in v:

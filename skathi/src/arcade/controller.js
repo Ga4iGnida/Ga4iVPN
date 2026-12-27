@@ -568,6 +568,7 @@ function renderHero() {
     if (!STATE.daemonUp) balEl.textContent = "";
     else if (bal.mode === "manual") balEl.textContent = "Ручной · авто выкл";
     else if (!bal.enabled) balEl.textContent = modeLabel + " · авто выкл";
+    else if (bal.game_hold) balEl.textContent = "Игра · смена на паузе";
     else if (bal.state === "checking") balEl.textContent = `Авто (${modeLabel}) · проверка…`;
     else if (bal.state === "switching") balEl.textContent = `Авто (${modeLabel}) · переключение…`;
     else balEl.textContent = "Авто · " + modeLabel + (bal.state === "degraded" ? " · сбой" : "");
@@ -577,6 +578,9 @@ function renderHero() {
       : (bal.enabled ? `Фоновый балансер (${modeLabel}, perf=${bal.perf_check ? "ON" : "OFF"})` : "");
     balEl.title = [baseTip, ...histLines].filter(Boolean).join("\n");
   }
+  if ($("gameStatus")) $("gameStatus").textContent = bal.game_hold
+    ? "Плановая смена отложена · " + bal.game_hold
+    : "Во время игры остаются лёгкие проверки и восстановление при потере связи.";
   renderBalancerHistory(bal.history);
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
   if ($("updateBadge") && !updateChecked && !lastUpdateUrl) {
@@ -1012,6 +1016,8 @@ function renderAuto() {
     }
   }
   showAutomation(a);
+  $("asGameMode").checked = !!a.game_mode;
+  $("asGames").value = arrToLines(a.game_processes);
   $("asCompareInterval").value = a.compare_interval_sec || 300;
   document.getElementById("asInterval").value = a.interval_sec || 45;
   document.getElementById("asMaxPing").value = a.max_avg_ping_ms || 450;
@@ -1961,6 +1967,8 @@ async function init() {
       auto_switch: {
         enabled: document.getElementById("asEnabled").checked,
         mode: chosenMode,
+        game_mode: $("asGameMode").checked,
+        game_processes: linesToArr($("asGames").value),
         perf_check: document.getElementById("asPerfCheck").checked,
         min_speed_mbps: clamp(document.getElementById("asMinSpeed").value, 0, 1000, 0.5),
         max_jitter_ms: Math.round(clamp(document.getElementById("asMaxJitter").value, 20, 2000, 250)),

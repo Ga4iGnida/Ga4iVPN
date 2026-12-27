@@ -22,6 +22,7 @@ from .platform import (
     has_public_ipv6,
     is_admin,
     query_unbiased_time_sec,
+    running_game,
     stop_orphan,
     stop_process_cleanly,
 )
@@ -92,7 +93,8 @@ class Supervisor:
         self._balancer_state = "idle"
         self._balancer_last_run = 0
         self._balancer_last_action = ""
-        self._balancer_history: deque[dict[str, Any]] = deque(maxlen=10)
+        self._balancer_history: deque[dict[str, Any]] = deque(maxlen=32)
+        self._game_hold = ""
         self._watchdog_thread: threading.Thread | None = None
         self._consecutive_fails = 0
         self._last_switch_ts = float("-inf")
@@ -214,6 +216,7 @@ class Supervisor:
                     "mode": auto.get("mode", "fastest"),
                     "perf_check": bool(auto.get("perf_check", True)),
                     "state": self._balancer_state,
+                    "game_hold": self._game_hold,
                     "last_run": self._balancer_last_run,
                     "last_action": self._balancer_last_action,
                     "history": list(self._balancer_history),
@@ -984,6 +987,7 @@ class Supervisor:
     def _cancel_scan(self) -> None:
         # Called under self.lock. In-flight probes may finish, but cannot switch.
         self._generation += 1
+        self._game_hold = ""
         self._balancer_force = False
         self._balancer_connect_if_idle = False
         self._consecutive_fails = 0
@@ -1094,6 +1098,85 @@ class Supervisor:
                 return True, f"jitter {jit}>{max_jit}ms"
         return False, "OK"
 
+    @staticmethod
+    def _latency_key(sample, node_id):
+        jitter = sample.get("jitter_ms")
+        stability = sample.get("stability") or {}
+        rate = stability.get("success_rate_24h")
+        if rate is None and stability.get("samples", 0) >= 3:
+            rate = 100 * stability.get("success_rate", 0)
+        return (sample["http204_ms"], jitter if jitter is not None else float("inf"),
+                -rate if rate is not None else 1, -(sample.get("perf_score") or 0), node_id)
+
+    @staticmethod
+    def _game(auto):
+        if not auto.get("game_mode"):
+            return ""
+        try:
+            return running_game(auto.get("game_processes") or []) or ""
+        except OSError:
+            return "не удалось проверить список игр"
+
+    def _hold_game(self, game, sample):
+        if self._game_hold != game:
+            self._set_balancer_action(f"Игра · {game} · плановая смена отложена", record=True)
+        self._game_hold = game
+        self._balancer_state = "ok"
+        self._balancer_last_run = int(time.time())
+        self._consecutive_fails = 0
+        self._balancer_last_action = f"Игра · {game} · {self._metric(sample)}"
+        self._emit_status()
+
+    @staticmethod
+    def _wins(current, candidate):
+        gain = current - candidate
+        return gain >= 20 and gain * 100 > current * 15
+
+    def _fastest_rounds(self, eligible, initial, nid, auto, generation):
+        """Compare every finalist batch with the same live baseline, without holding the lock."""
+        pool = [n for n in eligible if n["id"] != nid]
+        measured = {nid: initial[nid]} if nid in initial else {}
+        offset = 0
+        while offset < len(pool):
+            end = min(offset + 3, len(pool))
+            cutoff = initial[pool[end - 1]["id"]]["http204_ms"]
+            while (end < min(offset + 6, len(pool))
+                   and initial[pool[end]["id"]]["http204_ms"] == cutoff):
+                end += 1
+            batch = pool[offset:end]
+            ids = [n["id"] for n in batch]
+            details = []
+            for n in batch:
+                p = initial[n["id"]]
+                details.append(f"{n.get('name') or n['id']} {p['http204_ms']} мс (±{p.get('jitter_ms', '—')})")
+            note = f" · совпадение {cutoff} мс, расширение 3 → {len(batch)}" if len(batch) > 3 else ""
+            if end < len(pool) and initial[pool[end]["id"]]["http204_ms"] == cutoff:
+                note += " · лимит 6"
+            with self.lock:
+                if generation != self._generation:
+                    return None
+                self._set_balancer_action("Билли · отбор" + note + " · " + ", ".join(details), record=True)
+            if nid:
+                ids.insert(0, nid)
+            measured = self._run_probe(ids, full_services=False, perf_check=auto.get("perf_check", True))
+            if measured is None:
+                return None
+            report = []
+            for key in ids:
+                node = next((n for n in batch if n["id"] == key), None)
+                label = (node.get("name") or key) if node else "текущий"
+                sample = measured.get(key, {})
+                bad, reason = self._is_degraded(sample, auto)
+                report.append(f"{label} {self._metric(sample)}" + (f" ({reason})" if bad else ""))
+            with self.lock:
+                if generation != self._generation:
+                    return None
+                self._set_balancer_action("Билли · финал · " + ", ".join(report), record=True)
+            if self._pick_candidate(batch, measured, auto, None):
+                return measured
+            offset = end
+        return measured
+
     def _pick_candidate(
         self,
         nodes: list[dict[str, Any]],
@@ -1117,8 +1200,7 @@ class Supervisor:
                 idx = next(i for i, n in enumerate(top) if n["id"] == current_id)
                 return top[(idx + 1) % len(top)]
             return top[0]
-        # Default: fastest (health + lowest RTT, tie-break by perf_score)
-        healthy.sort(key=lambda pair: (pair[1]["http204_ms"], -(pair[1].get("perf_score") or 0)))
+        healthy.sort(key=lambda pair: self._latency_key(pair[1], pair[0]["id"]))
         return healthy[0][0]
 
     def _recovery_tick(self) -> None:
@@ -1317,7 +1399,10 @@ class Supervisor:
         # Never hold the supervisor lock during network I/O.
         current = None
         cause = "по запросу"
-        if nid and not force:
+        game = self._game(auto) if nid else ""
+        if nid and (not force or game):
+            if game:
+                deep = False
             # Recheck a failed deep sample on the next tick to respect fail_threshold.
             current_map = self._run_probe([nid], full_services=deep, perf_check=deep and perf)
             if current_map is None:
@@ -1333,6 +1418,13 @@ class Supervisor:
             with self.lock:
                 if generation != self._generation:
                     return
+                if game and (current.get("http204_ok") or not current or current.get("phys_missing")
+                             or current.get("http204_reason") == "probe error"):
+                    self._hold_game(game, current)
+                    return
+                if self._game_hold and not game:
+                    self._set_balancer_action("Игра завершена · автоподбор возобновлён", record=True)
+                self._game_hold = ""
                 if deep:
                     self._last_deep_ts = time.monotonic()
                 ready = time.monotonic() - self._last_switch_ts >= int(auto.get("cooldown_sec", 150))
@@ -1384,12 +1476,28 @@ class Supervisor:
                 if results.get(n["id"], {}).get("http204_ok") and isinstance(results[n["id"]].get("http204_ms"), int)
             ]
             alive.sort(key=lambda n: results[n["id"]]["http204_ms"])
-            eligible = alive[:3]
+            eligible = alive if mode == "fastest" else alive[:3]
             if eligible:
                 max_alive = max(results[n["id"]]["http204_ms"] for n in eligible)
                 pick_auto = {**auto, "max_avg_ping_ms": max(int(auto.get("max_avg_ping_ms", 450)), max_alive)}
-        eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
-        if mode == "services" or perf:
+        if mode == "fastest":
+            with self.lock:
+                if generation != self._generation:
+                    return
+                self._set_balancer_action(
+                    f"Билли · {cause} · из {len(scan)} серверов прошли отбор {len(eligible)}", record=True)
+            eligible.sort(key=lambda n: self._latency_key(initial_204[n["id"]], n["id"]))
+            results = self._fastest_rounds(eligible, initial_204, nid, pick_auto, generation)
+            if results is None:
+                with self.lock:
+                    if generation == self._generation:
+                        self._balancer_state = "degraded"
+                        self._set_balancer_action("Служба замеров недоступна", record=True)
+                        self._emit_status()
+                return
+        else:
+            eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
+        if mode != "fastest" and (mode == "services" or perf):
             measured = {}
             target_count = 3 if mode == "rotate" else 1
             min_scan = 6 if mode == "services" else 0
@@ -1425,21 +1533,42 @@ class Supervisor:
         if best and best["id"] != nid:
             best_p = results[best["id"]]
             decision += f" · кандидат {self._node_label(best, scan)} ({self._metric(best_p)})"
-            if mode == "fastest" and current_node and cur_p and not self._is_degraded(cur_p, pick_auto)[0]:
+            if (mode == "fastest" and current_node and not (results.get(nid) or {}).get("http204_ok")
+                    and (initial_204.get(nid) or {}).get("http204_ok")):
+                decision += " · повторный замер текущего узла не удался"
+                best = current_node
+            elif mode == "fastest" and current_node and cur_p and not self._is_degraded(cur_p, pick_auto)[0]:
                 cur_ms = cur_p["http204_ms"]
                 gain = cur_ms - best_p["http204_ms"]
                 decision += f" · выигрыш {gain} мс ({100 * gain / max(cur_ms, 1):.1f}%)"
-                if gain * 100 <= cur_ms * 15 or gain < 20:
+                if not self._wins(cur_ms, best_p["http204_ms"]):
                     decision += " · нужно >15% и ≥20 мс"
                     best = current_node
+                elif gain <= 25 or gain * 100 <= cur_ms * 20:
+                    with self.lock:
+                        if generation != self._generation:
+                            return
+                    pair = self._run_probe([nid, best["id"]], full_services=False, perf_check=False) or {}
+                    baseline, challenger = pair.get(nid, {}), pair.get(best["id"], {})
+                    decision += f" · подтверждение {self._metric(baseline)} → {self._metric(challenger)}"
+                    if (not baseline.get("http204_ok") or not isinstance(baseline.get("http204_ms"), int)
+                            or self._is_degraded(challenger, pick_auto)[0]
+                            or not self._wins(baseline["http204_ms"], challenger["http204_ms"])):
+                        decision += " · не подтверждено"
+                        best = current_node
         elif best:
             alt = self._pick_candidate([n for n in scan if n["id"] != nid], results, pick_auto, None)
             if alt:
                 decision += f" · альтернатива {self._node_label(alt, scan)} ({self._metric(results[alt['id']])})"
             else:
                 decision += " · нет подходящей альтернативы"
+        # A game may have started while the probes were in flight.
+        game = self._game(auto) if nid else ""
         with self.lock:
             if generation != self._generation:
+                return
+            if game and ((cur_p or {}).get("http204_ok") or (initial_204.get(nid) or {}).get("http204_ok")):
+                self._hold_game(game, cur_p or initial_204[nid])
                 return
             self._balancer_last_run = int(time.time())
             if not best:

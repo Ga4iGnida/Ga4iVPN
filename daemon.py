@@ -505,6 +505,7 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
             # Keep the stability weighting, but never rank a new sample by cached throughput or services.
             for nid, sample in results.items():
                 stability = merged[nid].get("stability") or {}
+                sample["stability"] = stability
                 if stability.get("samples", 0) >= 3:
                     sample["perf_score"] = compute_perf_score(
                         http204_ok=bool(sample.get("http204_ok")), http204_ms=sample.get("http204_ms"),

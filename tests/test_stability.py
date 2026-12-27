@@ -71,6 +71,136 @@ class BalancerTests(unittest.TestCase):
     def tick(self):
         self.sup._balance_once(self.sup._generation, False, False)
 
+    def test_tied_hysteria_reaches_final_and_confirms(self):
+        self.online()
+        self.nodes.append(dict(id="h", name="Hysteria2", engine="sing-box"))
+        self.sup.start = Mock(return_value={"ok": True, "hot": True})
+        self.sup._run_probe = Mock(side_effect=[
+            dict(a=probe(126), b=probe(104), c=probe(106, jitter_ms=3),
+                 d=probe(106, jitter_ms=5), h=probe(106, jitter_ms=1)),
+            dict(a=probe(126), b=probe(118), c=probe(108), d=probe(110), h=probe(106)),
+            dict(a=probe(126), h=probe(106)),
+        ])
+        self.sup._balance_once(self.sup._generation, True, False)
+        self.assertEqual(self.sup._run_probe.call_args_list[1:], [
+            call(list("abhcd"), full_services=False, perf_check=True),
+            call(list("ah"), full_services=False, perf_check=False)])
+        self.sup.start.assert_called_once_with("h")
+        history = " ".join(e["text"] for e in self.sup._balancer_history)
+        for word in ("3 → 4", "Hysteria2", "финал", "подтверждение", "Горячее"):
+            self.assertIn(word, history)
+
+    def test_recovered_baseline_prevents_switch(self):
+        self.online()
+        self.sup.start = Mock()
+        self.sup._run_probe = Mock(side_effect=[dict(a=probe(126), b=probe(106)),
+                                                dict(a=probe(100), b=probe(106))])
+        self.sup._balance_once(self.sup._generation, True, False)
+        self.sup.start.assert_not_called()
+        self.assertIn("100 мс", self.sup._balancer_last_action)
+
+    def test_missing_paired_baseline_does_not_trigger_switch(self):
+        self.online()
+        self.sup.start = Mock()
+        self.sup._run_probe = Mock(side_effect=[dict(a=probe(320), b=probe(106)), dict(b=probe(106))])
+        self.sup._balance_once(self.sup._generation, True, False)
+        self.sup.start.assert_not_called()
+        self.assertIn("не удался", self.sup._balancer_last_action)
+
+    def test_borderline_confirmation_can_veto(self):
+        self.online()
+        for answer in (None, {}, {"a": probe(100)}, dict(a=probe(100), b=probe(106)),
+                       dict(a=probe(126), b=probe(107)), dict(a=probe(200), b=probe(170))):
+            self.sup.start = Mock()
+            self.sup._run_probe = Mock(side_effect=[dict(a=probe(126), b=probe(106)),
+                                                    dict(a=probe(126), b=probe(106)), answer])
+            self.sup._balance_once(self.sup._generation, True, False)
+            self.sup.start.assert_not_called()
+            self.assertIn("не подтверждено", self.sup._balancer_last_action)
+
+    def test_tie_break_jitter_then_stability_then_stable_id(self):
+        results = dict(a=probe(106, jitter_ms=2, stability=dict(success_rate_24h=100)),
+                       b=probe(106, jitter_ms=1, stability=dict(success_rate_24h=80)),
+                       c=probe(106, jitter_ms=1, stability=dict(success_rate_24h=98)),
+                       d=probe(106, jitter_ms=1, stability=dict(success_rate_24h=98)))
+        self.nodes.reverse()
+        self.assertEqual(self.pick(results)["id"], "c")
+
+    def test_ties_bounded_and_fallback_uses_remaining_nodes(self):
+        self.nodes.extend(dict(id=i, name=i, engine="sing-box") for i in "efgh")
+        self.sup.start = Mock(return_value={"ok": True})
+        self.sup._run_probe = Mock(side_effect=[
+            {k: probe(100) for k in "abcdefgh"},
+            {k: probe(100, speed_mbps=.1) for k in "abcdef"},
+            {"g": probe(100), "h": probe(105)}])
+        self.sup._balance_once(self.sup._generation, True, True)
+        self.assertEqual([x.args[0] for x in self.sup._run_probe.call_args_list],
+                         [list("abcdefgh"), list("abcdef"), list("gh")])
+        self.sup.start.assert_called_once_with("g")
+
+    @patch("core.supervisor.running_game", return_value="PathOfExile.exe")
+    def test_game_holds_all_modes_even_on_high_ping(self, game):
+        self.online()
+        self.sup.start = Mock()
+        for mode in ("fastest", "services", "rotate"):
+            self.auto.update(mode=mode, game_mode=True, game_processes=["PathOfExile.exe"])
+            self.sup._last_compare_ts = self.sup._last_deep_ts = float("-inf")
+            self.sup._run_probe = Mock(return_value={"a": probe(600)})
+            self.tick()
+            self.tick()
+            self.assertEqual(self.sup._run_probe.call_args_list,
+                             [call(["a"], full_services=False, perf_check=False)] * 2)
+            self.assertEqual(self.sup.get_status()["balancer"]["game_hold"], "PathOfExile.exe")
+            self.sup.start.assert_not_called()
+        game.return_value = None
+        self.auto.update(mode="fastest")
+        self.sup._run_probe = Mock(return_value={"a": probe(110)})
+        self.tick()
+        self.assertFalse(self.sup._game_hold)
+
+    @patch("core.supervisor.running_game", side_effect=["", "Game.exe"])
+    def test_game_started_during_selection(self, game):
+        self.online()
+        self.auto.update(game_mode=True, game_processes=["Game.exe"])
+        self.sup.start = Mock()
+        self.sup._run_probe = Mock(return_value={"a": probe(300), "b": probe(90)})
+        self.sup._balance_once(self.sup._generation, True, False)
+        self.sup.start.assert_not_called()
+        self.assertEqual(self.sup._game_hold, "Game.exe")
+
+    @patch("core.supervisor.running_game", return_value="Game.exe")
+    def test_game_allows_recovery_after_confirmed_loss(self, game):
+        self.online()
+        self.auto.update(game_mode=True, game_processes=["Game.exe"], fail_threshold=2, cooldown_sec=0)
+        self.sup.start = Mock(return_value={"ok": True})
+        failed = {"http204_ok": False, "http204_ms": None}
+        self.sup._run_probe = Mock(side_effect=[{"a": failed}, {"a": failed},
+                                                {"b": probe(100)}, {"a": failed, "b": probe(100)}])
+        self.tick()
+        self.sup.start.assert_not_called()
+        self.tick()
+        self.sup.start.assert_called_once_with("b")
+
+    def test_game_options(self):
+        from core.store import _validate_settings_patch, default_settings
+        settings = default_settings()
+        self.assertFalse(settings["auto_switch"]["game_mode"])
+        self.assertIn("PathOfExile2.exe", settings["auto_switch"]["game_processes"])
+        for bad in ([], ["*.exe"], ["game"], ["C:/game.exe"], ["../a.exe"], [123]):
+            with self.assertRaises(ValueError):
+                _validate_settings_patch(default_settings(), {"auto_switch": dict(game_mode=True, game_processes=bad)})
+        saved = _validate_settings_patch(settings, {"auto_switch": dict(game_mode=True, game_processes=[
+            "Game.exe", "game.EXE", "Игра 2.exe"])})
+        self.assertEqual(saved["auto_switch"]["game_processes"], ["Game.exe", "Игра 2.exe"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows process snapshot")
+    def test_windows_process_name_detection(self):
+        from core.platform import running_game
+        import sys
+        name = Path(sys.executable).name
+        self.assertEqual(running_game([name.upper()]).lower(), name.lower())
+        self.assertIsNone(running_game(["ga4i-no-such-game-2.13.3.exe"]))
+
     def test_compare_healthy_nodes_only_on_deadline(self):
         self.online()
         self.auto.update(compare_interval_sec=300)
@@ -79,7 +209,7 @@ class BalancerTests(unittest.TestCase):
         self.sup._run_probe = Mock(side_effect=[
             {"a": probe(380)}, {"a": probe(380)},
             {"b": probe(90), "c": probe(109), "d": probe(180)},
-            {"b": probe(90), "c": probe(109), "d": probe(180)},
+            {"a": probe(380), "b": probe(90), "c": probe(109), "d": probe(180)},
         ])
         with patch("core.supervisor.time.monotonic", return_value=299) as clock:
             self.tick()
@@ -89,7 +219,7 @@ class BalancerTests(unittest.TestCase):
         light = call(["a"], full_services=False, perf_check=False)
         self.assertEqual(self.sup._run_probe.call_args_list, [
             light, light, call(list("bcd"), full_services=False, perf_check=False),
-            call(list("bcd"), full_services=False, perf_check=True)])
+            call(list("abcd"), full_services=False, perf_check=True)])
         self.sup.start.assert_called_once_with("b")
         recent = " ".join(entry["text"] for entry in self.sup._balancer_history)
         for word in ("380", "90", "290", "76.3%", "Горячее"):
@@ -144,13 +274,14 @@ class BalancerTests(unittest.TestCase):
             with self.subTest(cur=cur, other=other):
                 self.sup._last_compare_ts = 0
                 self.sup.start = Mock(return_value={"ok": True})
+                pair = dict(a=probe(cur), b=probe(other))
                 self.sup._run_probe = Mock(side_effect=[
-                    {"a": probe(cur)}, {"b": probe(other)}, {"a": probe(cur)}])
+                    {"a": probe(cur)}, {"b": probe(other)}, pair, *([pair] if switch else []), {"a": probe(cur)}])
                 with patch("core.supervisor.time.monotonic", return_value=60):
                     self.tick()
                     self.tick()
                 self.assertEqual(self.sup.start.called, switch)
-                self.assertEqual(self.sup._run_probe.call_count, 3)
+                self.assertEqual(self.sup._run_probe.call_count, 5 if switch else 4)
                 if not switch:
                     self.assertIn("остаёмся", self.sup._balancer_history[-1]["text"])
 
@@ -159,7 +290,7 @@ class BalancerTests(unittest.TestCase):
         self.auto.update(compare_interval_sec=60, cooldown_sec=150, perf_check=False)
         self.sup._last_compare_ts = self.sup._last_switch_ts = 0
         self.sup.start = Mock(return_value={"ok": True})
-        self.sup._run_probe = Mock(side_effect=[{"a": probe(300)}, {"a": probe(300)}, {"b": probe(90)}])
+        self.sup._run_probe = Mock(side_effect=[{"a": probe(300)}, {"a": probe(300)}, {"b": probe(90)}, dict(a=probe(300), b=probe(90))])
         with patch("core.supervisor.time.monotonic", return_value=60) as clock:
             self.tick()
             self.sup.start.assert_not_called()
@@ -173,7 +304,7 @@ class BalancerTests(unittest.TestCase):
         self.auto.update(perf_check=False, fail_threshold=2, compare_interval_sec=3600)
         self.sup._last_compare_ts = 0
         self.sup.start = Mock(return_value={"ok": True})
-        self.sup._run_probe = Mock(side_effect=[{"a": probe(480)}, {"a": probe(490)}, {"b": probe(90)}])
+        self.sup._run_probe = Mock(side_effect=[{"a": probe(480)}, {"a": probe(490)}, {"b": probe(90)}, dict(a=probe(490), b=probe(90))])
         with patch("core.supervisor.time.monotonic", return_value=45):
             self.tick()
             self.sup.start.assert_not_called()

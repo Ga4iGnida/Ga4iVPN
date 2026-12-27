@@ -308,6 +308,15 @@
             </label>
           </div>
           <label class="switch mt">
+            <input type="checkbox" id="asGameMode" />
+            Игровой режим · сохранять рабочее подключение во время игры
+          </label>
+          <div class="field-block">
+            <label class="field-label" for="asGames">Игровые процессы · одно имя .exe на строку</label>
+            <textarea id="asGames" class="textarea sm" spellcheck="false" placeholder="PathOfExile.exe"></textarea>
+            <div class="hint" id="gameStatus"></div>
+          </div>
+          <label class="switch">
             <input type="checkbox" id="asPerfCheck" checked />
             <span>Включить <b>Performance Check</b> (замер скорости 256 KB, TTFB и джиттера)</span>
           </label>

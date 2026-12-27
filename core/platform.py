@@ -22,6 +22,46 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
 _JOB_HANDLE = None
 
 
+def running_game(names: list[str]) -> str | None:
+    """Read Windows process basenames only. No handles to individual games."""
+    if os.name != "nt" or not names:
+        return None
+    from ctypes import wintypes as wt
+
+    class Entry(ctypes.Structure):
+        _fields_ = [
+            ("size", wt.DWORD), ("usage", wt.DWORD), ("pid", wt.DWORD),
+            ("heap", ctypes.c_size_t), ("module", wt.DWORD), ("threads", wt.DWORD),
+            ("parent", wt.DWORD), ("priority", wt.LONG), ("flags", wt.DWORD),
+            ("exe", wt.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    first, following = kernel.Process32FirstW, kernel.Process32NextW
+    first.argtypes = following.argtypes = [wt.HANDLE, ctypes.POINTER(Entry)]
+    wanted = {name.casefold() for name in names}
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == wt.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = Entry()
+        entry.size = ctypes.sizeof(entry)
+        read = first
+        while read(snapshot, ctypes.byref(entry)):
+            if entry.exe.casefold() in wanted:
+                return entry.exe
+            read = following
+        error = ctypes.get_last_error()
+        if error != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(error)
+        return None
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
 def is_admin() -> bool:
     if os.name != "nt":
         return True

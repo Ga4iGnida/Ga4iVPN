@@ -150,6 +150,18 @@ Settings show recent decisions and separate warm HTTP 204 latency, jitter, speed
 | **Ricardo** | По кругу · Rotate | Cycles through up to three top candidates in list order, respecting the configured cooldown. |
 | **Mark** | Вручную · Manual | Pauses background selection. Pick a server from the list. |
 
+### How Billy compares servers
+
+Billy shortlists three alternatives and expands the group to at most six if latencies tie at third place. Lower jitter wins a tie, followed by higher historical availability. The active server joins the same round outside this limit. If no alternative qualifies, the next batch is tested.
+
+A healthy connection switches only for a gain above 15% and at least 20 ms. For a narrow win (at most 25 ms or at most 20%), both servers must confirm the gain in another HTTP 204 round without a speed test. The decision log shows the shortlist, final measurements and outcome.
+
+### Game mode
+
+Open **Настройки → Фоновый балансер**, enable **Игровой режим**, review the executable names and click **Сохранить настройки**. Game mode defaults to off. Path of Exile and PoE 2 are prelisted. Add one .exe name per line without directories.
+
+While a listed game is running and the active route answers HTTP 204, the balancer runs lightweight checks only and defers automatic switching. Normal checks resume on the next cycle after the game exits. Recovery from lost connectivity, manually switching servers or restarting the app can interrupt play.
+
 Each optional speed test downloads 256 KB. The percentage beside the latency shows the share of successful probes over 24 hours.
 
 <details>
