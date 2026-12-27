@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import ipaddress
 import json
 import os
@@ -27,6 +28,11 @@ from .platform import (
 from .store import DEV_MODE, DATA_DIR, LOGS_DIR, RUNTIME_DIR, Store, rotate_log
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_PROXY_ERR_RE = re.compile(
+    r"(?:\bERROR\b.*(?:i/o timeout|connection reset|refused|unexpected EOF|handshake failed|context deadline)"
+    r"|failed to process outbound traffic.*(?:i/o timeout|connection reset|refused|EOF))",
+    re.I,
+)
 CORE_PID_FILE = DATA_DIR / "core.pid"
 
 
@@ -90,6 +96,9 @@ class Supervisor:
         self._consecutive_fails = 0
         self._last_switch_ts = float("-inf")
         self._last_deep_ts = time.monotonic()
+        self._proxy_err_ts: deque[float] = deque(maxlen=16)
+        self._deep_check_due = False
+        self._deep_trigger_ts = float("-inf")
         self.last_status_msg = "RESTING IN LOCKER ROOM"
         self.last_probe_map: dict[str, dict[str, Any]] = {}
         self.probe_history: dict[str, list[dict[str, Any]]] = {}
@@ -670,6 +679,27 @@ class Supervisor:
         self._guard_endpoint = None
         self._pinned.clear()
 
+    def _record_core_log_line(self, raw: bytes) -> None:
+        if not self.is_running():
+            return
+        line = ANSI_RE.sub("", raw.decode("utf-8", errors="ignore"))
+        if "outbound/direct" in line or "[direct]" in line or "dns" in line.lower():
+            return
+        if not _PROXY_ERR_RE.search(line):
+            return
+        now = time.monotonic()
+        self._proxy_err_ts.append(now)
+        while self._proxy_err_ts and now - self._proxy_err_ts[0] > 60.0:
+            self._proxy_err_ts.popleft()
+        if len(self._proxy_err_ts) >= 3 and now - self._deep_trigger_ts >= 15.0:
+            self._proxy_err_ts.clear()
+            if not (self.store.get_settings().get("auto_switch") or {}).get("enabled"):
+                return
+            self._deep_trigger_ts = now
+            self._deep_check_due = True
+            self._balancer_last_action = "Сбой прокси (≥3/60с) → проверка"
+            self._balancer_wake.set()
+
     def _pump_core_log(self, proc: subprocess.Popen) -> None:
         max_bytes = 1_000_000
         stream = proc.stdout
@@ -692,6 +722,7 @@ class Supervisor:
                     fh.write(raw)
                     fh.flush()
                     written += len(raw)
+                    self._record_core_log_line(raw)
                 except OSError:
                     pass
         except OSError:
@@ -878,6 +909,8 @@ class Supervisor:
         self._balancer_force = False
         self._balancer_connect_if_idle = False
         self._consecutive_fails = 0
+        self._proxy_err_ts.clear()
+        self._deep_check_due = False
         self._balancer_state = "idle"
 
     def shutdown(self) -> None:
@@ -1121,9 +1154,10 @@ class Supervisor:
                     )
                     self._geo_thread.start()
                 force = self._balancer_force
+                deep_due = self._deep_check_due
                 connect_if_idle = self._balancer_connect_if_idle
                 self._balancer_force = self._balancer_connect_if_idle = False
-                if woke and not force:  # Settings changed. Restart the timer only.
+                if woke and not force and not deep_due:  # Settings changed. Restart the timer only.
                     self._last_balance_mono = time.monotonic()
                     continue
                 generation = self._generation
@@ -1132,7 +1166,7 @@ class Supervisor:
                     self._recovery_tick()
                 except Exception as exc:
                     self._log(f"Recovery error: {exc}")
-                if not auto.get("enabled") or time.monotonic() - self._last_balance_mono < interval:
+                if not auto.get("enabled") or (not deep_due and time.monotonic() - self._last_balance_mono < interval):
                     continue
             self._last_balance_mono = time.monotonic()
             try:
@@ -1180,7 +1214,8 @@ class Supervisor:
                 self._emit_status()
                 return
             self._balancer_state = "checking"
-            deep = self._consecutive_fails > 0 or time.monotonic() - self._last_deep_ts >= 300
+            deep = self._deep_check_due or self._consecutive_fails > 0 or time.monotonic() - self._last_deep_ts >= 120
+            self._deep_check_due = False
             self._emit_status()
 
         # Never hold the supervisor lock during network I/O.
@@ -1228,10 +1263,22 @@ class Supervisor:
         initial_204 = results
         light = {**auto, "mode": "fastest"}
         eligible = [n for n in scan if not self._is_degraded(results.get(n["id"], {}), light)[0]]
+        pick_auto = auto
+        if not eligible:
+            alive = [
+                n for n in scan
+                if results.get(n["id"], {}).get("http204_ok") and isinstance(results[n["id"]].get("http204_ms"), int)
+            ]
+            alive.sort(key=lambda n: results[n["id"]]["http204_ms"])
+            eligible = alive[:3]
+            if eligible:
+                max_alive = max(results[n["id"]]["http204_ms"] for n in eligible)
+                pick_auto = {**auto, "max_avg_ping_ms": max(int(auto.get("max_avg_ping_ms", 450)), max_alive)}
         eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
         if mode == "services" or perf:
             measured = {}
             target_count = 3 if mode == "rotate" else 1
+            min_scan = 6 if (mode == "services" or (mode == "fastest" and perf)) else 0
             for offset in range(0, len(eligible), 3):
                 with self.lock:
                     if generation != self._generation:
@@ -1246,16 +1293,20 @@ class Supervisor:
                             self._emit_status()
                     return
                 measured.update(batch_res)
-                good_ids = [key for key, p in measured.items() if not self._is_degraded(p, auto)[0]]
-                if len(good_ids) >= target_count and (mode == "rotate" or any(key != nid for key in good_ids)):
+                good_ids = [key for key, p in measured.items() if not self._is_degraded(p, pick_auto)[0]]
+                if (
+                    len(measured) >= min_scan
+                    and len(good_ids) >= target_count
+                    and (mode == "rotate" or any(key != nid for key in good_ids))
+                ):
                     break
             results = measured
-        best = self._pick_candidate(scan, results, auto, nid)
+        best = self._pick_candidate(scan, results, pick_auto, nid)
         # Hysteresis: in fastest mode, don't flap from a healthy active node for tiny ping gains.
         cur_p = (results.get(nid) or initial_204.get(nid)) if nid else None
         if best and nid and best["id"] != nid and mode == "fastest" and cur_p:
             best_p = results[best["id"]]
-            if not self._is_degraded(cur_p, auto)[0]:
+            if not self._is_degraded(cur_p, pick_auto)[0]:
                 cur_ms = cur_p.get("http204_ms")
                 best_ms = best_p.get("http204_ms")
                 if isinstance(cur_ms, int) and isinstance(best_ms, int):

@@ -28,6 +28,7 @@ if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists(
     os.environ.setdefault("GA4I_DEV", "1")
 
 from core.migrate import detect_clients, extract_from_client, extract_from_text, merge_split_tun
+from core.netprobe import compute_perf_score
 from core.parsers import fetch_subscription, parse_text_or_config
 from core.platform import get_autostart, harden_data_dir, is_admin, open_in_explorer, set_autostart
 from core.rpc import (
@@ -200,8 +201,22 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
                     "samples": len(samples),
                     **rollup,
                 }
-                if len(samples) >= 3 and ok and isinstance(merged.get("perf_score"), int):
-                    merged["perf_score"] = max(0, min(100, int(round(merged["perf_score"] * (0.65 + 0.35 * rate)))))
+            stab = merged.get("stability") or {}
+            stab_rate = (
+                float(stab["success_rate"])
+                if stab.get("samples", 0) >= 3 and isinstance(stab.get("success_rate"), (int, float))
+                else None
+            )
+            if not local_fault or merged.get("http204_ok"):
+                merged["perf_score"] = compute_perf_score(
+                    http204_ok=bool(merged.get("http204_ok")),
+                    http204_ms=merged.get("http204_ms"),
+                    jitter_ms=merged.get("jitter_ms"),
+                    speed_mbps=merged.get("speed_mbps"),
+                    services=merged.get("services") or [],
+                    ttfb_ms=merged.get("ttfb_ms"),
+                    stability_rate=stab_rate,
+                )
             updated[nid] = merged
             merged_out[nid] = merged
         SUP.last_probe_map = updated

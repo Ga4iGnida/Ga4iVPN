@@ -219,10 +219,10 @@ def compute_perf_score(
     lat_score = max(0.0, 100.0 - max(0, http204_ms - 80) * 0.16)
     jit_score = max(0.0, 100.0 - (jitter_ms or 0) * 0.5)
     if isinstance(speed_mbps, (int, float)):
-        spd_score = min(100.0, speed_mbps * 8.0)
-        base = 0.40 * lat_score + 0.40 * spd_score + 0.20 * jit_score
+        spd_score = min(100.0, speed_mbps * 12.0)
+        base = 0.35 * lat_score + 0.45 * spd_score + 0.20 * jit_score
     else:
-        base = 0.72 * lat_score + 0.28 * jit_score
+        base = (0.72 * lat_score + 0.28 * jit_score) * 0.60
     if ttfb_ms is not None:
         first_byte = max(0.0, 100.0 - max(0, ttfb_ms) / 10)
         base = 0.85 * base + 0.15 * first_byte
