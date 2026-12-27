@@ -314,6 +314,10 @@
             <button class="btn" id="exportProfileBtn">Экспорт профиля</button>
             <button class="btn" id="importProfileBtn">Импорт профиля</button>
           </div>
+          <div class="field-block mt">
+            <div class="field-label">Последние действия балансера:</div>
+            <div id="balancerHistory" class="bal-history"></div>
+          </div>
         </div>
 
         <div class="card" id="updateCard">
@@ -698,4 +702,12 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .conn-badge.direct{background:#4b3f23;color:#fde68a}
 .conn-badge.block{background:#5c2626;color:#fca5a5}
 .conn-actions{display:flex;gap:4px;flex:none}
+.row-title{display:flex;align-items:center;gap:4px;min-width:0}
+.row-badges{display:inline-flex;gap:3px;flex:none;margin-left:auto}
+.node-badge{font:10px Consolas,monospace;padding:0 4px;border-radius:3px;background:#2f343d;color:#cbd5e1;line-height:15px;flex:none}
+.node-badge.ok{background:#1f4e3d;color:#86efac}
+.node-badge.bad{background:#5c2626;color:#fca5a5}
+.selected .node-badge{background:#0003;color:inherit}
+.bal-history{display:flex;flex-direction:column;gap:2px;max-height:130px;overflow:auto;font:11.5px Consolas,monospace;color:var(--muted)}
+.bal-hist-row{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>

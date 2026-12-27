@@ -466,14 +466,22 @@ function renderHero() {
   const selected = STATE.nodes.find(n => n.id === st.node_id) || (!online && STATE.nodes[0]);
   const name = $("activeNodeName");
   const isRelayMode = st.routing_profile === "ru_relay";
+  const displayNodeName = (n) => {
+    if (!n) return "";
+    const nm = n.name || n.id || "Без имени";
+    if (!n.server) return nm;
+    const dup = STATE.nodes.filter(x => (x.name || x.id || "Без имени") === nm).length > 1;
+    return dup ? `${nm} (${n.server})` : nm;
+  };
   if (empty) {
     name.textContent = "Добавить сервер";
   } else if (isRelayMode) {
-    const rName = st.relay_node_name || "не выбран";
-    const eName = selected?.name || st.node_name || "выберите Exit";
+    const rNode = STATE.nodes.find(n => n.id === st.relay_node_id);
+    const rName = rNode ? displayNodeName(rNode) : (st.relay_node_name || "не выбран");
+    const eName = selected ? displayNodeName(selected) : (st.node_name || "выберите Exit");
     name.textContent = `${rName} → ${eName}`;
   } else {
-    name.textContent = selected?.name || st.node_name || "Выберите сервер";
+    name.textContent = selected ? displayNodeName(selected) : (st.node_name || "Выберите сервер");
   }
   name.title = isRelayMode && st.chain_error ? `${name.textContent} · ${st.chain_error}` : name.textContent;
   $("tip").textContent = pending || (st.kill_switch_active && !online
@@ -519,10 +527,13 @@ function renderHero() {
     else if (bal.state === "checking") balEl.textContent = `Авто (${modeLabel}) · проверка…`;
     else if (bal.state === "switching") balEl.textContent = `Авто (${modeLabel}) · переключение…`;
     else balEl.textContent = bal.last_action ? `Авто · ${bal.last_action}` : `Авто (${modeLabel})`;
-    balEl.title = bal.mode === "manual"
+    const histLines = formatBalHistory(bal.history).slice(0, 5);
+    const baseTip = bal.mode === "manual"
       ? "Ручной режим: балансер и автопереключение выключены"
       : (bal.enabled ? `Фоновый балансер (${modeLabel}, perf=${bal.perf_check ? "ON" : "OFF"})` : "");
+    balEl.title = [baseTip, ...histLines].filter(Boolean).join("\n");
   }
+  renderBalancerHistory(bal.history);
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
   if ($("updateBadge") && !updateChecked && !lastUpdateUrl) {
     $("updateBadge").textContent = STATE.version ? "v" + STATE.version : "v—";
@@ -545,6 +556,25 @@ function element(tag, cls, text, attrs = {}, children = []) {
 
 function box(cls, children, attrs) {
   return element("div", cls, null, attrs, children);
+}
+
+function formatBalHistory(history) {
+  return (Array.isArray(history) ? history : []).slice().reverse().map(item => {
+    const dt = item?.ts ? new Date(item.ts * 1000) : null;
+    const hhmm = dt ? `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}` : "--:--";
+    return `${hhmm} · ${item?.text || ""}`;
+  });
+}
+
+function renderBalancerHistory(history) {
+  const el = $("balancerHistory");
+  if (!el) return;
+  const lines = formatBalHistory(history);
+  if (!lines.length) {
+    el.replaceChildren(element("div", "hint", "Пока пусто."));
+    return;
+  }
+  el.replaceChildren(...lines.map(t => element("div", "bal-hist-row", t, {title: t})));
 }
 
 function renderServicesStrip(services) {
@@ -662,8 +692,20 @@ function renderNodes() {
         ...(typeof stab.success_rate_7d === "number" ? [`пробы 7д: ${stab.success_rate_7d}%` + (typeof stab.avg_ms_7d === "number" ? ` (${stab.avg_ms_7d} мс)` : "")] : []),
       ].join(" · ");
       const roleTag = n.role === "relay" ? " [RELAY]" : (n.role === "exit" ? " [EXIT]" : "");
+      const rowBadges = [];
+      if (typeof p.perf_score === "number" && p.perf_score > 0) rowBadges.push(element("span", "node-badge", `s${p.perf_score}`, {title: `Perf Score: ${p.perf_score}`}));
+      if (typeof p.speed_mbps === "number") rowBadges.push(element("span", "node-badge", `${p.speed_mbps}M`, {title: `Скорость: ${p.speed_mbps} Mbps`}));
+      const svcs = Array.isArray(p.services) ? p.services : [];
+      if (svcs.length) {
+        const okCnt = svcs.filter(s => s && s.ok).length;
+        rowBadges.push(element("span", `node-badge ${okCnt === svcs.length ? "ok" : "bad"}`, `${okCnt}/${svcs.length}`, {title: `Сервисы: ${okCnt} из ${svcs.length}`}));
+      }
       return box("happ-row" + (isSelected ? " selected" : ""), [
-        box("row-title", [element("span", "dot " + dotCls, isSelected ? "▶" : ""), element("span", "row-name", n.name + roleTag)]),
+        box("row-title", [
+          element("span", "dot " + dotCls, isSelected ? "▶" : ""),
+          element("span", "row-name", n.name + roleTag),
+          ...(rowBadges.length ? [element("span", "row-badges", null, {}, rowBadges)] : []),
+        ]),
         element("div", "row-addr", addr, {title:addr}),
         element("span", "engine", n.engine),
         element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
@@ -929,6 +971,7 @@ function renderAuto() {
   if ($("daemonApiUrl")) $("daemonApiUrl").textContent = dev ? "http://127.0.0.1:18777" : "http://127.0.0.1:17777";
   if ($("probeApiUrl")) $("probeApiUrl").textContent = dev ? "http://127.0.0.1:18778" : "http://127.0.0.1:17778";
   if ($("appVersion")) $("appVersion").textContent = STATE.version || "—";
+  renderBalancerHistory(STATE.status?.balancer?.history);
 }
 
 let lastUpdateUrl = "";

@@ -93,6 +93,7 @@ class Supervisor:
         self._balancer_state = "idle"
         self._balancer_last_run = 0
         self._balancer_last_action = ""
+        self._balancer_history: deque[dict[str, Any]] = deque(maxlen=10)
         self._watchdog_thread: threading.Thread | None = None
         self._consecutive_fails = 0
         self._last_switch_ts = float("-inf")
@@ -174,7 +175,7 @@ class Supervisor:
             if not node and not running and nodes:
                 node = nodes[0]
             node_id = node.get("id") if node else (self.active_node_id if running else None)
-            node_name = (node.get("name") or node_id or "Без имени") if node else ("Удалённый сервер" if running else "Нет нод")
+            node_name = self._node_label(node, nodes) if node else ("Удалённый сервер" if running else "Нет нод")
             active_probe = dict(self.last_probe_map.get(node_id, {})) if node_id else {}
             settings = self.store.get_settings()
             auto = settings.get("auto_switch") or {}
@@ -216,6 +217,7 @@ class Supervisor:
                     "state": self._balancer_state,
                     "last_run": self._balancer_last_run,
                     "last_action": self._balancer_last_action,
+                    "history": list(self._balancer_history),
                 },
             }
 
@@ -419,7 +421,7 @@ class Supervisor:
                         else f"DUNGEON MASTER · {node['name']}"
                     )
                     self._save_state(connected=True, node_id=node["id"], engine="sing-box")
-                    self._log(f"Switched (hot) sing-box ({routing_profile}) -> {node['name']}")
+                    self._log(f"Switched (hot) sing-box ({routing_profile}) -> {self._node_label(node, nodes)}")
                     if self.on_connected_hook:
                         self.on_connected_hook(node["id"])
                     self._emit_status()
@@ -673,7 +675,7 @@ class Supervisor:
                 else f"DUNGEON MASTER · {node['name']}"
             )
             self._save_state(connected=True, node_id=node["id"], engine=engine)
-            self._log(f"Started {engine} ({routing_profile}) -> {node['name']} (mode={'TUN' if tun_mode else 'SOCKS'})")
+            self._log(f"Started {engine} ({routing_profile}) -> {self._node_label(node, nodes)} (mode={'TUN' if tun_mode else 'SOCKS'})")
             if self.on_connected_hook:
                 self.on_connected_hook(node["id"])
             self._ensure_watchdog()
@@ -773,7 +775,7 @@ class Supervisor:
                 return
             self._deep_trigger_ts = now
             self._deep_check_due = True
-            self._balancer_last_action = "Сбой прокси (≥3/60с) → проверка"
+            self._set_balancer_action("Сбой прокси (≥3/60с) → проверка", record=True)
             self._balancer_wake.set()
 
     def _pump_core_log(self, proc: subprocess.Popen) -> None:
@@ -1048,7 +1050,7 @@ class Supervisor:
             patch["enabled"] = bool(enabled)
         with self.lock:
             self.save_settings({"auto_switch": patch})
-            self._balancer_last_action = "Ручной выбор" if mode == "manual" else f"Режим: {mode}"
+            self._set_balancer_action("Ручной выбор" if mode == "manual" else f"Режим: {mode}", record=True)
             if trigger:
                 self.trigger_balancer(connect_if_idle=True)
             self._emit_status()
@@ -1402,11 +1404,14 @@ class Supervisor:
             elif self.is_running() or connect_if_idle:
                 self._balancer_state = "switching"
                 metric = self._metric(results[best["id"]])
-                self._log(f"Balancer switching ({mode}) -> {best['name']} ({metric})")
+                best_label = self._node_label(best, scan)
+                self._log(f"Balancer switching ({mode}) -> {best_label} ({metric})")
                 res = self.start(best["id"])
                 self._balancer_state = "ok" if res.get("ok") else "degraded"
-                self._balancer_last_action = (f"→ {best['name']} ({metric})" if res.get("ok")
-                                              else f"Ошибка: {res.get('error', '')[:40]}")
+                self._set_balancer_action(
+                    f"→ {best_label} ({metric})" if res.get("ok") else f"Ошибка: {res.get('error', '')[:40]}",
+                    record=True,
+                )
             else:
                 self._balancer_state = "idle"
             self._emit_status()
@@ -1430,3 +1435,16 @@ class Supervisor:
     def _metric(p: dict[str, Any]) -> str:
         spd = p.get("speed_mbps")
         return f"{p.get('http204_ms')} мс" + (f" · {spd} Mbps" if isinstance(spd, (int, float)) else "")
+
+    @staticmethod
+    def _node_label(node: dict[str, Any], nodes: list[dict[str, Any]]) -> str:
+        name = str(node.get("name") or node.get("id") or "Без имени")
+        server = str(node.get("server") or "").strip()
+        if server and sum(1 for n in nodes if str(n.get("name") or n.get("id") or "Без имени") == name) > 1:
+            return f"{name} ({server})"
+        return name
+
+    def _set_balancer_action(self, text: str, *, record: bool = False) -> None:
+        self._balancer_last_action = text
+        if record and text:
+            self._balancer_history.append({"ts": int(time.time()), "text": text})
