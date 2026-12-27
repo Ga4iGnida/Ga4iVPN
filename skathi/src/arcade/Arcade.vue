@@ -157,6 +157,11 @@
           </div>
 
           <div class="field-block">
+            <div class="field-label">Быстрые пресеты (добавляют/снимают в полях формы):</div>
+            <div id="splitPresetChips" class="chips"></div>
+          </div>
+
+          <div class="field-block">
             <label for="routeHost" class="field-label">Проверка маршрута · sing-box TUN</label>
             <div class="row">
               <input id="routeHost" class="input" placeholder="music.yandex.ru" maxlength="253" spellcheck="false" />

@@ -886,6 +886,93 @@ function renderGeo() {
   if (el && el.textContent !== text) el.textContent = text;
 }
 
+const SPLIT_PRESETS = [
+  {
+    id: "steam",
+    label: "Steam / Игры (обход)",
+    kind: "direct",
+    domains: ["steampowered.com", "steamcommunity.com", "steamstatic.com", "steamcontent.com", "steamusercontent.com", "steamgames.com", "steam-chat.com", "steamserver.net", "valvesoftware.com"],
+    procs: ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe", "dota2.exe", "PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExileSteam.exe", "PathOfExile_x64Steam.exe", "PathOfExile2.exe"],
+  },
+  {
+    id: "yandex",
+    label: "Яндекс (обход)",
+    kind: "direct",
+    domains: ["yandex.net", "yastatic.net", "yandex.com", "ya.ru", "yandex.ru"],
+    procs: [],
+  },
+  {
+    id: "banks",
+    label: "Банки РФ (обход)",
+    kind: "direct",
+    domains: ["sberbank.ru", "sber.ru", "tbank.ru", "tinkoff.ru", "vtb.ru", "alfabank.ru", "gosuslugi.ru", "nalog.gov.ru", "nspk.ru"],
+    procs: [],
+  },
+  {
+    id: "telegram",
+    label: "Telegram (VPN)",
+    kind: "proxy",
+    domains: ["t.me", "telegram.org", "telegram.me", "tdesktop.com", "telegra.ph", "web.telegram.org"],
+    dropProcsInBlacklist: ["Telegram.exe"],
+    procs: ["Telegram.exe"],
+  },
+  {
+    id: "discord",
+    label: "Discord (VPN)",
+    kind: "proxy",
+    domains: ["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discord.app"],
+    dropProcsInBlacklist: [],
+    procs: [],
+  },
+];
+
+function hasAllItems(list, items) {
+  const set = new Set((list || []).map(x => String(x).toLowerCase()));
+  return items.every(x => set.has(x.toLowerCase()));
+}
+
+function renderSplitPresetChips() {
+  const wrap = $("splitPresetChips");
+  if (!wrap) return;
+  const mode = ($("stMode")?.value || "blacklist").toLowerCase();
+  const domEl = $("stDomains"), procEl = $("stProcs"), ovrEl = $("stOverride");
+  if (!domEl || !procEl || !ovrEl) return;
+  const curDom = linesToArr(domEl.value), curProc = linesToArr(procEl.value), curOvr = linesToArr(ovrEl.value);
+  wrap.replaceChildren(...SPLIT_PRESETS.map(p => {
+    const useOverride = mode === "blacklist" && p.kind === "proxy";
+    const domTarget = useOverride ? curOvr : curDom;
+    const domOk = !p.domains.length || hasAllItems(domTarget, p.domains);
+    const procOk = useOverride ? !(p.dropProcsInBlacklist || []).some(x => hasAllItems(curProc, [x])) : (!p.procs.length || hasAllItems(curProc, p.procs));
+    const active = domOk && procOk;
+    const text = mode === "whitelist" ? p.label.replace(" (обход)", "").replace(" (VPN)", "") : p.label;
+    const btn = element("button", active ? "chip active" : "chip", text, {type: "button", title: "Нажмите, чтобы добавить или снять правила в форме (сохраняется кнопкой «Сохранить Split-TUN»)"});
+    btn.onclick = () => {
+      let d = linesToArr(domEl.value), pr = linesToArr(procEl.value), ov = linesToArr(ovrEl.value);
+      if (useOverride) {
+        if (active) {
+          for (const item of p.domains) ov = dropItem(ov, item);
+        } else {
+          for (const item of p.domains) ov = addUnique(ov, item);
+          for (const item of (p.dropProcsInBlacklist || [])) pr = dropItem(pr, item);
+        }
+      } else {
+        if (active) {
+          for (const item of p.domains) d = dropItem(d, item);
+          for (const item of p.procs) pr = dropItem(pr, item);
+        } else {
+          for (const item of p.domains) d = addUnique(d, item);
+          for (const item of p.procs) pr = addUnique(pr, item);
+        }
+      }
+      domEl.value = arrToLines(d);
+      procEl.value = arrToLines(pr);
+      ovrEl.value = arrToLines(ov);
+      renderSplitPresetChips();
+    };
+    return btn;
+  }));
+}
+
 function renderSplitTun() {
   renderGeo();
   renderRoutingMode();
@@ -905,6 +992,8 @@ function renderSplitTun() {
   wrap.replaceChildren(...(STATE.country_presets || []).map(c =>
     element("button", selected.has(c.code) ? "chip active" : "chip", c.label, {"data-cc":c.code})));
   wrap.querySelectorAll(".chip").forEach(btn => { btn.onclick = () => btn.classList.toggle("active"); });
+  renderSplitPresetChips();
+  if ($("stMode")) $("stMode").onchange = renderSplitPresetChips;
 }
 
 function renderSubs() {
@@ -1140,6 +1229,16 @@ function dropItem(list, item) {
   return (Array.isArray(list) ? list : []).filter(x => String(x).toLowerCase() !== low);
 }
 
+function matchesPyRegex(pat, value) {
+  try {
+    const raw = String(pat || "");
+    const flags = raw.startsWith("(?i)") ? "i" : "";
+    return new RegExp(flags ? raw.slice(4) : raw, flags).test(value);
+  } catch {
+    return false;
+  }
+}
+
 async function applyConnRule(row, action) {
   const cur = STATE.split_tun || {};
   const mode = (cur.mode || "blacklist").toLowerCase();
@@ -1179,15 +1278,30 @@ async function applyConnRule(row, action) {
       label = `${cidr} → в обход`;
     }
   } else if (action === "proxy") {
-    if (row.outbound === "direct" && row.matched_by === "process" && row.process &&
-        next.process_name.some(x => String(x).toLowerCase() === row.process.toLowerCase())) {
-      next.process_name = dropItem(next.process_name, row.process);
-      label = `${row.process} → убран из обхода`;
-    } else if (host) {
+    if (row.outbound === "direct" && row.matched_by === "process") {
+      const removed = [];
+      if (row.process && next.process_name.some(x => String(x).toLowerCase() === row.process.toLowerCase())) {
+        next.process_name = dropItem(next.process_name, row.process);
+        removed.push(row.process);
+      }
+      if (row.process_path && next.process_path.some(x => String(x).toLowerCase() === row.process_path.toLowerCase())) {
+        next.process_path = dropItem(next.process_path, row.process_path);
+        removed.push("process_path");
+      }
+      if (row.process_path) {
+        const prevLen = next.process_path_regex.length;
+        next.process_path_regex = next.process_path_regex.filter(pat => !matchesPyRegex(pat, row.process_path));
+        if (next.process_path_regex.length < prevLen) removed.push("regex");
+      }
+      if (removed.length) {
+        label = `${row.process || "процесс"} → убран из обхода (${removed.join(", ")})`;
+      }
+    }
+    if (!label && host) {
       if (mode === "blacklist") next.proxy_override_domains = addUnique(next.proxy_override_domains, host);
       else next.domain_suffix = addUnique(next.domain_suffix, host);
       label = `${host} → через VPN`;
-    } else if (cidr) {
+    } else if (!label && cidr) {
       if (mode === "blacklist") next.ip_cidr = dropItem(dropItem(next.ip_cidr, ip), cidr);
       else next.ip_cidr = addUnique(next.ip_cidr, cidr);
       label = `${cidr} → через VPN`;
