@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import geo_rules
 from .store import COUNTRY_PRESETS, RUNTIME_DIR, default_split_tun
 
 ROUTE_EXCLUDE_PRIVATE = [
@@ -84,7 +85,7 @@ def _safe_tag(tag: str, used: set[str]) -> str:
 
 
 def _collect_rule_sets(split: dict[str, Any], settings: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Build sing-box remote binary rule_sets for countries/geosites/geoips."""
+    """Collect source URLs for local sing-box snapshots for countries/geosites/geoips."""
     if not split.get("enabled", True):
         return [], []
     tags: list[str] = []
@@ -94,6 +95,8 @@ def _collect_rule_sets(split: dict[str, Any], settings: dict[str, Any]) -> tuple
         t = t.strip().lower()
         if not t or t in seen:
             return
+        if not re.fullmatch(r"(geoip|geosite)-[a-z0-9][a-z0-9._@!-]{0,127}", t):
+            raise ValueError("Некорректное имя геобазы")
         seen.add(t)
         tags.append(t)
 
@@ -120,16 +123,7 @@ def _collect_rule_sets(split: dict[str, Any], settings: dict[str, Any]) -> tuple
     base_gi = settings.get("geoip_srs_base_url", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set").rstrip("/")
     for t in tags:
         url = f"{base_gi}/{t}.srs" if t.startswith("geoip-") else f"{base_gs}/{t}.srs"
-        rs_defs.append(
-            {
-                "type": "remote",
-                "tag": t,
-                "format": "binary",
-                "url": url,
-                "http_client": {"detour": "direct"},
-                "update_interval": "7d",
-            }
-        )
+        rs_defs.append({"tag": t, "url": url})
     return rs_defs, tags
 
 
@@ -224,7 +218,7 @@ def build_singbox_config(
     settings: dict[str, Any],
     *,
     tun_mode: bool = True,
-    use_remote_rulesets: bool = True,
+    geo_sources: list | None = None,
     bind_interface: str | None = None,
     routing_profile: str = "ru_direct",
     relay_node: dict[str, Any] | None = None,
@@ -347,7 +341,7 @@ def build_singbox_config(
     else:
         effective_split = split
 
-    rs_defs, rs_tags = _collect_rule_sets(effective_split, settings) if use_remote_rulesets else ([], [])
+    rs_defs, rs_tags = _collect_rule_sets(effective_split, settings)
     rules, final_ob = _build_sb_split_rules(effective_split, rs_tags, selector_tag)
 
     route: dict[str, Any] = {
@@ -357,7 +351,9 @@ def build_singbox_config(
         "default_domain_resolver": "dns-exit" if is_relay else "local",
     }
     if rs_defs:
-        route["rule_set"] = rs_defs
+        if geo_sources is not None:
+            geo_sources.extend(rs_defs)
+        route["rule_set"] = geo_rules.prepare(rs_defs)
 
     experimental: dict[str, Any] = {
         "clash_api": {
@@ -365,13 +361,6 @@ def build_singbox_config(
             "secret": settings.get("clash_api_secret", ""),
         }
     }
-    if use_remote_rulesets and rs_defs:
-        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        experimental["cache_file"] = {
-            "enabled": True,
-            "path": str(RUNTIME_DIR / "singbox_cache.db"),
-        }
-
     cfg: dict[str, Any] = {
         "log": {"level": "warn", "timestamp": True},
         "dns": _build_sb_dns(effective_split, rs_tags, proxy_tag=selector_tag, routing_profile=routing_profile),

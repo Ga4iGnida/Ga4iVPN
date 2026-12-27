@@ -78,6 +78,14 @@ Open **Split-TUN → Режим маршрутизации** (routing mode). A s
 | **RU Exit** | Uses the selected server as a full-tunnel exit. Choose a server in Russia if you need a Russian IP address. |
 | **RU Relay** | The connection goes through an intermediate **Relay** before reaching the **Exit**. The destination sees the exit address. |
 
+### Geo databases and route checks
+
+In **Split-TUN**, RU Direct bypasses matching destinations in exclusion mode and tunnels matches in inclusion mode. Forced VPN domains take precedence for public addresses. RU combines a [domain list](https://github.com/v2fly/domain-list-community/blob/master/data/category-ru) and [IP networks](https://github.com/SagerNet/sing-geoip/tree/rule-set).
+
+The ZIP includes sing-box databases for all five presets. Background updates run weekly and retry after five minutes on failure. The last working cache remains available. Updates take effect on the next connection. If a custom list is unavailable and has no working copy, reconnect once it downloads.
+
+Connect with sing-box TUN, enter a domain or IP under **Split-TUN** and click **Проверить**. The forecast uses system DNS and up to four addresses, excluding process rules. Browser DNS and CDN addresses may differ. Xray uses separate DAT files.
+
 ### RU Relay
 
 ![Two-hop connection from a PC through Moscow and Helsinki to the internet](docs/images/route.svg)

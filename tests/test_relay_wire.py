@@ -121,7 +121,7 @@ class WireTests(unittest.TestCase):
         split = store.default_split_tun()
         if engine == "sing-box":
             cfg, _ = builders.build_singbox_config([self.relay, self.exit], "exit", split, settings,
-                                                    use_remote_rulesets=False, **args)
+                                                    **args)
             cfg.pop("experimental")  # no clash listener
         else:
             cfg = builders.build_xray_config(self.exit, split, settings, **args)

@@ -814,7 +814,16 @@ function renderRoutingMode() {
   }
 }
 
+function renderGeo() {
+  const st = STATE.status;
+  const text = st?.geo_status?.join("  ·  ") || (!st?.connected ? "Базы проверяются при подключении"
+    : st.engine === "xray" ? "Xray · встроенные geoip.dat и geosite.dat" : "Геобазы не используются активным профилем");
+  const el = document.getElementById("geoStatus");
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
 function renderSplitTun() {
+  renderGeo();
   renderRoutingMode();
   const st = STATE.split_tun || {};
   document.getElementById("stEnabled").checked = st.enabled !== false;
@@ -1018,6 +1027,7 @@ async function pollStatus() {
     const newChecked = res.status?.active_probe?.checked_at;
     if (revision !== connectionRevision) return;
     STATE.status = res.status;
+    renderGeo();
     renderHero();
     if (changed) renderNodes();
     if (newChecked && newChecked !== prevChecked) {
@@ -1334,6 +1344,18 @@ async function init() {
       }
     }
   };
+
+  const routeHost = document.getElementById("routeHost");
+  const result = document.getElementById("routeResult");
+  const check = document.getElementById("routeCheck");
+  routeHost.oninput = () => { result.textContent = ""; };
+  routeHost.onkeydown = e => { if (e.key === "Enter") check.click(); };
+  check.onclick = () => withBusy(check, async () => {
+    const value = routeHost.value;
+    result.textContent = "Проверяю…";
+    const res = await host.route_check(value.trim());
+    if (value === routeHost.value) result.textContent = res.ok ? res.lines.join("\n") : res.error || "Ошибка проверки";
+  });
 
   document.getElementById("saveSplitBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const countries = [...document.querySelectorAll("#countryChips .chip.active")].map(c => c.dataset.cc);

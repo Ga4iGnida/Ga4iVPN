@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import wfp
+from . import wfp, geo_rules
 from .builders import relay_engine, build_singbox_config, build_xray_config, write_runtime_json
 from .netprobe import detect_physical_interface
 from .platform import (
@@ -61,7 +61,11 @@ class Supervisor:
         self._last_crash_mono = 0.0
         self._connected_since_mono = 0.0
         self._connected_since_wall = 0
-        self._force_local_rulesets = False
+        self._geo_sources = []
+        self._geo_route = {}
+        self._geo_missing = []
+        self._geo_next = 0.0
+        self._geo_thread = None
         self._active_profile = "ru_direct"
         self._active_relay_id: str | None = None
         self._active_split_mode = "full_tunnel"
@@ -170,6 +174,10 @@ class Supervisor:
             split_mode = self._active_split_mode if running else (rr.get("split_mode") or "full_tunnel")
             return {
                 "connected": running,
+                "geo_status": geo_rules.status(
+                    (self._geo_sources if running else []) + self._geo_missing,
+                    self._geo_route if running else {},
+                ),
                 "kill_switch": settings.get("kill_switch") is True,
                 "kill_switch_active": self.guard.active,
                 "connected_since": self._connected_since_wall if running else 0,
@@ -391,8 +399,7 @@ class Supervisor:
             # Build and validate BEFORE stopping an existing working VPN connection.
             endpoint = None
             previous_endpoint = self._guard_endpoint
-            allow_rs_fallback = not protected and not (routing_profile == "ru_relay" and split_mode != "full_tunnel")
-            use_remote_rs = not self._force_local_rulesets if allow_rs_fallback else True
+            sources = []
             if engine == "sing-box":
                 try:
                     cfg, tag_map = build_singbox_config(
@@ -401,7 +408,7 @@ class Supervisor:
                         split,
                         settings,
                         tun_mode=tun_mode,
-                        use_remote_rulesets=use_remote_rs,
+                        geo_sources=sources,
                         routing_profile=routing_profile,
                         relay_node=relay_node,
                         split_mode=split_mode,
@@ -411,6 +418,10 @@ class Supervisor:
                         if (not self._guard_endpoint or self._guard_endpoint[2] != endpoint[2]) and wfp.interface_luid(endpoint[2]):
                             raise ValueError("Kill Switch: имя TUN занято другим адаптером")
                 except (ValueError, KeyError, TypeError, OSError) as exc:
+                    if sources and isinstance(exc, geo_rules.Missing):
+                        self._geo_missing = sources
+                        self._ensure_watchdog()
+                        return _restore_backup_and_abort(str(exc))
                     if protected:
                         return _pin_error("sing-box", exc)
                     self._chain_error = str(exc) if routing_profile == "ru_relay" else ""
@@ -461,34 +472,6 @@ class Supervisor:
             self.sb_tag_map = tag_map
 
             res = self._launch(engine, cmd, env, tun_mode, endpoint)
-            if (
-                not res["ok"]
-                and allow_rs_fallback
-                and engine == "sing-box"
-                and use_remote_rs
-                and "rule-set" in res.get("raw_err", "").lower()
-            ):
-                # Fallback when GitHub rule-sets cannot be fetched on startup (keep local rules active).
-                self._log("Remote rule-set download failed; retrying sing-box with local split-tun rules only.")
-                self._force_local_rulesets = True
-                cfg, tag_map = build_singbox_config(
-                    nodes,
-                    node["id"],
-                    split,
-                    settings,
-                    tun_mode=tun_mode,
-                    use_remote_rulesets=False,
-                    routing_profile=routing_profile,
-                    relay_node=relay_node,
-                    split_mode=split_mode,
-                )
-                cfg_path = write_runtime_json("active_singbox.json", cfg)
-                ok, err = self.validate_config("sing-box", cfg_path)
-                if ok:
-                    self.sb_tag_map = tag_map
-                    cmd = [settings["sing_box_path"], "run", "-c", str(cfg_path)]
-                    res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
-
             if not res["ok"]:
                 rolled_back = False
                 # Fail-closed: NEVER roll back from ru_relay onto a direct/non-relay session or different relay.
@@ -544,13 +527,17 @@ class Supervisor:
                         self._exit_status = "error"
                         hint = ""
                         if split_mode != "full_tunnel" and "rule-set" in res.get("raw_err", "").lower():
-                            hint = " (не удалось скачать .srs rule-set — попробуйте режим «Весь трафик через RU Relay»)"
+                            hint = " (ошибка локальной геобазы, проверьте файлы SRS)"
                         self._chain_error = (res["error"] + hint)[:200]
                         self._emit_status()
                 return {"ok": False, "rolled_back": rolled_back, "error": res["error"]}
 
             if prev_backup:
                 prev_backup.unlink(missing_ok=True)
+            self._geo_sources = sources
+            self._geo_missing = []
+            self._geo_route = cfg.get("route", {})
+            self._geo_next = 0
             self.active_engine = engine
             self.active_node_id = node["id"]
             self._active_profile = routing_profile
@@ -784,7 +771,7 @@ class Supervisor:
                     self._release_guard()
                 self._should_be_connected = False
                 self._net_was_offline = False
-                self._force_local_rulesets = False
+                self._geo_missing = []
                 self._crash_restarts = 0
                 self._cleanup_active_configs()
                 self._active_cmd = None
@@ -810,6 +797,17 @@ class Supervisor:
             self._log("Stopped active core.")
             self._emit_status()
             return {"ok": True, "status": self.get_status()}
+
+    def diagnose(self, value):
+        with self.lock:
+            if not self.is_running() or self.active_engine != "sing-box" or not self._active_tun_mode:
+                raise ValueError("Для проверки подключите sing-box в режиме TUN")
+            route = self._geo_route
+        lines = geo_rules.diagnose(route, value)
+        with self.lock:
+            if route is not self._geo_route or not self.is_running():
+                raise ValueError("Подключение изменилось, повторите проверку")
+        return lines
 
     def reload_active(self) -> dict[str, Any]:
         with self.lock:
@@ -1015,13 +1013,6 @@ class Supervisor:
                 return
             if now_mono - self._last_crash_mono < backoff:
                 return
-            # Check if a delayed rule-set download failure caused sing-box to exit after the 12s window.
-            if not (self._active_profile == "ru_relay" and self._active_split_mode != "full_tunnel"):
-                try:
-                    if self.core_log_file.is_file() and "rule-set" in self.core_log_file.read_text(encoding="utf-8", errors="ignore").lower():
-                        self._force_local_rulesets = True
-                except OSError:
-                    pass
             with self.lock:
                 # Re-check under lock to eliminate TOCTOU with user stop() / switch().
                 if not self._should_be_connected or self._stop_watchdog.is_set() or self.is_running() or self.active_node_id != nid:
@@ -1073,6 +1064,15 @@ class Supervisor:
                 self._balancer_wake.clear()
                 if self._stop_watchdog.is_set():
                     return
+                specs = (self._geo_sources if self.is_running() else []) + self._geo_missing
+                if specs and time.monotonic() >= self._geo_next and not (
+                    self._geo_thread and self._geo_thread.is_alive()
+                ):
+                    self._geo_next = time.monotonic() + 60
+                    self._geo_thread = threading.Thread(
+                        target=geo_rules.maintain, args=(specs, self._stop_watchdog.is_set), daemon=True,
+                    )
+                    self._geo_thread.start()
                 force = self._balancer_force
                 connect_if_idle = self._balancer_connect_if_idle
                 self._balancer_force = self._balancer_connect_if_idle = False

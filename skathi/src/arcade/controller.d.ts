@@ -24,6 +24,7 @@ export interface HostClient {
   refresh_group(name: string): Promise<ApiResult>;
   import_input(text: string, group: string): Promise<ApiResult>;
   refresh_subs(): Promise<ApiResult>;
+  route_check(host: string): Promise<ApiResult>;
   save_split_tun(data: Record<string, unknown>): Promise<ApiResult>;
   save_settings(data: Record<string, unknown>): Promise<ApiResult>;
   export_profile(): Promise<ApiResult>;

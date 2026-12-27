@@ -945,6 +945,15 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     payload["error"] = "; ".join(errors)
                 return send_json(self, 400 if all_failed else 200, payload)
 
+        if path == "/api/route-check":
+            try:
+                lines = SUP.diagnose(body.get("host"))
+            except ValueError as exc:
+                return send_json(self, 400, {"ok": False, "error": str(exc)})
+            except (OSError, subprocess.SubprocessError):
+                return send_json(self, 500, {"ok": False, "error": "Не удалось проверить базы"})
+            return send_json(self, 200, {"ok": True, "lines": lines})
+
         if path == "/api/split-tun":
             with SUP.lock:
                 prev_split = STORE.get_split_tun()

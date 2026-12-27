@@ -106,7 +106,7 @@ class RelayTests(unittest.TestCase):
         self.settings["ru_relay"]["split_mode"] = "ru_direct_relay"
         self.assertFalse(self.sup.start("e")["ok"])
         self.sup._spawn_core.assert_called_once()
-        self.assertFalse(self.sup._force_local_rulesets)
+        self.assertEqual(self.sup._geo_route, {})
 
     def test_failed_direct_to_relay_validation_stops_old_process(self):
         self.online()

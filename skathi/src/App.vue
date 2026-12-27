@@ -189,6 +189,7 @@ const host = {
   refresh_group: (name: string) => daemonCall("POST", "/api/group/refresh", {name}, 40000),
   import_input: (text: string, group: string) => daemonCall("POST", "/api/import", {text, group}, 25000),
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
+  route_check: (host: string) => daemonCall("POST", "/api/route-check", {host}, 25000),
   save_split_tun: (data: Record<string,unknown>) => daemonCall("POST", "/api/split-tun", data, 20000),
   save_settings: (data: Record<string,unknown>) => daemonCall("POST", "/api/settings", data, 45000),
   export_profile: () => daemonCall("GET", "/api/config/export", undefined, 10000),

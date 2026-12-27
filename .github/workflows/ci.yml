@@ -59,7 +59,7 @@ jobs:
           exit1 = {'id':'de1','name':'DE','supports_singbox':True,'supports_xray':True,'outbound_sb':{'type':'vless','server':'de.example.com','server_port':443,'uuid':'22222222-2222-4222-8222-222222222222','detour':'evil','tls':{'enabled':True,'server_name':'www.microsoft.com'}},'outbound_xr':{'protocol':'vless','settings':{'address':'de.example.com','port':443,'id':'22222222-2222-4222-8222-222222222222','encryption':'none'},'streamSettings':{'network':'tcp','security':'tls','sockopt':{'dialerProxy':'evil'}}}}
           s['dpi'] = {'enabled': True, 'packets':'tlshello','length':'100-200','interval':'10-20'}
           for sm in ('full_tunnel','ru_direct_relay','custom_split'):
-              cfg, tmap = builders.build_singbox_config([relay, exit1], 'de1', sp, s, tun_mode=True, use_remote_rulesets=False, routing_profile='ru_relay', relay_node=relay, split_mode=sm)
+              cfg, tmap = builders.build_singbox_config([relay, exit1], 'de1', sp, s, tun_mode=True, routing_profile='ru_relay', relay_node=relay, split_mode=sm)
               obs = {o['tag']: o for o in cfg['outbounds']}
               assert 'ru1' not in tmap and 'de1' in tmap
               assert obs['ru-relay'].get('domain_resolver') == 'bootstrap' and obs['ru-relay']['tls'].get('fragment') is True

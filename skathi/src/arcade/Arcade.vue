@@ -153,6 +153,17 @@
           <div class="field-block">
             <div class="field-label">Страны (geoip / geosite):</div>
             <div id="countryChips" class="chips"></div>
+            <div class="hint" id="geoStatus" aria-live="polite"></div>
+          </div>
+
+          <div class="field-block">
+            <label for="routeHost" class="field-label">Проверка маршрута · sing-box TUN</label>
+            <div class="row">
+              <input id="routeHost" class="input" placeholder="music.yandex.ru" maxlength="253" spellcheck="false" />
+              <button id="routeCheck" class="btn" type="button">Проверить</button>
+            </div>
+            <div class="hint" id="routeResult" aria-live="polite" style="white-space: pre-line; overflow-wrap: anywhere"></div>
+            <div class="hint">Прогноз по активным правилам и DNS без учёта приложения. Для точной проверки адреса введите IP.</div>
           </div>
 
           <div class="grid-2">

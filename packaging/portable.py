@@ -70,6 +70,11 @@ def assemble(root):
                  "web/fonts/pressstart2p-OFL.txt", "web/fonts/russoone-OFL.txt"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, root / name)
+    shutil.copyfile(ROOT / "core/geo_rules.py", root / "core/geo_rules.py")
+    geo = ROOT / "core/geo"
+    (root / "core/geo").mkdir()
+    for name in ["sha256.json", "SOURCES.md", *(tag + ".srs" for tag in json.loads((geo / "sha256.json").read_text()))]:
+        shutil.copyfile(geo / name, root / "core/geo" / name)
     runtime.mkdir()
     for name in LOCK:
         source = CACHE / name

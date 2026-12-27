@@ -75,3 +75,18 @@ test("Kill Switch does not show success when an older service ignores it", async
   assert.equal(input.disabled, false);
   assert.equal(errors.length, 1);
 });
+
+test("geo status shows retry, recovery and disconnected state", () => {
+  const {context} = setup(() => ({}));
+  const el = {textContent: ""};
+  context.document.getElementById = id => id === "geoStatus" ? el : null;
+  context.STATE.status = {connected: true, geo_status: ["geoip-ru — кеш · сбой обновления, автоповтор"]};
+  context.renderGeo();
+  assert.match(el.textContent, /автоповтор/);
+  context.STATE.status.geo_status = ["geoip-ru — кеш"];
+  context.renderGeo();
+  assert.equal(el.textContent, "geoip-ru — кеш");
+  context.STATE.status = {connected: false};
+  context.renderGeo();
+  assert.match(el.textContent, /при подключении/);
+});

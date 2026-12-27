@@ -173,7 +173,7 @@ jobs:
           assert f'$version = "{v}"' in (root / "packaging/install.ps1").read_text(encoding="utf-8")
           print("Unpacked runtime and version files verified:", v)
           '@ | & "$root\runtime\python.exe" -
-          & "$root\runtime\python.exe" -c "import runpy,unittest,sys; cases=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for f in ('test_relay_wire.py','test_wfp.py') for c in runpy.run_path('tests/'+f).values() if isinstance(c,type) and issubclass(c,unittest.TestCase)); r=unittest.TextTestRunner(verbosity=2).run(cases); sys.exit(not r.wasSuccessful() or bool(r.skipped) or not r.testsRun)"
+          & "$root\runtime\python.exe" -c "import runpy,unittest,sys; cases=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for f in ('test_relay_wire.py','test_wfp.py','test_geo.py') for c in runpy.run_path('tests/'+f).values() if isinstance(c,type) and issubclass(c,unittest.TestCase)); r=unittest.TextTestRunner(verbosity=2).run(cases); sys.exit(not r.wasSuccessful() or bool(r.skipped) or not r.testsRun)"
           New-Item -ItemType Directory -Path out
           Copy-Item -LiteralPath $zip,"$zip.sha256" -Destination out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
