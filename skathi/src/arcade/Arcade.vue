@@ -341,13 +341,35 @@
       <section class="tab" id="tab-logs">
         <div class="card">
           <div class="row space-between">
-            <h2>Журнал событий</h2>
             <div class="row">
+              <button class="chip active" id="logsModeEvents">События</button>
+              <button class="chip" id="logsModeConns">Соединения</button>
+            </div>
+            <div class="row" id="eventsActions">
               <button class="btn" id="exportDiagBtn">Экспорт диагностики</button>
               <button class="btn" id="refreshLogsBtn">Обновить</button>
             </div>
+            <div class="row hidden" id="connsActions">
+              <button class="btn" id="connsPauseBtn">Пауза</button>
+              <button class="btn" id="refreshConnsBtn">Обновить</button>
+            </div>
           </div>
-          <div class="systems"><span id="daemonBadge"></span><span id="probeBadge"></span><span id="adminBadge"></span></div><pre id="logsBox" class="logs-box"></pre>
+          <div id="eventsPane">
+            <div class="systems"><span id="daemonBadge"></span><span id="probeBadge"></span><span id="adminBadge"></span></div>
+            <pre id="logsBox" class="logs-box"></pre>
+          </div>
+          <div id="connsPane" class="hidden">
+            <div class="row space-between conn-bar">
+              <div class="row">
+                <input type="search" id="connsSearch" class="input sm" placeholder="Процесс, домен или IP…" />
+                <button class="chip active" data-conn-filter="all">Все</button>
+                <button class="chip" data-conn-filter="proxy">VPN</button>
+                <button class="chip" data-conn-filter="direct">DIRECT</button>
+              </div>
+              <span class="hint" id="connsStats">—</span>
+            </div>
+            <div id="connsList" class="conns-list"></div>
+          </div>
         </div>
       </section>
     </aside>
@@ -663,4 +685,17 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #hero.compact .happ-row.selected{background:#2563eb;color:#f8fafc}
 #hero.compact #connectBtn,#hero.compact .btn-gold{color:#0b1220;background:#60a5fa;box-shadow:inset 1px 1px #93c5fd,inset -1px -2px #2563eb,0 2px #0f172a}
 #hero.compact.connected #connectBtn{color:#f8fafc;background:#dc2626;box-shadow:inset 1px 1px #f87171,inset -1px -2px #991b1b,0 2px #0f172a}
+.conn-bar{margin:8px 0;gap:6px}
+.conn-bar .input{width:190px;max-width:100%}
+.conns-list{display:flex;flex-direction:column;gap:4px;max-height:360px;overflow:auto}
+.conn-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid #444850;border-radius:4px;background:#262930;font-size:12px}
+.conn-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.conn-title{display:flex;align-items:center;gap:6px;min-width:0}
+.conn-host{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--white);font-family:Consolas,monospace}
+.conn-meta{display:flex;flex-wrap:wrap;gap:6px;color:var(--muted);font-size:11px}
+.conn-badge{padding:1px 5px;border-radius:3px;font-size:10px;font-weight:700;flex:none}
+.conn-badge.proxy{background:#1f4e3d;color:#86efac}
+.conn-badge.direct{background:#4b3f23;color:#fde68a}
+.conn-badge.block{background:#5c2626;color:#fca5a5}
+.conn-actions{display:flex;gap:4px;flex:none}
 </style>

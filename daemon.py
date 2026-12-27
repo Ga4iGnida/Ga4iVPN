@@ -645,6 +645,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
         if path == "/api/logs":
             return send_json(self, 200, {"ok": True, "logs": SUP.get_log_tail(150)})
+        if path == "/api/connections":
+            return send_json(self, 200, SUP.get_connections())
         if path == "/api/update":
             force = parse_qs(urlparse(self.path).query).get("force") == ["1"]
             return send_json(self, 200, check_for_update(force=force))

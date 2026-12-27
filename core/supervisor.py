@@ -254,6 +254,79 @@ class Supervisor:
             self._log(f"Clash API switch error: {exc}")
             return False
 
+    def get_connections(self) -> dict[str, Any]:
+        from .rpc import get_session
+        with self.lock:
+            running = self.is_running()
+            engine = self.active_engine
+            settings = self.store.get_settings()
+        if not running:
+            return {"ok": True, "available": False, "reason": "VPN отключён", "connections": []}
+        if engine != "sing-box":
+            return {"ok": True, "available": False, "reason": "Живые соединения доступны при активном sing-box", "connections": []}
+        listen = settings.get("clash_api_listen", "127.0.0.1:9091")
+        secret = settings.get("clash_api_secret", "")
+        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+        try:
+            with get_session().get(f"http://{listen}/connections", headers=headers, timeout=2.5) as r:
+                if r.status_code != 200:
+                    return {"ok": False, "available": False, "reason": f"Clash API HTTP {r.status_code}", "connections": []}
+                data = r.json()
+        except Exception as exc:
+            return {"ok": False, "available": False, "reason": f"Clash API недоступен: {exc}", "connections": []}
+        raw_conns = data.get("connections") or []
+        groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for c in raw_conns:
+            if not isinstance(c, dict):
+                continue
+            meta = c.get("metadata") or {}
+            proc_path = str(meta.get("processPath") or "")
+            proc_name = Path(proc_path).name if proc_path else str(meta.get("process") or "")
+            host = str(meta.get("host") or "").strip().lower()
+            ip = str(meta.get("destinationIP") or "").strip()
+            target = host or ip
+            if not target:
+                continue
+            chains = [str(x) for x in (c.get("chains") or [])]
+            chains_low = {x.lower() for x in chains}
+            outbound = "direct" if "direct" in chains_low else ("block" if "block" in chains_low else "proxy")
+            raw_rule = str(c.get("rule") or "")
+            rule = re.sub(r"=\[[^\]]*\]", "", raw_rule).split("=>", 1)[0].strip()[:40]
+            key = (proc_name.lower(), target, outbound)
+            ul = int(c.get("upload") or 0)
+            dl = int(c.get("download") or 0)
+            if key in groups:
+                g = groups[key]
+                g["upload"] += ul
+                g["download"] += dl
+                g["count"] += 1
+            else:
+                groups[key] = {
+                    "process": proc_name,
+                    "process_path": proc_path,
+                    "host": host,
+                    "ip": ip,
+                    "port": str(meta.get("destinationPort") or ""),
+                    "network": str(meta.get("network") or "").lower(),
+                    "outbound": outbound,
+                    "chain": chains[0] if chains else outbound,
+                    "rule": rule,
+                    "matched_by": "process" if raw_rule.startswith("process_") else "",
+                    "upload": ul,
+                    "download": dl,
+                    "count": 1,
+                }
+        items = sorted(groups.values(), key=lambda x: (-(x["upload"] + x["download"]), -x["count"], x["host"] or x["ip"]))[:200]
+        return {
+            "ok": True,
+            "available": True,
+            "count": len(raw_conns),
+            "upload_total": int(data.get("uploadTotal") or 0),
+            "download_total": int(data.get("downloadTotal") or 0),
+            "memory": int(data.get("memory") or 0),
+            "connections": items,
+        }
+
     def start(self, node_id: str | None = None, *, tun_mode: bool = True, force_cold: bool = False) -> dict[str, Any]:
         # Covers UI, hot-switch fallback, profile reload and watchdog restarts.
         if DEV_MODE:

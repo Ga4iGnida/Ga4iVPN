@@ -212,6 +212,7 @@ const host = {
     const res = await daemonCall("GET", "/api/logs", undefined, 5000);
     return Array.isArray(res.logs) ? res.logs : [];
   },
+  get_connections: () => daemonCall("GET", "/api/connections", undefined, 4000),
   async pick_json_file() {
     try {
       const [handle] = await showOpenFilePicker({

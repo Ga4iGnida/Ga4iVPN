@@ -408,6 +408,11 @@ async function changeConnection(id) {
 
 const $ = id => document.getElementById(id);
 let openTab = "nodes";
+let logsView = "events";
+let connsFilter = "all";
+let connsSearch = "";
+let connsPaused = false;
+let lastConns = { available: false, reason: "", connections: [], count: 0, upload_total: 0, download_total: 0, memory: 0 };
 function switchPanel(tab) {
   closeGroupMenu();
   openTab = tab || "nodes";
@@ -417,7 +422,22 @@ function switchPanel(tab) {
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + openTab));
   document.querySelectorAll("[data-open]").forEach(b => b.setAttribute("aria-expanded", String(b.dataset.open === openTab)));
   if (openTab === "import") $("importText").focus();
-  if (openTab === "logs") refreshLogs();
+  if (openTab === "logs") {
+    if (logsView === "conns") void refreshConnections();
+    else void refreshLogs();
+  }
+}
+
+function setLogsView(view) {
+  logsView = view === "conns" ? "conns" : "events";
+  $("logsModeEvents")?.classList.toggle("active", logsView === "events");
+  $("logsModeConns")?.classList.toggle("active", logsView === "conns");
+  $("eventsPane")?.classList.toggle("hidden", logsView !== "events");
+  $("connsPane")?.classList.toggle("hidden", logsView !== "conns");
+  $("eventsActions")?.classList.toggle("hidden", logsView !== "events");
+  $("connsActions")?.classList.toggle("hidden", logsView !== "conns");
+  if (logsView === "conns") void refreshConnections();
+  else void refreshLogs();
 }
 
 function renderHero() {
@@ -1044,10 +1064,177 @@ async function pollStatus() {
         renderNodes();
       }
     }
+    if (openTab === "logs" && logsView === "conns" && !connsPaused && !host.is_window_hidden?.()) {
+      void refreshConnections();
+    }
   } catch (e) {
     STATE.daemonUp = false;
     renderHero();
   }
+}
+
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function isIpTarget(val) {
+  if (!val) return false;
+  return val.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(val);
+}
+
+function addUnique(list, item) {
+  const arr = Array.isArray(list) ? [...list] : [];
+  const low = item.toLowerCase();
+  return arr.some(x => String(x).toLowerCase() === low) ? arr : [...arr, item];
+}
+
+function dropItem(list, item) {
+  const low = item.toLowerCase();
+  return (Array.isArray(list) ? list : []).filter(x => String(x).toLowerCase() !== low);
+}
+
+async function applyConnRule(row, action) {
+  const cur = STATE.split_tun || {};
+  const mode = (cur.mode || "blacklist").toLowerCase();
+  const next = {
+    enabled: cur.enabled !== false,
+    mode,
+    countries: [...(cur.countries || [])],
+    geosites: [...(cur.geosites || [])],
+    geoips: [...(cur.geoips || [])],
+    ip_cidr: [...(cur.ip_cidr || [])],
+    domain_suffix: [...(cur.domain_suffix || [])],
+    process_name: [...(cur.process_name || [])],
+    process_path: [...(cur.process_path || [])],
+    process_path_regex: [...(cur.process_path_regex || [])],
+    proxy_override_domains: [...(cur.proxy_override_domains || [])],
+  };
+  const host = row.host && !isIpTarget(row.host) ? row.host : "";
+  const ip = row.ip || (isIpTarget(row.host) ? row.host : "");
+  const cidr = ip ? (ip.includes(":") ? `${ip}/128` : `${ip}/32`) : "";
+  let label = "";
+  if (action === "direct_proc" && row.process) {
+    if (mode === "blacklist") next.process_name = addUnique(next.process_name, row.process);
+    else next.process_name = dropItem(next.process_name, row.process);
+    label = `${row.process} → в обход`;
+  } else if (action === "direct") {
+    if (host) {
+      if (mode === "blacklist") {
+        next.domain_suffix = addUnique(next.domain_suffix, host);
+        next.proxy_override_domains = dropItem(next.proxy_override_domains, host);
+      } else {
+        next.domain_suffix = dropItem(next.domain_suffix, host);
+        next.proxy_override_domains = dropItem(next.proxy_override_domains, host);
+      }
+      label = `${host} → в обход`;
+    } else if (cidr) {
+      next.ip_cidr = mode === "blacklist" ? addUnique(next.ip_cidr, cidr) : dropItem(next.ip_cidr, cidr);
+      label = `${cidr} → в обход`;
+    }
+  } else if (action === "proxy") {
+    if (row.outbound === "direct" && row.matched_by === "process" && row.process &&
+        next.process_name.some(x => String(x).toLowerCase() === row.process.toLowerCase())) {
+      next.process_name = dropItem(next.process_name, row.process);
+      label = `${row.process} → убран из обхода`;
+    } else if (host) {
+      if (mode === "blacklist") next.proxy_override_domains = addUnique(next.proxy_override_domains, host);
+      else next.domain_suffix = addUnique(next.domain_suffix, host);
+      label = `${host} → через VPN`;
+    } else if (cidr) {
+      if (mode === "blacklist") next.ip_cidr = dropItem(dropItem(next.ip_cidr, ip), cidr);
+      else next.ip_cidr = addUnique(next.ip_cidr, cidr);
+      label = `${cidr} → через VPN`;
+    }
+  }
+  if (!label) return toast("Нет домена, IP или процесса для правила", true);
+  const res = await host.save_split_tun(next);
+  if (!res?.ok) return toast(res?.error || "Не удалось сохранить правило", true);
+  STATE.split_tun = res.split_tun;
+  renderSplitTun();
+  toast(res.reloaded ? `${label} (применено)` : label);
+  setTimeout(() => void refreshConnections(), 800);
+}
+
+function renderConnections() {
+  const listEl = $("connsList");
+  const statsEl = $("connsStats");
+  if (!listEl || !statsEl) return;
+  if (!lastConns.available) {
+    statsEl.textContent = "—";
+    listEl.replaceChildren(element("div", "hint", lastConns.reason || "Нет данных"));
+    return;
+  }
+  const q = connsSearch.trim().toLowerCase();
+  const rows = (lastConns.connections || []).filter(r => {
+    if (connsFilter !== "all" && r.outbound !== connsFilter) return false;
+    if (!q) return true;
+    return [r.process, r.host, r.ip, r.chain, r.rule].some(v => String(v || "").toLowerCase().includes(q));
+  });
+  statsEl.textContent = `${lastConns.count} сокетов · ↑ ${fmtBytes(lastConns.upload_total)} · ↓ ${fmtBytes(lastConns.download_total)}${lastConns.memory ? " · " + fmtBytes(lastConns.memory) : ""}`;
+  if (!rows.length) {
+    listEl.replaceChildren(element("div", "hint", "Соединений по фильтру нет."));
+    return;
+  }
+  listEl.replaceChildren(...rows.map(r => {
+    const target = `${r.host || r.ip}${r.port ? ":" + r.port : ""}`;
+    const metaParts = [
+      r.process || "—",
+      r.network.toUpperCase(),
+      r.count > 1 ? `×${r.count}` : "",
+      `↑${fmtBytes(r.upload)} ↓${fmtBytes(r.download)}`,
+      r.chain && r.chain !== r.outbound ? r.chain : "",
+      r.rule || "",
+    ].filter(Boolean);
+    const actions = [];
+    if (r.outbound !== "direct") {
+      const bDirect = element("button", "btn sm", "В обход", {title: "Добавить домен/IP в обход VPN"});
+      bDirect.onclick = () => withBusy(bDirect, () => applyConnRule(r, "direct"));
+      actions.push(bDirect);
+      if (r.process) {
+        const bProc = element("button", "btn sm", ".exe", {title: `Добавить ${r.process} в обход VPN`});
+        bProc.onclick = () => withBusy(bProc, () => applyConnRule(r, "direct_proc"));
+        actions.push(bProc);
+      }
+    } else {
+      const bProxy = element("button", "btn sm", "Через VPN", {title: "Отправить домен/процесс через VPN"});
+      bProxy.onclick = () => withBusy(bProxy, () => applyConnRule(r, "proxy"));
+      actions.push(bProxy);
+    }
+    return element("div", "conn-row", null, {}, [
+      element("div", "conn-main", null, {}, [
+        element("div", "conn-title", null, {}, [
+          element("span", `conn-badge ${r.outbound}`, r.outbound === "direct" ? "DIRECT" : r.outbound === "block" ? "BLOCK" : "VPN"),
+          element("span", "conn-host", target, {title: r.process_path || target}),
+        ]),
+        element("div", "conn-meta", metaParts.join(" · ")),
+      ]),
+      element("div", "conn-actions", null, {}, actions),
+    ]);
+  }));
+}
+
+async function refreshConnections() {
+  try {
+    const res = await host.get_connections();
+    if (res && typeof res === "object") {
+      lastConns = {
+        available: !!res.available,
+        reason: res.reason || res.error || "",
+        connections: Array.isArray(res.connections) ? res.connections : [],
+        count: Number(res.count) || 0,
+        upload_total: Number(res.upload_total) || 0,
+        download_total: Number(res.download_total) || 0,
+        memory: Number(res.memory) || 0,
+      };
+    }
+  } catch {
+    lastConns = { available: false, reason: "Нет связи с ядром", connections: [], count: 0, upload_total: 0, download_total: 0, memory: 0 };
+  }
+  renderConnections();
 }
 
 async function refreshLogs() {
@@ -1731,6 +1918,25 @@ async function init() {
   };
 
   document.getElementById("refreshLogsBtn").onclick = (e) => withBusy(e.currentTarget, refreshLogs);
+  if ($("logsModeEvents")) $("logsModeEvents").onclick = () => setLogsView("events");
+  if ($("logsModeConns")) $("logsModeConns").onclick = () => setLogsView("conns");
+  if ($("refreshConnsBtn")) $("refreshConnsBtn").onclick = (e) => withBusy(e.currentTarget, refreshConnections);
+  if ($("connsPauseBtn")) $("connsPauseBtn").onclick = () => {
+    connsPaused = !connsPaused;
+    $("connsPauseBtn").textContent = connsPaused ? "Продолжить" : "Пауза";
+    if (!connsPaused) void refreshConnections();
+  };
+  if ($("connsSearch")) $("connsSearch").oninput = (e) => {
+    connsSearch = e.target.value || "";
+    renderConnections();
+  };
+  document.querySelectorAll("[data-conn-filter]").forEach(btn => {
+    btn.onclick = () => {
+      connsFilter = btn.dataset.connFilter || "all";
+      document.querySelectorAll("[data-conn-filter]").forEach(b => b.classList.toggle("active", b === btn));
+      renderConnections();
+    };
+  });
 
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#groupCtxMenu")) closeGroupMenu();
