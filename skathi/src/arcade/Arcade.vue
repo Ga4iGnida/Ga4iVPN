@@ -252,6 +252,14 @@
               <option value="manual">Вручную (без балансера — выбор сервера руками)</option>
             </select>
           </div>
+          <div class="row">
+            <label class="field-label" for="ipv6Mode">IPv6 в TUN:</label>
+            <select id="ipv6Mode" class="input select" aria-label="IPv6 в TUN">
+              <option value="auto">Авто (IPv4-only в split без IPv6 провайдера)</option>
+              <option value="off">Выкл (всегда IPv4-only TUN)</option>
+              <option value="on">Вкл (dual-stack TUN, без AAAA на direct без IPv6)</option>
+            </select>
+          </div>
           <div class="hint">Балансер работает полностью в фоне в <code>daemon.py</code>. Нажмите кнопку с молнией или включите переключатель ниже — клиент сам будет следить за здоровьем и скоростью, без блокирующих окон.</div>
         </div>
         <div class="card">

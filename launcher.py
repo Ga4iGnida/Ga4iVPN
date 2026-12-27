@@ -4,6 +4,7 @@ from ctypes import wintypes as wt
 import logging
 import json
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -282,6 +283,30 @@ def show_gui(minimized: bool = False):
     raise RuntimeError("Окно Ga4iVPN не отвечает. Подробности в data/logs/launcher.log.")
 
 
+def ensure_dev_gui():
+    sources = [
+        *(ROOT / "skathi/src").rglob("*"),
+        *(ROOT / "web").rglob("*"),
+        ROOT / "skathi/sk.config.json",
+        ROOT / "skathi/build-dev.mjs",
+        ROOT / "skathi/sync.mjs",
+        ROOT / "skathi/package.json",
+    ]
+    latest = max((p.stat().st_mtime for p in sources if p.is_file()), default=0)
+    if SKATHI_EXE.is_file() and SKATHI_EXE.stat().st_mtime + 1 >= latest:
+        return
+    bun = shutil.which("bun")
+    if not bun:
+        raise RuntimeError("Не найден bun для сборки DEV-клиента (bun run build:dev в skathi)")
+    logging.info("Rebuilding stale or missing DEV client...")
+    proc = subprocess.run([bun, "run", "build:dev"], cwd=ROOT / "skathi",
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode != 0 or not SKATHI_EXE.is_file():
+        tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise RuntimeError(f"Ошибка сборки DEV-клиента: {tail}")
+
+
 if __name__ == "__main__":
     LOGS.mkdir(parents=True, exist_ok=True)
     rotate_log(LOGS / "launcher.log", max_bytes=1_000_000, backups=2)
@@ -295,8 +320,8 @@ if __name__ == "__main__":
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             start_services(ensure_probe="--no-probe" not in sys.argv[1:])
         else:
-            if DEV_MODE and not SKATHI_EXE.is_file():
-                raise RuntimeError("Соберите DEV-клиент командой bun run build:dev в skathi")
+            if DEV_MODE:
+                ensure_dev_gui()
             from core.store import verify_binaries
             verify_binaries()
             DATA_DIR.mkdir(parents=True, exist_ok=True)

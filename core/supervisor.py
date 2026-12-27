@@ -407,7 +407,9 @@ class Supervisor:
             endpoint = None
             previous_endpoint = self._guard_endpoint
             sources = []
-            direct_ipv6 = True if (DEV_MODE or not tun_mode or not split.get("enabled", True)) else has_public_ipv6()
+            ipv6_mode = str(settings.get("ipv6_mode") or "auto").lower()
+            need_ipv6_probe = tun_mode and not DEV_MODE and split.get("enabled", True) and ipv6_mode != "off"
+            direct_ipv6 = has_public_ipv6() if need_ipv6_probe else True
             if engine == "sing-box":
                 try:
                     cfg, tag_map = build_singbox_config(
@@ -475,13 +477,23 @@ class Supervisor:
                 env["XRAY_LOCATION_ASSET"] = str(Path(settings["geoip_dat_path"]).parent)
                 cmd = [settings["xray_path"], "run", "-c", str(cfg_path)]
 
-            # Need cold start / engine switch — ensure previous wintun adapter is fully released
+            # Need cold start / engine switch — wait for the previous wintun adapter to disappear.
             self.stop(silent=True)
-            if was_running:
-                time.sleep(0.9 if prev_engine != engine else 0.4)
+            base_tun = str(settings.get("tun_interface", "ga4ivpn-tun"))
+            next_alias = self._tun_alias(base_tun, engine) if tun_mode else ""
+            if was_running and tun_mode:
+                if prev_engine in ("sing-box", "xray") and prev_tun:
+                    prev_alias = self._tun_alias(base_tun, prev_engine)
+                    self._wait_tun_released(prev_alias)
+                    if next_alias != prev_alias:
+                        self._wait_tun_released(next_alias)
+                else:
+                    self._wait_tun_released(next_alias)
+            elif was_running:
+                time.sleep(0.4)
             self.sb_tag_map = tag_map
 
-            res = self._launch(engine, cmd, env, tun_mode, endpoint)
+            res = self._launch(engine, cmd, env, tun_mode, endpoint, next_alias)
             if not res["ok"]:
                 rolled_back = False
                 # Fail-closed: NEVER roll back from ru_relay onto a direct/non-relay session or different relay.
@@ -505,8 +517,12 @@ class Supervisor:
                             backup = json.dumps(cfg).encode()
                         restore_path.write_bytes(backup)
                         self._log(f"Rolling back to {prev_engine} ({prev_node_id}) after failed start.")
-                        time.sleep(0.4)
-                        rb = self._launch(prev_engine, prev_cmd, prev_env, prev_tun, previous_endpoint)
+                        prev_alias = self._tun_alias(base_tun, prev_engine) if prev_tun else ""
+                        if prev_alias:
+                            self._wait_tun_released(prev_alias)
+                        else:
+                            time.sleep(0.4)
+                        rb = self._launch(prev_engine, prev_cmd, prev_env, prev_tun, previous_endpoint, prev_alias)
                         if rb["ok"]:
                             self.active_engine = prev_engine
                             self.active_node_id = prev_node_id
@@ -581,17 +597,38 @@ class Supervisor:
             self._emit_status()
             return {"ok": True, "hot": False, "status": self.get_status()}
 
-    def _launch(self, engine, cmd, env, tun_mode, endpoint):
+    @staticmethod
+    def _tun_alias(base_tun: str, engine: str) -> str:
+        sfx = "-sb" if engine == "sing-box" else "-xr"
+        return base_tun if base_tun.endswith(sfx) else f"{base_tun}{sfx}"
+
+    def _wait_tun_released(self, alias: str, timeout: float = 5.0) -> None:
+        if os.name != "nt" or not alias:
+            return
+        deadline = time.monotonic() + timeout
+        while wfp.interface_luid(alias) and time.monotonic() < deadline:
+            time.sleep(0.15)
+
+    def _spawn_with_tun_retry(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool, alias: str) -> dict[str, Any]:
+        res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+        if not res["ok"] and tun_mode and "already exists" in res.get("raw_err", "").lower():
+            self._log(f"TUN {alias or engine} still releasing; waiting and retrying once.")
+            self._wait_tun_released(alias, timeout=5.0)
+            time.sleep(0.5)
+            res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+        return res
+
+    def _launch(self, engine, cmd, env, tun_mode, endpoint, tun_alias=""):
         if not endpoint:
             if self.guard.active:
                 return {"ok": False, "error": "Kill Switch: отсутствует защищённый маршрут"}
-            return self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+            return self._spawn_with_tun_retry(engine, cmd, env, tun_mode=tun_mode, alias=tun_alias)
         ip, port, alias = endpoint
         first = not self.guard.active
         try:
             # Block before the core starts. No interface exception while changing TUN.
             self.guard.apply(Path(cmd[0]), ip, port)
-            res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
+            res = self._spawn_with_tun_retry(engine, cmd, env, tun_mode=tun_mode, alias=alias)
             if not res["ok"]:
                 raise RuntimeError(res["error"])
             for _ in range(50):

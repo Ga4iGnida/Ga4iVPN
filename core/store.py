@@ -112,6 +112,7 @@ def default_settings() -> dict[str, Any]:
         "tun_interface": "ga4ivpn-tun",
         "tun_address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
         "tun_mtu": 1500,
+        "ipv6_mode": "auto",
         "clash_api_listen": "127.0.0.1:9091",
         "clash_api_secret": secrets.token_hex(16),
         "local_socks_port": 10808,
@@ -419,6 +420,10 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
             if not s or len(s) > 32:
                 raise ValueError("Неверное имя tun_interface")
             cur[k] = s
+        elif k == "ipv6_mode":
+            if v not in ("auto", "off", "on"):
+                raise ValueError("ipv6_mode должен быть auto, off или on")
+            cur[k] = v
         elif k == "clash_api_secret":
             s = str(v).strip()
             if len(s) < 8:

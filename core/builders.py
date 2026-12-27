@@ -171,12 +171,24 @@ def _build_sb_split_rules(split: dict[str, Any], rs_tags: list[str], proxy_tag: 
     return rules, final_outbound
 
 
+def _resolve_tun_ipv6(settings: dict[str, Any], effective_split: dict[str, Any], direct_ipv6: bool) -> tuple[bool, bool]:
+    """Return (enable_tun_ipv6, strip_direct_aaaa) for the configured ipv6_mode."""
+    mode = str(settings.get("ipv6_mode") or "auto").lower()
+    split_on = bool(effective_split.get("enabled", True))
+    if mode == "off":
+        return False, False
+    if mode == "on":
+        return True, split_on and not direct_ipv6
+    return (not split_on or direct_ipv6), False
+
+
 def _build_sb_dns(
     split: dict[str, Any],
     rs_tags: list[str],
     *,
     proxy_tag: str = "Imported",
     routing_profile: str = "ru_direct",
+    strip_direct_aaaa: bool = False,
 ) -> dict[str, Any]:
     local_tag = "bootstrap" if routing_profile == "ru_relay" else "local"
     remote_tag = "dns-exit" if routing_profile == "ru_relay" else "remote"
@@ -187,10 +199,16 @@ def _build_sb_dns(
         if split.get("proxy_override_domains"):
             rules.append({"domain_suffix": split["proxy_override_domains"], "server": remote_tag})
         if split.get("domain_suffix"):
+            if strip_direct_aaaa and mode == "blacklist":
+                rules.append({"domain_suffix": split["domain_suffix"], "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})
             rules.append({"domain_suffix": split["domain_suffix"], "server": target_dns})
         gs_tags = [t for t in rs_tags if t.startswith("geosite-")]
         if gs_tags:
+            if strip_direct_aaaa and mode == "blacklist":
+                rules.append({"rule_set": gs_tags, "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})
             rules.append({"rule_set": gs_tags, "server": target_dns})
+        if strip_direct_aaaa and mode == "whitelist":
+            rules.append({"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})
     final_dns = remote_tag if (not split.get("enabled", True) or (split.get("mode") or "blacklist").lower() == "blacklist") else local_tag
     if routing_profile == "ru_relay":
         servers: list[dict[str, Any]] = [
@@ -323,13 +341,14 @@ def build_singbox_config(
     else:
         effective_split = split
 
+    tun_ipv6, strip_direct_aaaa = _resolve_tun_ipv6(settings, effective_split, direct_ipv6)
     if tun_mode:
         base_tun = settings.get("tun_interface", "ga4ivpn-tun")
         sb_tun = f"{base_tun}-sb" if not base_tun.endswith("-sb") else base_tun
         raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
         tun_addrs = list(settings.get("tun_address", ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]))
-        # Drop TUN IPv6 in split mode on IPv4-only hosts so direct sockets never hit WSAEINVAL.
-        if effective_split.get("enabled", True) and not direct_ipv6:
+        # Drop TUN IPv6 on IPv4-only hosts (auto) or when forced off so direct sockets never hit WSAEINVAL.
+        if not tun_ipv6:
             tun_addrs = [a for a in tun_addrs if ":" not in str(a)] or ["172.19.0.1/30"]
         inbounds.insert(
             0,
@@ -368,7 +387,13 @@ def build_singbox_config(
     }
     cfg: dict[str, Any] = {
         "log": {"level": "warn", "timestamp": True},
-        "dns": _build_sb_dns(effective_split, rs_tags, proxy_tag=selector_tag, routing_profile=routing_profile),
+        "dns": _build_sb_dns(
+            effective_split,
+            rs_tags,
+            proxy_tag=selector_tag,
+            routing_profile=routing_profile,
+            strip_direct_aaaa=strip_direct_aaaa,
+        ),
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route,
@@ -574,7 +599,7 @@ def build_xray_config(
         base_tun = settings.get("tun_interface", "ga4ivpn-tun")
         xr_tun = f"{base_tun}-xr" if not base_tun.endswith("-xr") else base_tun
         raw_mtu = (settings.get("ru_relay") or {}).get("chain_mtu", 1400) if is_relay else settings.get("tun_mtu", 1500)
-        tun_ipv6 = not effective_split.get("enabled", True) or direct_ipv6
+        tun_ipv6, _ = _resolve_tun_ipv6(settings, effective_split, direct_ipv6)
         tun_settings: dict[str, Any] = {
             "name": xr_tun,
             "MTU": min(9000, max(1280, int(raw_mtu))),

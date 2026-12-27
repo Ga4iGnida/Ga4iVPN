@@ -322,7 +322,7 @@ def _redact(text: str) -> str:
 
 _PROFILE_SCHEMA = "ga4ivpn-profile-v1"
 _PROFILE_TOP_KEYS = {"schema", "version", "settings", "split_tun"}
-_EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "auto_connect", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu")
+_EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "auto_connect", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu", "ipv6_mode")
 
 
 def _export_profile() -> dict[str, Any]:
@@ -542,6 +542,7 @@ def _public_settings() -> dict[str, Any]:
         "ru_relay": s.get("ru_relay", {}),
         "ping_timeout_sec": s.get("ping_timeout_sec", 5.0),
         "tun_mtu": int(s.get("tun_mtu", 1500)),
+        "ipv6_mode": str(s.get("ipv6_mode") or "auto"),
         "services": s.get("services", []),
         "sing_box_path": s.get("sing_box_path", ""),
         "xray_path": s.get("xray_path", ""),
@@ -988,7 +989,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     SUP.save_settings(body)
                 except ValueError as exc:
                     return send_json(self, 400, {"ok": False, "error": str(exc)})
-                core_keys = ("dpi", "tun_mtu", "routing_profile", "ru_relay")
+                core_keys = ("dpi", "tun_mtu", "ipv6_mode", "routing_profile", "ru_relay")
                 if any(k in body for k in core_keys) and SUP.is_running():
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))

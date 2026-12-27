@@ -889,6 +889,7 @@ function renderAuto() {
   if ($("asAutoConnect")) $("asAutoConnect").checked = !!STATE.settings?.auto_connect;
   if ($("asAutostart")) $("asAutostart").checked = !!STATE.autostart;
   if ($("asMode")) $("asMode").value = a.mode || activeMode();
+  if ($("ipv6Mode")) $("ipv6Mode").value = STATE.settings?.ipv6_mode || "auto";
   const dpi = (STATE.settings || {}).dpi || {};
   if ($("dpiEnabled")) $("dpiEnabled").checked = !!dpi.enabled;
   if ($("dpiPackets")) $("dpiPackets").value = dpi.packets || "tlshello";
@@ -1446,6 +1447,23 @@ async function init() {
     }
     STATE.settings = res.settings;
     toast(want ? "Автоподключение при запуске включено" : "Автоподключение при запуске выключено");
+  };
+
+  if ($("ipv6Mode")) $("ipv6Mode").onchange = async (e) => {
+    const want = e.target.value;
+    const prev = STATE.settings?.ipv6_mode || "auto";
+    e.target.disabled = true;
+    try {
+      const res = await host.save_settings({ipv6_mode: want});
+      if (!res.ok || res.settings?.ipv6_mode !== want) {
+        e.target.value = prev;
+        return toast(res.error || "Не удалось сохранить режим IPv6", true);
+      }
+      STATE.settings = res.settings;
+      toast(res.reloaded ? "Режим IPv6 сохранён и применён" : "Режим IPv6 сохранён");
+    } finally {
+      e.target.disabled = false;
+    }
   };
 
   if ($("asMode")) $("asMode").onchange = (e) => {
