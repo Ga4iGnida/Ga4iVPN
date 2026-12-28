@@ -544,3 +544,42 @@ test("settings subpages expose one pressed button and preserve input values", ()
   assert.equal(fields.balanceDeck.value,123);
   assert.equal(fields.updateCard.hidden,true);
 });
+
+test("subscription links never show provider credentials, paths or query strings", () => {
+  const {context} = setup(() => ({}));
+  context.URL = URL;
+  assert.equal(context.maskSubUrl("https://user:secret@example.test/token-in-path?key=private"),"https://example.test/…");
+  assert.equal(context.maskSubUrl("invalid-private-link"),"Ссылка скрыта");
+  assert.equal(context.subscriptionDiff({added:0,removed:0,updated:0}),"Без изменений");
+});
+
+test("scheduled subscription changes refresh the list once even when disconnected", async () => {
+  const {context,calls} = setup(() => ({}));
+  const status = {connected:false};
+  context.STATE.status = status;
+  context.STATE.catalog_revision = 0;
+  context.STATE.initialized = true;
+  context.api = {
+    get_status:async () => ({ok:true,status,catalog_revision:1}),
+    get_nodes:async () => {
+      calls.push("nodes");
+      return {ok:true,nodes:[{id:"b"}],subs:[{name:"New"}],catalog_revision:1};
+    }
+  };
+  vm.runInContext("host=api;renderHero=renderGeo=renderNodes=renderSubs=()=>{}",context);
+  await context.pollStatus();
+  await context.pollStatus();
+  assert.equal(context.STATE.nodes[0].id,"b");
+  assert.equal(context.STATE.subs[0].name,"New");
+  assert.deepEqual(calls,["nodes"]);
+});
+
+test("cancelling a refresh during the game leaves all subscriptions alone", async () => {
+  const {context,calls} = setup(() => ({}));
+  context.STATE.status = {connected:true};
+  context.STATE.guardian = {game:"PoE"};
+  context.confirmAction = async () => false;
+  await context.refreshSubscriptions("EU");
+  await context.refreshSubscriptions();
+  assert.deepEqual(calls,[]);
+});

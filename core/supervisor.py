@@ -75,6 +75,7 @@ class Supervisor:
         self._last_balance_mono = time.monotonic()
         self._last_net_check_mono = 0.0
         self._last_sub_check_mono = 0.0
+        self._sub_thread: threading.Thread | None = None
         self._crash_restarts = 0
         self._last_crash_mono = 0.0
         self._connected_since_mono = 0.0
@@ -1324,6 +1325,23 @@ class Supervisor:
         healthy.sort(key=lambda pair: self._latency_key(pair[1], pair[0]["id"]))
         return healthy[0][0]
 
+    def _schedule_sub_refresh(self, now: float) -> None:
+        # A slow subscription provider must not delay crash recovery or a manual search.
+        hook = self.on_sub_refresh_hook
+        if (not hook or now - self._last_sub_check_mono < 60 or self._stop_watchdog.is_set()
+                or (self._sub_thread and self._sub_thread.is_alive())):
+            return
+        self._last_sub_check_mono = now
+
+        def refresh():
+            try:
+                hook()
+            except Exception as exc:
+                self._log(f"Scheduled sub refresh error: {exc}")
+
+        self._sub_thread = threading.Thread(target=refresh, name="subscription-refresh", daemon=True)
+        self._sub_thread.start()
+
     def _recovery_tick(self) -> None:
         """Handle crash auto-restart, sleep/resume, network change, and scheduled sub refresh."""
         now_mono = time.monotonic()
@@ -1338,12 +1356,8 @@ class Supervisor:
         settings = self.store.get_settings()
         # Scheduled subscription refresh (runs in background even when disconnected)
         sub_hours = int(settings.get("sub_refresh_hours") or 0)
-        if sub_hours > 0 and self.on_sub_refresh_hook and now_mono - self._last_sub_check_mono >= 60.0:
-            self._last_sub_check_mono = now_mono
-            try:
-                self.on_sub_refresh_hook()
-            except Exception as exc:
-                self._log(f"Scheduled sub refresh error: {exc}")
+        if sub_hours > 0:
+            self._schedule_sub_refresh(now_mono)
 
         if not settings.get("auto_recovery", True):
             return

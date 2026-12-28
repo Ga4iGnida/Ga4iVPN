@@ -608,7 +608,14 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .switch{display:flex;align-items:center;gap:8px;cursor:pointer}
 .switch input{accent-color:var(--blue);width:18px;height:18px}
-.sub-item,.kv{overflow-wrap:anywhere;display:flex;gap:10px;justify-content:space-between}
+.sub-entry{border-top:1px solid var(--border);padding:10px 0;overflow-wrap:anywhere}
+.sub-meta{display:flex;align-items:center;gap:14px}
+.sub-meta b{font:600 15px "Segoe UI"}
+.sub-history-toggle{margin-left:auto;color:var(--blue);font:600 13px "Segoe UI";padding:4px}
+.sub-history-toggle:hover{text-decoration:underline}
+.sub-history{padding-left:12px;border-left:2px solid var(--blue);margin-top:8px}
+.sub-error{color:#ffa98d;font-size:13px}
+.kv{overflow-wrap:anywhere;display:flex;gap:10px;justify-content:space-between}
 .kv code,.hint code{user-select:text;color:#ebc797}
 .kv code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:75%;text-align:right}
 .update-fill{height:100%;width:0%;background:var(--blue);transition:width .15s linear}

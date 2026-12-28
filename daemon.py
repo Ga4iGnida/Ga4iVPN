@@ -19,10 +19,13 @@ import threading
 import time
 import traceback
 import zipfile
+
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+import requests
 
 if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
     os.environ.setdefault("GA4I_DEV", "1")
@@ -46,7 +49,7 @@ from core.rpc import (
     send_json,
 )
 from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store, POE_PROCESSES
-from core.subscriptions import sync_nodes
+from core.subscriptions import parse_group, public_subscription, record_error, refresh_due, sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
     begin_download,
@@ -63,6 +66,8 @@ TOKEN = get_or_create_token()
 STORE = Store()
 SUP = Supervisor(STORE)
 _AUTO_PROBE_LOCK = threading.Lock()
+_SUB_REFRESH_LOCK = threading.Lock()
+_CATALOG_REVISION = 0
 _SHUTDOWN_LOCK = threading.Lock()
 _SHUTDOWN_STARTED = False
 _WATCH_LOCK = threading.Lock()
@@ -269,42 +274,99 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
 
+def _public_subs(subs=None):
+    return [public_subscription(sub) for sub in (STORE.get_subs() if subs is None else subs)]
+
+
+def _subscription_error(exc):
+    # requests exceptions frequently contain the complete private subscription URL.
+    if isinstance(exc, requests.Timeout):
+        return "Сервер подписки не ответил вовремя"
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"Ошибка сервера подписки HTTP {exc.response.status_code}"
+    if isinstance(exc, requests.RequestException):
+        return "Не удалось связаться с сервером подписки"
+    if isinstance(exc, ValueError):
+        return _redact(str(exc))[:200] or "Неверные данные подписки"
+    return "Не удалось обновить подписку"
+
+
+def _scheduled_hold():
+    # A provider removing the active server or relay forces a disconnect.
+    return SUP._stop_watchdog.is_set() or (SUP.is_running() and bool(_guardian_status()["reason"]))
+
+
+def _refresh_subscriptions(targets, *, scheduled=False):
+    global _CATALOG_REVISION
+    if not _SUB_REFRESH_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "Подписки уже обновляются"}
+    try:
+        if scheduled and _scheduled_hold():
+            return None
+        fetched = []
+        for sub in targets:
+            if SUP._stop_watchdog.is_set():
+                return None
+            try:
+                _, parsed = fetch_subscription(sub["url"], group=parse_group(sub))
+                fetched.append((sub, parsed, ""))
+            except Exception as exc:
+                fetched.append((sub, [], _subscription_error(exc)))
+        with SUP.lock:
+            if SUP._stop_watchdog.is_set() or (scheduled and _scheduled_hold()):
+                return None
+            subs = STORE.get_subs()
+            by_url = {s["url"]: s for s in subs}
+            nodes = STORE.get_nodes()
+            totals = {"added": 0, "removed": 0, "updated": 0}
+            successes, errors = 0, []
+            for snapshot, parsed, error in fetched:
+                target = by_url.get(snapshot["url"])
+                # Discard stale responses after a rename, deletion, or newer reimport.
+                if target != snapshot:
+                    continue
+                if scheduled:
+                    hours = int(STORE.get_settings().get("sub_refresh_hours") or 0)
+                    if not refresh_due(target, hours, time.time()):
+                        continue
+                if not error:
+                    try:
+                        sync_nodes(nodes, target, parsed)
+                    except ValueError as exc:
+                        error = _subscription_error(exc)
+                if error:
+                    record_error(target, error)
+                    errors.append(f"{target.get('name') or 'Imported'} · {error}")
+                    continue
+                successes += 1
+                for key in totals:
+                    totals[key] += target["last_diff"][key]
+            if not successes and not errors:
+                return {"ok": False, "error": "Список подписок изменился во время проверки"}
+            STORE.save_catalog(nodes, subs)
+            _CATALOG_REVISION += 1
+            if any(totals.values()):
+                SUP.sb_tag_map = {}
+                _reconcile_after_sub_sync(nodes)
+            result = {"ok": bool(successes), **totals, "errors": errors, "catalog_revision": _CATALOG_REVISION}
+            if not successes:
+                result["error"] = "; ".join(errors[:3])
+            if scheduled:
+                SUP._log(f"Подписки · обновлено {successes}, ошибок {len(errors)} · "
+                         f"+{totals['added']} −{totals['removed']} ~{totals['updated']}")
+            return result
+    finally:
+        _SUB_REFRESH_LOCK.release()
+
+
 def _scheduled_sub_refresh() -> None:
     hours = int(STORE.get_settings().get("sub_refresh_hours") or 0)
     if hours <= 0:
         return
-    cutoff = time.time() - hours * 3600
-    due = [s for s in STORE.get_subs() if float(s.get("updated_at") or 0) < cutoff]
-    if not due:
-        return
-    for s in due:
-        url = s["url"]
-        name = s.get("name", "")
-        try:
-            _, parsed = fetch_subscription(url, group=name)
-            with SUP.lock:
-                subs = STORE.get_subs()
-                nodes = STORE.get_nodes()
-                target = next((item for item in subs if item.get("url") == url), None)
-                if not target:
-                    continue
-                added = sync_nodes(nodes, target, parsed)
-                STORE.save_catalog(nodes, subs)
-                SUP.sb_tag_map = {}
-                _reconcile_after_sub_sync(nodes)
-                diff = target.get("last_diff") or {}
-                SUP._log(f"Sub auto-refresh '{target['name']}': +{added} -{diff.get('removed', 0)} ~{diff.get('updated', 0)}")
-        except Exception as exc:
-            with SUP.lock:
-                subs = STORE.get_subs()
-                target = next((item for item in subs if item.get("url") == url), None)
-                if target:
-                    target["last_error"] = str(exc)[:200]
-                    hist = list(target.get("history") or [])
-                    hist.append({"ts": int(time.time()), "added": 0, "removed": 0, "updated": 0, "error": str(exc)[:200]})
-                    target["history"] = hist[-5:]
-                    STORE.save_subs(subs)
-            SUP._log(f"Sub auto-refresh failed '{name}': {exc}")
+    now = time.time()
+    due = [s for s in STORE.get_subs() if refresh_due(s, hours, now)]
+    if due:
+        _refresh_subscriptions(due, scheduled=True)
 
 
 _REDACT_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.I)
@@ -668,8 +730,9 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "version": get_current_version(),
                     "status": SUP.get_status(),
                     "guardian": _update_state(),
+                    "catalog_revision": _CATALOG_REVISION,
                     "nodes": _sanitized_nodes(),
-                    "subs": STORE.get_subs(),
+                    "subs": _public_subs(),
                     "split_tun": STORE.get_split_tun(),
                     "country_presets": COUNTRY_PRESETS,
                     "split_presets": SPLIT_PRESETS,
@@ -688,11 +751,15 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "status": SUP.poll_status(),
                     "guardian": _update_state(),
+                    "catalog_revision": _CATALOG_REVISION,
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
                 },
             )
         if path == "/api/nodes":
-            return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
+            with SUP.lock:
+                snapshot = {"ok": True, "nodes": _sanitized_nodes(), "subs": _public_subs(),
+                            "catalog_revision": _CATALOG_REVISION}
+            return send_json(self, 200, snapshot)
         if path == "/api/logs":
             return send_json(self, 200, {"ok": True, "logs": SUP.get_log_tail(150)})
         if path == "/api/connections":
@@ -836,9 +903,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 404, {"ok": False, "error": "Группа не найдена"})
                 for s in subs:
                     if s.get("name") == old_name:
+                        s.setdefault("id_group", old_name)
                         s["name"] = new_name
                 STORE.save_catalog(nodes, subs)
-                return send_json(self, 200, {"ok": True, "changed": changed, "nodes": _sanitized_nodes(), "subs": subs})
+                return send_json(self, 200, {"ok": True, "changed": changed, "nodes": _sanitized_nodes(), "subs": _public_subs(subs)})
 
         if path == "/api/group/delete":
             gname = str(body.get("name") or "").strip()
@@ -855,43 +923,21 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 STORE.save_catalog(kept, subs)
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(kept)
-                return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
+                return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": _public_subs(subs), "status": SUP.get_status()})
 
-        if path == "/api/group/refresh":
-            gname = str(body.get("name") or "").strip()
-            targets = [s for s in STORE.get_subs() if s.get("name") == gname]
+        if path in ("/api/group/refresh", "/api/subs/refresh"):
+            targets = STORE.get_subs()
+            if path == "/api/group/refresh":
+                gname = str(body.get("name") or "").strip()
+                targets = [s for s in targets if s.get("name") == gname]
             if not targets:
-                return send_json(self, 400, {"ok": False, "error": "У этой группы нет привязанной URL-подписки"})
-            fetched: list[tuple[str, list[dict[str, Any]]]] = []
-            errors: list[str] = []
-            for s in targets:
-                try:
-                    _, parsed = fetch_subscription(s["url"], group=gname)
-                    fetched.append((s["url"], parsed))
-                except Exception as exc:
-                    errors.append(str(exc))
-            if not fetched:
-                return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {'; '.join(errors)}"})
+                return send_json(self, 400, {"ok": False, "error": "Нет подписок для обновления"})
+            result = _refresh_subscriptions(targets)
+            if result is None:
+                return send_json(self, 503, {"ok": False, "error": "Служба завершает работу"})
             with SUP.lock:
-                nodes = STORE.get_nodes()
-                subs = STORE.get_subs()
-                added = 0
-                succeeded = 0
-                for target_url, parsed in fetched:
-                    cur_sub = next((s for s in subs if s.get("url") == target_url), None)
-                    if not cur_sub:
-                        continue
-                    try:
-                        added += sync_nodes(nodes, cur_sub, parsed)
-                        succeeded += 1
-                    except Exception as exc:
-                        errors.append(str(exc))
-                if not succeeded:
-                    return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {'; '.join(errors) or 'подписка удалена'}"})
-                STORE.save_catalog(nodes, subs)
-                SUP.sb_tag_map = {}
-                _reconcile_after_sub_sync(nodes)
-                return send_json(self, 200, {"ok": True, "added": added, "errors": errors, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
+                result.update(nodes=_sanitized_nodes(), subs=_public_subs(), status=SUP.get_status())
+            return send_json(self, 200 if result["ok"] else 400, result)
 
         if path == "/api/probe":
             node_ids = body.get("node_ids")
@@ -936,19 +982,22 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     existing_sub = next((s for s in cur_subs if s["url"] == raw_text), None)
                     group_label, parsed = fetch_subscription(
                         raw_text,
-                        group=existing_sub["name"] if existing_sub else group_name or None,
+                        group=parse_group(existing_sub) if existing_sub else group_name or None,
                     )
                     with SUP.lock:
                         subs = STORE.get_subs()
                         target = next((s for s in subs if s["url"] == raw_text), None)
+                        if target != existing_sub:
+                            return send_json(self, 409, {"ok": False, "error": "Подписка уже изменилась. Повторите импорт."})
                         if target is None:
                             target = {"url": raw_text, "name": group_label}
                             subs.append(target)
                         nodes = STORE.get_nodes()
                         added = sync_nodes(nodes, target, parsed)
                         STORE.save_catalog(nodes, subs)
-                        SUP.sb_tag_map = {}
-                        _reconcile_after_sub_sync(nodes)
+                        if any(target["last_diff"].values()):
+                            SUP.sb_tag_map = {}
+                            _reconcile_after_sub_sync(nodes)
                         return send_json(
                             self,
                             200,
@@ -956,9 +1005,9 @@ class DaemonHandler(BaseHTTPRequestHandler):
                                 "ok": True,
                                 "added": added,
                                 "total_parsed": len(parsed),
-                                "group": group_label,
+                                "group": target["name"],
                                 "nodes": _sanitized_nodes(),
-                                "subs": subs,
+                                "subs": _public_subs(subs),
                                 "status": SUP.get_status(),
                             },
                         )
@@ -967,7 +1016,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 if not parsed:
                     return send_json(self, 400, {"ok": False, "error": "Формат не распознан (vless/vmess/trojan/tuic/hy2/ss, base64, Clash YAML, sing-box/Xray JSON)"})
             except Exception as exc:
-                return send_json(self, 400, {"ok": False, "error": f"Ошибка импорта: {exc}"})
+                reason = _subscription_error(exc) if raw_text.lower().startswith(("http://", "https://")) else _redact(str(exc))
+                return send_json(self, 400, {"ok": False, "error": f"Ошибка импорта: {reason}"})
 
             with SUP.lock:
                 nodes = STORE.get_nodes()
@@ -988,52 +1038,9 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         "total_parsed": len(parsed),
                         "group": group_label,
                         "nodes": _sanitized_nodes(),
-                        "subs": STORE.get_subs(),
+                        "subs": _public_subs(),
                     },
                 )
-
-        if path == "/api/subs/refresh":
-            subs_snapshot = STORE.get_subs()
-            if not subs_snapshot:
-                return send_json(self, 400, {"ok": False, "error": "Нет подписок для обновления"})
-            fetched: list[tuple[str, list[dict[str, Any]]]] = []
-            errors: list[str] = []
-            for s in subs_snapshot:
-                try:
-                    _, parsed = fetch_subscription(s["url"], group=s.get("name"))
-                    fetched.append((s["url"], parsed))
-                except Exception as exc:
-                    errors.append(f"{s.get('name')}: {exc}")
-            with SUP.lock:
-                subs = STORE.get_subs()
-                nodes = STORE.get_nodes()
-                added = 0
-                succeeded = 0
-                for surl, parsed in fetched:
-                    target = next((s for s in subs if s.get("url") == surl), None)
-                    if not target:
-                        continue
-                    try:
-                        added += sync_nodes(nodes, target, parsed)
-                        succeeded += 1
-                    except Exception as exc:
-                        errors.append(f"{target.get('name')}: {exc}")
-                if succeeded:
-                    STORE.save_catalog(nodes, subs)
-                    SUP.sb_tag_map = {}
-                    _reconcile_after_sub_sync(nodes)
-                all_failed = succeeded == 0 and bool(errors)
-                payload = {
-                    "ok": not all_failed,
-                    "added": added,
-                    "errors": errors,
-                    "nodes": _sanitized_nodes(),
-                    "subs": subs,
-                    "status": SUP.get_status(),
-                }
-                if all_failed:
-                    payload["error"] = "; ".join(errors)
-                return send_json(self, 400 if all_failed else 200, payload)
 
         if path == "/api/route-check":
             try:
@@ -1154,27 +1161,33 @@ class DaemonHandler(BaseHTTPRequestHandler):
             nodes_added = 0
             rules_added = 0
             errors: list[str] = []
-            fetched: list[tuple[str, list[dict[str, Any]]]] = []
-            for surl in extracted["subs"]:
+            existing_subs = {s["url"]: s for s in STORE.get_subs()}
+            fetched = []
+            for surl in dict.fromkeys(extracted["subs"]):
                 try:
-                    _, parsed = fetch_subscription(surl, group=group_label)
+                    current = existing_subs.get(surl)
+                    _, parsed = fetch_subscription(surl, group=parse_group(current) if current else group_label)
                     fetched.append((surl, parsed))
                 except Exception as exc:
-                    errors.append(str(exc))
+                    errors.append(_subscription_error(exc))
 
             with SUP.lock:
                 subs = STORE.get_subs()
                 nodes = STORE.get_nodes()
                 for surl, parsed in fetched:
                     target = next((s for s in subs if s.get("url") == surl), None)
-                    if target is None:
-                        target = {"url": surl, "name": group_label}
-                        subs.append(target)
-                        subs_added += 1
+                    if target != existing_subs.get(surl):
+                        errors.append("Подписка изменилась во время импорта")
+                        continue
+                    candidate = target or {"url": surl, "name": group_label}
                     try:
-                        nodes_added += sync_nodes(nodes, target, parsed)
-                    except Exception as exc:
-                        errors.append(str(exc))
+                        nodes_added += sync_nodes(nodes, candidate, parsed)
+                    except ValueError as exc:
+                        errors.append(_subscription_error(exc))
+                        continue
+                    if not target:
+                        subs.append(candidate)
+                        subs_added += 1
                 existing_ids = {n["id"] for n in nodes}
                 for n in extracted["nodes"]:
                     if n["id"] not in existing_ids:
@@ -1198,7 +1211,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         "rules_added": rules_added,
                         "errors": errors[:3],
                         "nodes": _sanitized_nodes(),
-                        "subs": subs,
+                        "subs": _public_subs(subs),
                         "split_tun": split_merged,
                         "status": SUP.get_status(),
                     },

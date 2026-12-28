@@ -64,10 +64,9 @@ function cleanText(msg) {
 function maskSubUrl(raw) {
   try {
     const u = new URL(raw);
-    const hasQuery = u.search && u.search.length > 1;
-    return `${u.origin}${u.pathname}${hasQuery ? "?•••" : ""}`;
+    return /^https?:$/.test(u.protocol) ? u.origin + "/…" : "Ссылка скрыта";
   } catch {
-    return raw;
+    return "Ссылка скрыта";
   }
 }
 
@@ -1212,26 +1211,66 @@ function renderSplitTun() {
   if ($("stMode")) $("stMode").onchange = renderSplitPresetChips;
 }
 
+function subscriptionDiff(diff) {
+  if (!diff || !(diff.added || diff.removed || diff.updated)) return "Без изменений";
+  return "+" + (diff.added || 0) + " добавлено · −" + (diff.removed || 0) + " удалено · " +
+    (diff.updated || 0) + " изменено";
+}
+
 function renderSubs() {
-  const wrap = document.getElementById("subsList");
-  if ($("subRefreshHours")) $("subRefreshHours").value = String(STATE.settings?.sub_refresh_hours ?? 0);
+  const wrap = $("subsList");
+  $("refreshSubsBtn").classList.toggle("hidden", !STATE.subs.length);
   if (!STATE.subs.length) {
     wrap.replaceChildren(element("span","hint","Пока нет подписок."));
     return;
   }
   wrap.replaceChildren(...STATE.subs.map(s => {
-    const parts = [];
-    if (s.updated_at) parts.push(new Date(s.updated_at * 1000).toLocaleString());
-    if (s.last_diff) parts.push(`+${s.last_diff.added || 0} / -${s.last_diff.removed || 0} / ~${s.last_diff.updated || 0}`);
-    if (s.last_error) parts.push("Ошибка: " + s.last_error);
-    return box("sub-item", [
-      box("", [element("b","",s.name), element("div","hint",maskSubUrl(s.url)), ...(parts.length ? [element("div","hint",parts.join(" · "))] : [])]),
-      element("span","",(s.count || 0) + " нод")
-    ]);
+    const title = element("b", "", s.name);
+    const meta = box("sub-meta", [title, element("span", "hint", "Серверов " + (s.count || 0))]);
+    const rows = [meta, element("div", "hint", maskSubUrl(s.origin || s.url))];
+    if (s.updated_at) rows.push(element("div", "hint", "Обновлено " +
+        new Date(s.updated_at * 1000).toLocaleString() + " · " + subscriptionDiff(s.last_diff)));
+    if (s.last_error) rows.push(element("div", "sub-error", s.last_error + ". Сохранён прежний список."));
+    if (s.history?.length) {
+      const history = box("sub-history hidden", s.history.slice().reverse().map(item =>
+        element("div", "hint", new Date(item.ts * 1000).toLocaleString() + " · " +
+          (item.failed || item.error ? "Ошибка обновления" : subscriptionDiff(item)))));
+      const toggle = element("button", "sub-history-toggle", "История", {"aria-expanded": "false"});
+      toggle.onclick = () => {
+        const hidden = history.classList.toggle("hidden");
+        toggle.setAttribute("aria-expanded", String(!hidden));
+        toggle.textContent = hidden ? "История" : "Скрыть историю";
+      };
+      meta.appendChild(toggle);
+      rows.push(history);
+    }
+    return box("sub-entry", rows);
   }));
 }
 
+async function refreshSubscriptions(group) {
+  const game = STATE.guardian?.game || STATE.status?.balancer?.game_hold;
+  if (game && STATE.status?.connected && !await confirmAction(
+      "Игра запущена. Если провайдер удалил активный сервер, обновление подписки прервёт соединение.",
+      "Обновить подписки")) return;
+  const res = group ? await host.refresh_group(group) : await host.refresh_subs();
+  if (res.nodes && res.subs) {
+    connectionRevision++;
+    STATE.nodes = res.nodes;
+    STATE.subs = res.subs;
+    if (res.status) STATE.status = res.status;
+    if (res.catalog_revision != null) STATE.catalog_revision = res.catalog_revision;
+    renderNodes();
+    renderSubs();
+  }
+  if (!res.ok) return toast(res.error || "Ошибка обновления подписок", true);
+  const summary = subscriptionDiff(res);
+  if (res.errors?.length) toast(summary + " · Ошибок " + res.errors.length, true);
+  else toast("Подписки обновлены · " + summary);
+}
+
 function renderAuto() {
+  if ($("subRefreshHours")) $("subRefreshHours").value = String(STATE.settings?.sub_refresh_hours ?? 0);
   const a = (STATE.settings || {}).auto_switch || {};
   if (a.mode && BALANCER_MODES.includes(a.mode)) {
     selectedMode = a.mode;
@@ -1511,11 +1550,17 @@ async function pollStatus() {
     renderGeo();
     renderHero();
     if (changed) renderNodes();
-    if (finishedScan || (newChecked && newChecked !== prevChecked)) {
+    const catalogChanged = res.catalog_revision != null && res.catalog_revision !== STATE.catalog_revision;
+    if (catalogChanged || finishedScan || (newChecked && newChecked !== prevChecked)) {
       // Refresh node row pings when auto-probe completes
       const nr = await host.get_nodes();
       if (nr.ok && revision === connectionRevision) {
         STATE.nodes = nr.nodes;
+        if (nr.subs && nr.catalog_revision !== STATE.catalog_revision) {
+          STATE.subs = nr.subs;
+          STATE.catalog_revision = nr.catalog_revision;
+          renderSubs();
+        }
         renderNodes();
       }
     }
@@ -1747,16 +1792,7 @@ function openGroupMenu(x, y, groupName) {
         else STATE.collapsedGroups.add(groupName);
         renderNodes();
       } else if (act === "refresh") {
-        toast(`Обновляю подписку «${groupName}»…`);
-        const res = await host.refresh_group(groupName);
-        if (!res.ok) return toast(res.error || "Ошибка обновления", true);
-        STATE.nodes = res.nodes;
-        STATE.subs = res.subs;
-        if (res.status) STATE.status = res.status;
-        renderNodes();
-        renderSubs();
-        if (res.errors?.length) toast(`Обновлено (+${res.added}), с ошибками: ${res.errors.length}`, true);
-        else toast(`Обновлено (+${res.added} нод) ♂`);
+        await refreshSubscriptions(groupName);
       } else if (act === "rename") {
         openRenameModal(groupName);
       } else if (act === "delete") {
@@ -1923,20 +1959,7 @@ async function init() {
     toast(`Добавлено ${res.added} из ${res.total_parsed} (${res.group}) ♂`);
   });
 
-  document.getElementById("refreshSubsBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
-    const res = await host.refresh_subs();
-    if (!res.ok) return toast(res.error || "Ошибка обновления подписок", true);
-    STATE.nodes = res.nodes;
-    STATE.subs = res.subs;
-    if (res.status) STATE.status = res.status;
-    renderNodes();
-    renderSubs();
-    if (res.errors?.length) {
-      toast(`Обновлено (+${res.added}), с ошибками: ${res.errors.length} (${res.errors[0]})`, true);
-    } else {
-      toast(`Подписки обновлены (+${res.added})`);
-    }
-  });
+  $("refreshSubsBtn").onclick = e => withBusy(e.currentTarget, () => refreshSubscriptions());
 
   document.getElementById("pickExeBtn").onclick = async () => {
     const res = await host.pick_exe_file();
@@ -1991,6 +2014,7 @@ async function init() {
     const res = await host.save_settings({ sub_refresh_hours: hrs });
     if (!res.ok) return toast(res.error || "Ошибка сохранения расписания", true);
     STATE.settings = res.settings;
+    $("subRefreshHours").value = String(res.settings.sub_refresh_hours);
     toast(hrs > 0 ? `Автообновление подписок: каждые ${hrs} ч` : "Автообновление подписок выключено");
   });
 
