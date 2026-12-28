@@ -97,7 +97,11 @@ class RelayTests(unittest.TestCase):
             return {"ok": True}
 
         self.sup._spawn_core.side_effect = spawn
+        original_session = self.sup._session_id
         self.assertTrue(self.sup.start("other", force_cold=True)["rolled_back"])
+        self.assertNotEqual(self.sup._session_id, original_session)
+        self.assertGreater(self.sup.get_status()["connected_since"], 0)
+        self.assertEqual(self.sup._last_phys_sig, ("Ethernet", "192.0.2.1", ""))
         self.assertEqual(self.sup.active_node_id, "e")
         self.assertEqual((self.root / "active_singbox.json").read_text(), "old")
         self.assertEqual(self.sup.get_status()["connection_source"], "balancer.services")
@@ -210,6 +214,22 @@ class RelayTests(unittest.TestCase):
             s.start.assert_called_once_with("e", tun_mode=True, force_cold=True, source="recovery")
             s._last_phys_sig = (alias, "192.0.2.1", "")
             s.start.reset_mock()
+
+    def test_network_change_detection_cannot_restart_a_new_session(self):
+        self.online()
+        s = self.sup
+        s._last_phys_sig = ("Wi-Fi", "192.0.2.2", "")
+        s._last_net_check_mono = -100
+        s.start = Mock()
+
+        def reconnected(**kwargs):
+            s._begin_session({"ip": "192.0.2.3", "alias": "LTE"})
+            return {"alias": "Ethernet", "ip": "192.0.2.1"}
+
+        self.phys.side_effect = reconnected
+        s._recovery_tick()
+        s.start.assert_not_called()
+        self.assertEqual(s._last_phys_sig, ("LTE", "192.0.2.3", ""))
 
     def test_crash_recovery_respects_offline_and_user_stop(self):
         self.online()

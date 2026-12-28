@@ -12,7 +12,7 @@ from core import store, subscriptions, supervisor
 from core.parsers import parse_text_or_config
 
 
-class SubscriptionTests(unittest.TestCase):
+class DaemonHarness(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(
@@ -52,6 +52,8 @@ class SubscriptionTests(unittest.TestCase):
             handler._handle_post(req)
         return reply.call_args.args[2]
 
+
+class SubscriptionTests(DaemonHarness):
     def test_group_rename_preserves_active_id_engine_role_and_stats(self):
         nid = self.initial["id"]
         self.sup.active_node_id = nid
@@ -150,3 +152,50 @@ class SubscriptionTests(unittest.TestCase):
         finally:
             release.set()
             self.sup._sub_thread.join(2)
+
+
+class SessionTests(DaemonHarness):
+    def test_noop_settings_and_profile_updates_never_restart_a_running_tunnel(self):
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.reload_active = Mock(return_value={"ok": True})
+        current = self.db.get_settings()
+        for path, data in [
+            ("settings", {"dpi":current["dpi"], "routing_profile":"ru_direct", "ipv6_mode":"auto"}),
+            ("split-tun", self.db.get_split_tun()),
+            ("config/import", {"schema":"ga4ivpn-profile-v1", "settings":{"auto_recovery":False},
+                               "split_tun":self.db.get_split_tun()}),
+        ]:
+            result = self.post(path, **data)
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["reloaded"])
+        self.sup.reload_active.assert_not_called()
+        self.assertFalse(self.db.get_settings()["auto_recovery"])
+        self.assertTrue(self.post("settings", ipv6_mode="off")["reloaded"])
+        self.sup.reload_active.assert_called_once()
+
+    def test_invalid_split_profile_does_not_cancel_a_running_comparison(self):
+        result = self.post("config/import", schema="ga4ivpn-profile-v1",
+                           settings={"auto_switch":{"interval_sec":55}}, split_tun={"mode":"invalid"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.db.get_settings()["auto_switch"]["interval_sec"], 45)
+        self.sup._cancel_scan.assert_not_called()
+
+    def test_stale_commands_never_toggle_another_session_or_shutdown(self):
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.start = Mock()
+        self.sup.active_node_id = "current"
+        self.sup._connected_since_wall = 300
+        self.env["_shutdown_all"] = Mock()
+        for expected in [dict(connected=False),
+                         dict(connected=True, node_id="current", connected_since=300, session_id="earlier"),
+                         dict(connected=True, node_id="old", connected_since=300),
+                         dict(connected=True, node_id="current", connected_since=200)]:
+            for path in ["toggle","shutdown","connect"]:
+                result = self.post(path, expected=expected)
+                self.assertTrue(result["conflict"])
+        self.sup.start.assert_not_called()
+        self.sup.stop.assert_not_called()
+        self.env["_shutdown_all"].assert_not_called()
+        self.sup.stop.return_value = {"ok":True}
+        self.assertTrue(self.post("toggle", expected=dict(connected=True, node_id="current", connected_since=300))["ok"])
+        self.sup.stop.assert_called_once()

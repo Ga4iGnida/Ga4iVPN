@@ -3,7 +3,7 @@ import { onMounted, onUnmounted } from "vue";
 import { app, appFiles, appTray, appWindow } from "skathi:app";
 import { dlopen } from "skathi:ffi";
 import Arcade from "./arcade/Arcade.vue";
-import { mount } from "./arcade/controller.js";
+import { confirmAction, mount, sessionSnapshot } from "./arcade/controller.js";
 import { disposeVoice, playVoice, setVoiceVolume } from "./voice";
 
 const kernel = dlopen("kernel", {
@@ -108,6 +108,52 @@ function hideToTray(notify = true): void {
   }
 }
 
+let trayActionBusy = false;
+async function trayAction(quit: boolean, wasConnected: boolean): Promise<void> {
+  if (trayActionBusy) {
+    showMainWindow();
+    return;
+  }
+  trayActionBusy = true;
+  try {
+    const snapshot = await daemonCall("GET", "/api/status", undefined, 3000);
+    const status = isRecord(snapshot.status) ? snapshot.status : undefined;
+    if (!quit && (!status || Boolean(status.connected) !== wasConnected)) {
+      showMainWindow();
+      return;
+    }
+    const game = (isRecord(snapshot.guardian) && snapshot.guardian.game) ||
+      (isRecord(status?.balancer) && status.balancer.game_hold);
+    if ((status?.connected && game) || (!status && (wasConnected || lastConnected))) {
+      showMainWindow();
+      const action = quit ? "Выйти и отключить VPN" : "Отключить VPN";
+      const warning = game ? "Игра запущена. Можно потерять связь с игровым сервером." :
+        "Не удалось проверить состояние подключения. При выходе VPN может отключиться.";
+      if (!await confirmAction(warning + " " + action + "?", action)) return;
+    }
+    const expected = status ? sessionSnapshot(status) : undefined;
+    const res = await daemonCall("POST", quit ? "/api/shutdown" : "/api/toggle",
+      {source:"tray", expected}, quit ? 10000 : 45000);
+    if (res.conflict || (!quit && !res.ok)) {
+      showMainWindow();
+      return;
+    }
+    if (!quit) return;
+    if (!res.ok) {
+      // Avoid leaving a probe process behind if the daemon has already exited.
+      try {
+        await fetch(PROBE_URL + "/shutdown", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + token },
+        });
+      } catch {}
+    }
+    app.quit();
+  } finally {
+    trayActionBusy = false;
+  }
+}
+
 function renderTray(conn: boolean, up: boolean, nodeName: string): void {
   if (!appTray.available) return;
   const key = `${up ? 1 : 0}:${conn ? 1 : 0}:${nodeName}`;
@@ -120,35 +166,16 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
     tooltip: rawTip.length > 127 ? rawTip.slice(0, 126) + "…" : rawTip,
     onClick: () => showMainWindow(),
     menu: [
-      { label: "Открыть GUI", default: true, onSelect: () => showMainWindow() },
+      { label: "Открыть Ga4iVPN", default: true, onSelect: () => showMainWindow() },
       {
         label: conn ? "Отключить VPN" : "Включить VPN",
         disabled: !up,
-        onSelect: () => {
-          void daemonCall("POST", "/api/toggle", {source:"tray"}, 20000).then((res) => {
-            if (!res.ok) showMainWindow();
-          });
-        },
+        onSelect: () => { void trayAction(false, conn); },
       },
       { type: "separator" },
       {
         label: "Выход (выключить VPN)",
-        onSelect: () => {
-          void daemonCall("POST", "/api/shutdown", {}, 10000)
-            .then(async (res) => {
-              if (!res.ok) {
-                console.error("shutdown failed:", res.error);
-                // Fallback: ensure probe_service isn't left orphaned if daemon is unreachable.
-                try {
-                  await fetch(`${PROBE_URL}/shutdown`, {
-                    method: "POST",
-                    headers: { Authorization: `Bearer ${token}` },
-                  });
-                } catch {}
-              }
-            })
-            .finally(() => app.quit());
-        },
+        onSelect: () => { void trayAction(true, conn); },
       },
     ],
   });
@@ -172,8 +199,10 @@ const host = {
   get_bootstrap: () => daemonCall("GET", "/api/bootstrap", undefined, 5000),
   get_status: () => daemonCall("GET", "/api/status", undefined, 3000),
   get_nodes: () => daemonCall("GET", "/api/nodes", undefined, 3000),
-  toggle_connect: (node_id: string | null) => daemonCall("POST", "/api/toggle", { node_id }, 45000),
-  connect_node: (node_id: string) => daemonCall("POST", "/api/connect", { node_id, source:"ui.server" }, 45000),
+  toggle_connect: (node_id: string | null, expected?: Record<string, unknown>) =>
+    daemonCall("POST", "/api/toggle", { node_id, expected }, 45000),
+  connect_node: (node_id: string, expected?: Record<string, unknown>) =>
+    daemonCall("POST", "/api/connect", { node_id, expected, source:"ui.server" }, 45000),
   set_node_engine: (node_id: string, engine: string) => daemonCall("POST", "/api/node/engine", { node_id, engine }, 5000),
   set_node_role: (node_id: string, role: string) => daemonCall("POST", "/api/node/role", { node_id, role }, 5000),
   delete_node: (node_id: string) => daemonCall("POST", "/api/node/delete", { node_id }, 5000),

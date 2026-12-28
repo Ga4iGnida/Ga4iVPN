@@ -2,7 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
-const code = fs.readFileSync(require.resolve("../skathi/src/arcade/controller.js"), "utf8").replace("export async function mount", "async function mount");
+const code = fs.readFileSync(require.resolve("../skathi/src/arcade/controller.js"), "utf8").replace(/^export /gm, "");
 
 function setup(reply) {
   const calls = [], errors = [];
@@ -438,7 +438,7 @@ test("verified archive waits for game exit and still needs an explicit click", (
   context.STATE.guardian = {game:"Path of Exile 2 (PathOfExileSteam.exe)",ready_version:"2.13.9",
     reason:"Установка отложена до выхода из игры · PathOfExileSteam.exe"};
   context.renderGuardian();
-  assert.match(fields.guardianStatus.textContent,/Защита игры активна.*Path of Exile 2/);
+  assert.match(fields.guardianStatus.textContent,/Path of Exile 2.*Установка на паузе/);
   assert.match(fields.packageStatus.textContent,/2.13.9.*SHA-256.*отложена/);
   assert.equal(fields.downloadUpdateBtn.hidden,true);
   assert.equal(fields.updateProgress.hidden,true);
@@ -582,4 +582,78 @@ test("cancelling a refresh during the game leaves all subscriptions alone", asyn
   await context.refreshSubscriptions("EU");
   await context.refreshSubscriptions();
   assert.deepEqual(calls,[]);
+});
+
+test("game protection distinguishes a held update from an actual balancer pause", () => {
+  const {context} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  context.STATE.guardian = {game:"PoE",reason:"Установка отложена"};
+  const balancer = {enabled:true,mode:"fastest",game_mode:false};
+  context.STATE.status = {connected:true,node_id:"a",balancer};
+  vm.runInContext("renderServicesStrip=()=>{};renderHero()",context);
+  assert.match(fields.guardianStatus.textContent,/Установка на паузе/);
+  assert.match(fields.gameStatus.textContent,/Смена сервера разрешена/);
+  Object.assign(balancer,{game_mode:true,game_hold:"PoE",compare_after_game:true});
+  context.renderHero();
+  assert.match(fields.guardianStatus.textContent,/Смена на паузе/);
+  assert.match(fields.gameStatus.textContent,/Билли сравнит/);
+});
+
+test("game prompt is bound to the exact session, even on the same server", async () => {
+  const {context} = setup(() => ({}));
+  context.STATE.status = {connected:true,node_id:"a",connected_since:10};
+  context.STATE.guardian = {game:"PoE"};
+  context.confirmAction = async () => { context.STATE.status.connected_since = 20; return true; };
+  assert.equal(await context.confirmGameChange("Применить правило"),false);
+});
+
+test("confirmation focuses cancel and restores focus when dismissed", async () => {
+  const {context} = setup(() => ({}));
+  const fields = {};
+  context.document.activeElement = {focus(){fields.focused="owner";}};
+  context.document.getElementById = id => fields[id] ??= {
+    classList:{add(){},remove(){}},focus(){fields.focused=id;}
+  };
+  const choice = context.confirmAction("Confirm");
+  assert.equal(fields.focused,"confirmCancelBtn");
+  context.closeConfirmModal();
+  assert.equal(await choice,false);
+  assert.equal(fields.focused,"owner");
+});
+
+function trayHarness(reply) {
+  const {context,calls} = setup(() => ({}));
+  const app = fs.readFileSync(require.resolve("../skathi/src/App.vue"),"utf8");
+  const tray = app.slice(app.indexOf("let trayActionBusy"),app.indexOf("function renderTray("));
+  const {stripTypeScriptTypes} = require("node:module");
+  Object.assign(context,{
+    isRecord:v => v && typeof v === "object", lastConnected:true,
+    showMainWindow:()=>calls.push("show"), app:{quit:()=>calls.push("quit")},
+    daemonCall:async (method,path,body)=>{
+      if (method === "POST") calls.push([path,body.expected?.node_id]);
+      return reply(method);
+    }
+  });
+  vm.runInContext(stripTypeScriptTypes(tray),context);
+  return {context,calls};
+}
+
+test("tray exit and disconnect ask before dropping an active game", async () => {
+  const {context,calls} = trayHarness(()=>({ok:true,status:{connected:true,node_id:"a"},guardian:{game:"PoE"}}));
+  context.confirmAction = async () => false;
+  await context.trayAction(true,true);
+  await context.trayAction(false,true);
+  assert.deepEqual(calls,["show","show"]);
+  context.confirmAction = async () => true;
+  await context.trayAction(true,true);
+  assert.deepEqual(calls.slice(-2),[["/api/shutdown","a"],"quit"]);
+});
+
+test("tray aborts on a changed session and never quits after a conflict", async () => {
+  const {context,calls} = trayHarness(method=>method === "GET"
+    ? {ok:true,status:{connected:true,node_id:"b"}} : {ok:false,conflict:true});
+  await context.trayAction(false,false);
+  await context.trayAction(true,true);
+  assert.deepEqual(calls,["show",["/api/shutdown","b"],"show"]);
 });

@@ -27,17 +27,19 @@ let selectedMode = "fastest";
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
 let voiceQueue = Promise.resolve();
 let _confirmResolve = null;
+let _confirmFocus = null;
 let _pollTick = 0;
 const reduced = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
 
-function confirmAction(message, okLabel = "Удалить") {
+export function confirmAction(message, okLabel = "Удалить") {
   const modal = $("confirmModal");
-  if (!modal) return Promise.resolve(typeof confirm === "function" ? confirm(message) : true);
+  if (!modal) return Promise.resolve(typeof confirm === "function" && confirm(message));
   if (_confirmResolve) _confirmResolve(false);
+  else _confirmFocus = document.activeElement;
   $("confirmMessage").textContent = message;
   $("confirmOkBtn").textContent = okLabel;
   modal.classList.remove("hidden");
-  setTimeout(() => $("confirmCancelBtn")?.focus(), 20);
+  $("confirmCancelBtn")?.focus();
   return new Promise(resolve => { _confirmResolve = resolve; });
 }
 
@@ -45,6 +47,8 @@ function closeConfirmModal(result = false) {
   $("confirmModal")?.classList.add("hidden");
   const fn = _confirmResolve;
   _confirmResolve = null;
+  _confirmFocus?.focus?.();
+  _confirmFocus = null;
   if (fn) fn(result);
 }
 
@@ -531,21 +535,31 @@ function pingClass(ms) {
 }
 
 let pending = "";
+export function sessionSnapshot(status) {
+  return {connected: !!status?.connected, node_id: status?.node_id, connected_since: status?.connected_since,
+    session_id: status?.session_id};
+}
+
+async function confirmGameChange(action) {
+  if (!STATE.status?.connected || !(STATE.guardian?.game || STATE.status.balancer?.game_hold)) return true;
+  const expected = sessionSnapshot(STATE.status), revision = connectionRevision;
+  if (!await confirmAction("Игра запущена. Соединение с игровым сервером может прерваться. " + action + "?", action)) return false;
+  return !pending && STATE.daemonUp && revision === connectionRevision && !!STATE.status?.connected &&
+    STATE.status.node_id === expected.node_id && STATE.status.connected_since === expected.connected_since &&
+    STATE.status.session_id === expected.session_id;
+}
+
 async function changeConnection(id) {
   if (pending || !STATE.daemonUp) return;
   const wasConnected = STATE.status?.connected;
-  if (wasConnected && (STATE.guardian?.game || STATE.status.balancer?.game_hold)) {
-    const node = STATE.status.node_id, revision = connectionRevision;
-    const action = id ? "Сменить сервер" : "Отключить VPN";
-    if (!await confirmAction("Игра запущена. Соединение с игровым сервером может прерваться. " + action + "?", action)) return;
-    if (pending || !STATE.daemonUp || revision !== connectionRevision ||
-        !STATE.status?.connected || node !== STATE.status.node_id) return;
-  }
+  const expected = sessionSnapshot(STATE.status);
+  if (wasConnected && !await confirmGameChange(id ? "Сменить сервер" : "Отключить VPN")) return;
+  if (pending || !STATE.daemonUp) return;
   connectionRevision++;
   pending = !id && STATE.status?.connected ? "Отключение…" : "Подключение…";
   renderHero();
   try {
-    const res = await (id ? host.connect_node(id) : host.toggle_connect(null));
+    const res = await (id ? host.connect_node(id, expected) : host.toggle_connect(null, expected));
     if (!res.ok) {
       sharedCue("Hey buddy, I think you got the wrong door. The leather club's two blocks down.", "wrong_door");
       return toast(res.error || "Ошибка подключения", true);
@@ -643,18 +657,22 @@ function renderGuardian() {
   const guard = STATE.daemonUp && STATE.guardian;
   const game = guard?.game;
   const reason = guard?.reason;
+  const bal = STATE.status?.balancer || {};
+  const held = !!bal.game_hold;
+  const gameLabel = game ? game.split(" (")[0] : "";
+  const protection = held ? "Смена на паузе" : "Установка на паузе";
   const indicator = $("guardianStatus");
   if (indicator) {
     indicator.classList.toggle("hidden", !game && !reason);
-    indicator.classList.toggle("warning", !game && !!reason);
-    indicator.textContent = game ? "Защита игры активна · " + game.split(" (")[0] : reason || "";
+    indicator.classList.toggle("warning", !!reason && !held);
+    indicator.textContent = game ? gameLabel + " · " + protection : reason || "";
     indicator.title = game || reason || "";
   }
   const gameBtn = $("watchGame"), readyBtn = $("watchUpdate");
   if (gameBtn) {
     gameBtn.classList.toggle("hidden", !game);
-    gameBtn.textContent = game ? "Защита · " + game.split(" (")[0] : "";
-    gameBtn.title = game || "";
+    gameBtn.textContent = game ? "Игра · " + gameLabel : "";
+    gameBtn.title = game ? game + " · " + protection + " · Настройки балансера" : "";
   }
   const ready = readyUpdate(guard);
   if (readyBtn) {
@@ -799,8 +817,11 @@ function renderHero() {
     balEl.title = [baseTip, ...histLines].filter(Boolean).join("\n");
   }
   if ($("gameStatus")) $("gameStatus").textContent = bal.game_hold
-    ? (STATE.guardian?.game ? "Плановая смена на паузе · лёгкие проверки включены" : "Плановая смена отложена · " + bal.game_hold)
-    : "Во время игры остаются лёгкие проверки и восстановление при потере связи.";
+    ? (bal.compare_after_game ? "Билли сравнит серверы при следующей проверке после игры." :
+      STATE.guardian?.game ? "Идут только лёгкие проверки связи." : "Плановая смена отложена · " + bal.game_hold)
+    : STATE.guardian?.game && bal.game_mode === false && bal.enabled
+      ? "Смена сервера разрешена. Включите игровой режим и сохраните параметры."
+      : "Во время игры остаются лёгкие проверки и восстановление при потере связи.";
   renderBalancerHistory(bal.history);
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
   if ($("updateBadge") && !updateChecked && !lastUpdateUrl) {
@@ -834,15 +855,22 @@ function formatBalHistory(history) {
   });
 }
 
+const historyViews = new WeakMap();
 function renderBalancerHistory(history) {
   const el = $("balancerHistory");
   if (!el || typeof el.replaceChildren !== "function" || typeof document.createElement !== "function") return;
   const lines = formatBalHistory(history);
+  const content = lines.join("\n");
+  if (historyViews.get(el) === content) return;
+  historyViews.set(el, content);
   if (!lines.length) {
     el.replaceChildren(element("div", "hint", "Пока пусто."));
     return;
   }
+  const offset = el.scrollTop;
+  const height = el.scrollHeight;
   el.replaceChildren(...lines.map(t => element("div", "bal-hist-row", t, {title: t})));
+  if (offset > 0) el.scrollTop = offset + Math.max(0, el.scrollHeight - height);
 }
 
 function renderServicesStrip(services) {
@@ -1600,6 +1628,7 @@ async function applyConnRule(row, action) {
   const rules = (cur.route_overrides || []).filter(r => r.kind !== kind || r.value.toLowerCase() !== value.toLowerCase());
   const next = {...cur, route_overrides: [...rules, {kind, value, target}]};
   const label = value + (target === "proxy" ? " → VPN" : " → в обход");
+  if (!await confirmGameChange("Применить правило")) return;
   const res = await host.save_split_tun(next);
   if (!res?.ok) return toast(res?.error || "Не удалось сохранить правило", true);
   STATE.split_tun = res.split_tun;
@@ -2001,6 +2030,7 @@ async function init() {
       process_path_regex: STATE.split_tun.process_path_regex || [],
       proxy_override_domains: linesToArr(document.getElementById("stOverride").value),
     };
+    if (!await confirmGameChange("Применить Split-TUN")) return;
     const res = await host.save_split_tun(payload);
     if (!res.ok) return toast(res.error || "Не удалось сохранить правила", true);
     if (res.ok) {
@@ -2080,6 +2110,10 @@ async function init() {
     const prev = STATE.settings?.ipv6_mode || "auto";
     e.target.disabled = true;
     try {
+      if (!await confirmGameChange("Изменить режим IPv6")) {
+        e.target.value = prev;
+        return;
+      }
       const res = await host.save_settings({ipv6_mode: want});
       if (!res.ok || res.settings?.ipv6_mode !== want) {
         e.target.value = prev;
@@ -2119,6 +2153,7 @@ async function init() {
       return toast("В режиме RU Relay выберите промежуточный сервер", true);
     }
     const mtu = Math.min(9000, Math.max(1280, Math.round(Number($("relayChainMtu").value) || 1400)));
+    if (!await confirmGameChange("Применить маршрутизацию")) return;
     const res = await host.save_settings({
       routing_profile: profile,
       ru_relay: {
@@ -2136,6 +2171,7 @@ async function init() {
   });
 
   if ($("saveDpiBtn")) $("saveDpiBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    if (!await confirmGameChange("Применить параметры DPI")) return;
     const res = await host.save_settings({
       dpi: {
         enabled: $("dpiEnabled").checked,
@@ -2170,6 +2206,7 @@ async function init() {
     if (!("settings" in parsed) && !("split_tun" in parsed)) {
       return toast("Профиль пуст: нет settings или split_tun", true);
     }
+    if (!await confirmGameChange("Применить профиль")) return;
     const res = await host.import_profile(parsed);
     if (!res.ok) return toast(res.error || "Ошибка импорта профиля", true);
     if (res.settings) STATE.settings = res.settings;
@@ -2317,6 +2354,16 @@ async function init() {
     if (!e.target.closest("#groupCtxMenu")) closeGroupMenu();
   });
   document.addEventListener("keydown", (e) => {
+    if (_confirmResolve) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeConfirmModal(false);
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        (document.activeElement === $("confirmCancelBtn") ? $("confirmOkBtn") : $("confirmCancelBtn")).focus();
+      }
+      return;
+    }
     const menu = $("groupCtxMenu");
     if (!menu.classList.contains("hidden") && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       const items = [...menu.querySelectorAll(".ctx-item")];

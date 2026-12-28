@@ -445,26 +445,35 @@ def _validate_and_import_profile(body: dict[str, Any]) -> tuple[int, dict[str, A
     with SUP.lock:
         prev_split = STORE.get_split_tun()
         prev_settings = STORE.get_settings()
+        if has_split:
+            try:
+                raw_split = STORE.normalize_split_tun(raw_split)
+            except ValueError as exc:
+                return 400, {"ok": False, "error": str(exc)}
+        split_changed = has_split and raw_split != prev_split
         try:
             if has_settings:
                 SUP.save_settings(raw_settings)
-            if has_split:
+            if split_changed:
                 STORE.save_split_tun(raw_split)
-        except ValueError as exc:
-            STORE.save_split_tun(prev_split)
-            SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
+        except (ValueError, OSError) as exc:
+            if has_settings and STORE.get_settings() != prev_settings:
+                SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
             return 400, {"ok": False, "error": str(exc)}
         reloaded = False
-        if SUP.is_running():
+        requested = STORE.get_settings()
+        changed_core = any(requested.get(k) != prev_settings.get(k) for k in ("dpi", "tun_mtu", "ipv6_mode"))
+        if SUP.is_running() and (changed_core or split_changed):
             res = SUP.reload_active()
             reloaded = bool(res.get("ok"))
             if not reloaded:
-                STORE.save_split_tun(prev_split)
+                if split_changed:
+                    STORE.save_split_tun(prev_split)
                 SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
                 if not SUP.is_running() and SUP.active_node_id:
                     SUP.start(SUP.active_node_id, force_cold=True, source="reload")
                 return 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"}
-        if int(STORE.get_settings().get("sub_refresh_hours") or 0) > 0:
+        if int(requested.get("sub_refresh_hours") or 0) > 0:
             SUP.start_background_balancer()
     return 200, {"ok": True, "settings": _public_settings(), "split_tun": STORE.get_split_tun(), "reloaded": reloaded}
 
@@ -695,6 +704,23 @@ def _download_update(version: str) -> None:
             SUP._log(f"Обновление {result['version']} · SHA-256 OK · {reason}")
 
 
+def _session_changed(body: dict[str, Any]) -> bool:
+    """Reject stale UI commands under SUP.lock. Older clients omit the snapshot."""
+    expected = body.get("expected")
+    if expected is None:
+        return False
+    running = SUP.is_running()
+    if not isinstance(expected, dict) or expected.get("connected") is not running:
+        return True
+    if "session_id" in expected and expected["session_id"] != SUP._session_id:
+        return True
+    return running and (expected.get("node_id") != SUP.active_node_id or
+                        expected.get("connected_since") != SUP._connected_since_wall)
+
+
+_SESSION_CHANGED = {"ok": False, "conflict": True, "error": "Подключение уже изменилось. Повторите действие."}
+
+
 class DaemonHandler(BaseHTTPRequestHandler):
     timeout = 30
 
@@ -815,7 +841,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/connect":
             nid = body.get("node_id")
             source = "ui.server" if body.get("source") == "ui.server" else "api"
-            res = SUP.start(nid if isinstance(nid, str) else None, source=source)
+            with SUP.lock:
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
+                res = SUP.start(nid if isinstance(nid, str) else None, source=source)
             return send_json(self, 200, {**res, "nodes": _sanitized_nodes()})
 
         if path == "/api/restore-internet":
@@ -831,6 +860,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
             nid = body.get("node_id")
             nid_s = nid if isinstance(nid, str) else None
             with SUP.lock:
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
                 if SUP.is_running() and (nid_s is None or nid_s == SUP.active_node_id):
                     res = SUP.stop()
                 else:
@@ -1059,7 +1090,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return send_json(self, 400, {"ok": False, "error": str(exc)})
                 reloaded = False
-                if SUP.is_running():
+                if saved != prev_split and SUP.is_running():
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))
                     if not reloaded:
@@ -1076,11 +1107,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return send_json(self, 400, {"ok": False, "error": str(exc)})
                 core_keys = ("dpi", "tun_mtu", "ipv6_mode", "routing_profile", "ru_relay")
-                if any(k in body for k in core_keys) and SUP.is_running():
+                requested = STORE.get_settings()
+                if any(k in body and requested.get(k) != prev_settings.get(k) for k in core_keys) and SUP.is_running():
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))
                     if not reloaded:
-                        requested = STORE.get_settings()
                         if requested["routing_profile"] == "ru_relay" and (
                             prev_settings["routing_profile"] != "ru_relay"
                             or requested["ru_relay"] != prev_settings["ru_relay"]
@@ -1256,7 +1287,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200 if ok else 400, {"ok": ok, **({} if ok else {"error": "Не удалось отслеживать процесс GUI"})})
 
         if path == "/api/shutdown":
-            _shutdown_all(self.server, delay=0.2)  # type: ignore[arg-type]
+            with SUP.lock:
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
+                _shutdown_all(self.server, delay=0.2)  # type: ignore[arg-type]
             return send_json(self, 200, {"ok": True})
 
         send_json(self, 404, {"ok": False, "error": "not found"})

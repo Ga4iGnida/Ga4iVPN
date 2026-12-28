@@ -238,6 +238,53 @@ class BalancerTests(unittest.TestCase):
             "Game.exe", "game.EXE", "Игра 2.exe"])})
         self.assertEqual(saved["auto_switch"]["game_processes"], ["Game.exe", "Игра 2.exe"])
 
+    @patch("core.supervisor.running_game", return_value="PoE.exe")
+    @patch("core.supervisor.time.monotonic", return_value=300)
+    def test_game_does_not_consume_comparison_or_cause_five_second_probe_loop(self, clock, game):
+        self.online()
+        self.auto.update(game_mode=True, interval_sec=45, compare_interval_sec=300)
+        sup = self.sup
+        sup._last_balance_mono = 300
+        sup._last_compare_ts = 0
+        sup.start = Mock(return_value={"ok":True})
+        sup._run_probe = Mock(side_effect=[
+            {"a":probe(300)}, {"a":probe(300)}, {"b":probe(90)}, {"a":probe(300),"b":probe(90)}])
+        self.tick()
+        self.assertEqual(sup._last_compare_ts, 0)
+        self.assertTrue(sup.get_status()["balancer"]["compare_after_game"])
+        for now in range(305, 345, 5):
+            clock.return_value = now
+            self.assertIsNone(sup._comparison_wake(self.auto, now))
+            self.assertEqual(sup._balancer_schedule(self.auto, True)["check_in_sec"], 345 - now)
+        self.assertEqual(sup._run_probe.call_count, 1)
+        game.return_value = ""
+        clock.return_value = 345
+        self.tick()
+        sup.start.assert_called_once_with("b", source="balancer.fastest")
+        self.assertFalse(sup.get_status()["balancer"]["compare_after_game"])
+        self.assertEqual(sup._last_compare_ts, 345)
+
+    @patch("core.supervisor.running_game", side_effect=["", "Game.exe"])
+    def test_late_game_restores_the_original_deadline(self, game):
+        self.online()
+        self.auto.update(game_mode=True)
+        self.sup._last_compare_ts = 0
+        self.sup._run_probe = Mock(return_value={"a":probe(300), "b":probe(80)})
+        self.sup.start = Mock()
+        with patch("core.supervisor.time.monotonic", return_value=500):
+            self.tick()
+            self.assertTrue(self.sup._comparison_due(self.auto))
+            self.assertEqual(self.sup._game_hold, "Game.exe")
+        self.sup.start.assert_not_called()
+
+    def test_saving_unchanged_parameters_keeps_active_scan(self):
+        self.online()
+        self.sup._begin_search("fastest", "ui.check")
+        generation = self.sup._generation
+        self.sup.save_settings({"auto_switch": {"cooldown_sec":60}})
+        self.assertEqual(self.sup._generation, generation)
+        self.assertEqual(self.sup._scan["source"], "ui.check")
+
     @unittest.skipUnless(os.name == "nt", "Windows process snapshot")
     def test_windows_process_name_detection(self):
         from core.platform import running_game

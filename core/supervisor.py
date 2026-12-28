@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections import deque
+import copy
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -80,6 +82,7 @@ class Supervisor:
         self._last_crash_mono = 0.0
         self._connected_since_mono = 0.0
         self._connected_since_wall = 0
+        self._session_id = secrets.token_hex(8)
         self._geo_sources = []
         self._geo_route = {}
         self._geo_missing = []
@@ -180,6 +183,16 @@ class Supervisor:
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def _begin_session(self, phys: dict[str, Any]) -> None:
+        """A newly started or rolled-back core has its own recovery clock."""
+        self._session_id = secrets.token_hex(8)
+        self._should_be_connected = True
+        self._net_was_offline = False
+        self._last_phys_sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
+        self._connected_since_mono = time.monotonic()
+        self._connected_since_wall = int(time.time())
+        self._last_switch_ts = self._last_deep_ts = self._last_compare_ts = self._connected_since_mono
+
     def _balancer_schedule(self, auto, running):
         """Remaining seconds on the watchdog's monotonic clock, independent of wall time."""
         schedule = {"check_in_sec": None, "compare_in_sec": None}
@@ -193,7 +206,7 @@ class Supervisor:
         except (TypeError, ValueError, OverflowError):
             interval = 45
         check = 0 if self._deep_check_due or self._balancer_force else self._last_balance_mono + interval - now
-        comparison = self._comparison_remaining(auto, now)
+        comparison = self._comparison_wake(auto, now)
         if comparison is not None:
             # During a game the same deadline still triggers a light connection check.
             check = min(check, comparison)
@@ -239,6 +252,7 @@ class Supervisor:
                 "kill_switch": settings.get("kill_switch") is True,
                 "kill_switch_active": self.guard.active,
                 "connected_since": self._connected_since_wall if running else 0,
+                "session_id": self._session_id,
                 "engine": self.active_engine if running else (node.get("engine") if node else None),
                 "node_id": node_id,
                 "node_name": node_name,
@@ -263,6 +277,8 @@ class Supervisor:
                     "search": ({k: self._scan[k] for k in ("id", "stage", "source", "mode", "total", "count")}
                                if self._scan else None),
                     "game_hold": self._game_hold,
+                    "game_mode": bool(auto.get("game_mode")),
+                    "compare_after_game": bool(self._game_hold and self._comparison_due(auto)),
                     **self._balancer_schedule(auto, running),
                     "last_run": self._balancer_last_run,
                     "last_action": self._balancer_last_action,
@@ -461,6 +477,7 @@ class Supervisor:
             ):
                 tag = self.sb_tag_map[node["id"]]
                 if self._clash_switch(tag, selector_tag):
+                    self._session_id = secrets.token_hex(8)
                     self.active_node_id = node["id"]
                     self.connection_source = source
                     self._chain_error = ""
@@ -675,6 +692,7 @@ class Supervisor:
                             self._active_cmd = prev_cmd
                             self._active_env = prev_env
                             self._active_tun_mode = prev_tun
+                            self._begin_session(phys)
                             self.last_status_msg = prev_status
                             self._save_state(connected=True, node_id=prev_node_id, engine=prev_engine)
                             self._ensure_watchdog()
@@ -720,12 +738,7 @@ class Supervisor:
             self._active_cmd = list(cmd)
             self._active_env = dict(env)
             self._active_tun_mode = tun_mode
-            self._should_be_connected = True
-            self._net_was_offline = False
-            self._last_phys_sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
-            self._connected_since_mono = time.monotonic()
-            self._connected_since_wall = int(time.time())
-            self._last_switch_ts = self._last_deep_ts = self._last_compare_ts = time.monotonic()
+            self._begin_session(phys)
             self.last_status_msg = (
                 f"RU RELAY · {relay_node['name']} → {node['name']}"
                 if routing_profile == "ru_relay" and relay_node
@@ -990,6 +1003,7 @@ class Supervisor:
                 self._active_cmd = None
                 self._active_env = None
             self._connected_since_wall = 0
+            self._session_id = secrets.token_hex(8)
             self.active_engine = None
             self.connection_source = ""
             self.sb_tag_map = {}
@@ -1116,18 +1130,19 @@ class Supervisor:
         with self.lock:
             if patch.get("kill_switch") is True and self.is_running() and not self.guard.active:
                 raise ValueError("Отключите VPN перед включением Kill Switch, затем подключитесь снова")
+            before = copy.deepcopy(self.store.get_settings())
             self.store.save_settings(patch)
-            if "kill_switch" in patch:
+            after = self.store.get_settings()
+            changed = {key for key in patch if before.get(key) != after.get(key)}
+            if changed.intersection(("kill_switch", "routing_profile", "ru_relay", "auto_switch")):
                 self._cancel_scan()
-                if patch["kill_switch"] is False:
-                    self._release_guard()
-            if "routing_profile" in patch or "ru_relay" in patch:
-                self._cancel_scan()
+            if patch.get("kill_switch") is False:
+                self._release_guard()
+            if changed.intersection(("routing_profile", "ru_relay")):
                 self.last_relay_probe = {}
                 self.last_probe_map = {}
-            if "auto_switch" in patch:
-                self._cancel_scan()
-                if self.store.get_settings()["auto_switch"].get("enabled"):
+            if "auto_switch" in changed:
+                if after["auto_switch"].get("enabled"):
                     self._ensure_watchdog()
                 self._balancer_wake.set()
 
@@ -1367,34 +1382,36 @@ class Supervisor:
                 return
             running = self.is_running()
             nid = self.active_node_id
-            prev_sig = self._last_phys_sig
+            session_id = self._session_id
             if running and now_mono - self._connected_since_mono >= 120.0:
                 self._crash_restarts = 0
+            if running:
+                if not woke_from_sleep and now_mono - self._last_net_check_mono < 15.0:
+                    return
+                self._last_net_check_mono = now_mono
 
-        if not running:
-            # If the PC is offline, wait for a physical interface instead of burning crash retries.
-            try:
-                phys = detect_physical_interface(force=True)
-            except TypeError:
-                phys = detect_physical_interface()
+        # The Windows interface lookup may block. Do not hold up manual actions
+        # and never apply the result to a connection created during that lookup.
+        try:
+            phys = detect_physical_interface(force=True)
+        except TypeError:
+            phys = detect_physical_interface()
+        with self.lock:
+            if (self._session_id != session_id or self.active_node_id != nid or
+                    not self._should_be_connected or self._stop_watchdog.is_set() or
+                    self.is_running() != running or not self.store.get_settings().get("auto_recovery", True)):
+                return
             if not phys.get("ip"):
                 self._net_was_offline = True
                 return
-            backoff = min(60.0, float(2 ** min(self._crash_restarts, 6)))
-            if self._crash_restarts >= 5:
-                with self.lock:
-                    if not self._should_be_connected or self.is_running():
-                        return
+            if not running:
+                if self._crash_restarts >= 5:
                     self._should_be_connected = False
                     self.last_status_msg = "JABRONI CRASH ♂"
                     self._log("Auto-recovery gave up after 5 consecutive crashes.")
                     self._emit_status()
-                return
-            if now_mono - self._last_crash_mono < backoff:
-                return
-            with self.lock:
-                # Re-check under lock to eliminate TOCTOU with user stop() / switch().
-                if not self._should_be_connected or self._stop_watchdog.is_set() or self.is_running() or self.active_node_id != nid:
+                    return
+                if now_mono - self._last_crash_mono < 2 ** self._crash_restarts:
                     return
                 self._crash_restarts += 1
                 self._last_crash_mono = now_mono
@@ -1402,31 +1419,21 @@ class Supervisor:
                 res = self.start(nid, tun_mode=self._active_tun_mode, force_cold=True, source="recovery")
                 if not res.get("ok"):
                     self._log(f"Auto-recovery restart failed: {res.get('error', '')}")
-            return
-
-        if woke_from_sleep or now_mono - self._last_net_check_mono >= 15.0:
-            self._last_net_check_mono = now_mono
-            try:
-                phys = detect_physical_interface(force=True)
-            except TypeError:
-                phys = detect_physical_interface()
-            sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
-            if not phys.get("ip"):
-                self._net_was_offline = True
                 return
+
+            sig = (phys.get("alias", ""), phys.get("ip", ""), phys.get("gateway", ""))
+            prev_sig = self._last_phys_sig
             if woke_from_sleep:
                 self._log(f"System wake detected (sleep ~{int(mono_delta - unbiased_delta)}s); reloading active tunnel.")
-                self.reload_active(source="recovery")
             elif self._net_was_offline:
                 self._net_was_offline = False
                 self._log(f"Network restored ({sig[0]}); reloading active core.")
-                self.reload_active(source="recovery")
-            elif prev_sig == ("", "", ""):
-                with self.lock:
-                    self._last_phys_sig = sig
-            elif sig != prev_sig:
+            elif prev_sig == ("", "", "") or sig == prev_sig:
+                self._last_phys_sig = sig
+                return
+            else:
                 self._log(f"Network interface changed ({prev_sig[0]} -> {sig[0]}); reloading active core.")
-                self.reload_active(source="recovery")
+            self.reload_active(source="recovery")
 
     def _watchdog_loop(self) -> None:
         profile_error = False
@@ -1476,7 +1483,9 @@ class Supervisor:
                     self._recovery_tick()
                 except Exception as exc:
                     self._log(f"Recovery error: {exc}")
-                due = deep_due or self._comparison_due(auto) or time.monotonic() - self._last_balance_mono >= interval
+                now = time.monotonic()
+                comparison = self._comparison_wake(auto, now)
+                due = deep_due or (comparison is not None and comparison <= 0) or now - self._last_balance_mono >= interval
                 if not auto.get("enabled") or not due:
                     continue
             self._last_balance_mono = time.monotonic()
@@ -1503,6 +1512,16 @@ class Supervisor:
     def _comparison_due(self, auto: dict[str, Any]) -> bool:
         remaining = self._comparison_remaining(auto, time.monotonic())
         return remaining is not None and remaining <= 0
+
+    def _comparison_wake(self, auto: dict[str, Any], now: float) -> float | None:
+        """A deferred comparison is still due, but wakes only once during a game.
+
+        After the first light check at that deadline, wait for the next regular
+        health check. Otherwise every 5-second recovery tick would probe the VPN.
+        """
+        if self._game_hold and self._last_balance_mono >= self._last_compare_ts + self._compare_interval(auto):
+            return None
+        return self._comparison_remaining(auto, now)
 
     def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         try:
@@ -1555,6 +1574,7 @@ class Supervisor:
             if self._scan:
                 self._scan.update(stage="search", total=len(scan))
             self._balancer_state = "checking"
+            previous_compare = self._last_compare_ts
             compare = self._comparison_due(auto)
             deep = self._deep_check_due or self._consecutive_fails > 0 or (
                 mode != "fastest" and time.monotonic() - self._last_deep_ts >= 300)
@@ -1567,6 +1587,12 @@ class Supervisor:
         current = None
         cause = "по запросу"
         game = self._game(auto) if nid else ""
+        if self._game_hold and not game:
+            with self.lock:
+                if generation != self._generation:
+                    return
+                self._set_balancer_action("Игра завершена · автоподбор возобновлён", record=True)
+                self._game_hold = ""
         if nid and (not force or game):
             if game:
                 deep = False
@@ -1587,10 +1613,9 @@ class Supervisor:
                     return
                 if game and (current.get("http204_ok") or not current or current.get("phys_missing")
                              or current.get("http204_reason") == "probe error"):
+                    self._last_compare_ts = previous_compare
                     self._hold_game(game, current)
                     return
-                if self._game_hold and not game:
-                    self._set_balancer_action("Игра завершена · автоподбор возобновлён", record=True)
                 self._game_hold = ""
                 if deep:
                     self._last_deep_ts = time.monotonic()
@@ -1741,6 +1766,7 @@ class Supervisor:
                 return
             if game and ((cur_p or {}).get("http204_ok") or (initial_204.get(nid) or {}).get("http204_ok")
                          or (group is not None and current_node is None and current is None)):
+                self._last_compare_ts = previous_compare
                 self._hold_game(game, cur_p or initial_204.get(nid) or {})
                 return
             self._balancer_last_run = int(time.time())

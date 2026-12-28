@@ -9,8 +9,8 @@ export interface HostClient {
   get_bootstrap(): Promise<ApiResult>;
   get_status(): Promise<ApiResult>;
   get_nodes(): Promise<ApiResult>;
-  toggle_connect(node_id: string | null): Promise<ApiResult>;
-  connect_node(node_id: string): Promise<ApiResult>;
+  toggle_connect(node_id: string | null, expected?: ApiResult): Promise<ApiResult>;
+  connect_node(node_id: string, expected?: ApiResult): Promise<ApiResult>;
   set_node_engine(node_id: string, engine: string): Promise<ApiResult>;
   set_node_role(node_id: string, role: string): Promise<ApiResult>;
   delete_node(node_id: string): Promise<ApiResult>;
@@ -49,3 +49,5 @@ export interface HostClient {
 }
 
 export function mount(host: HostClient): Promise<ReturnType<typeof setInterval>>;
+export function confirmAction(message: string, okLabel: string): Promise<boolean>;
+export function sessionSnapshot(status: ApiResult): ApiResult;

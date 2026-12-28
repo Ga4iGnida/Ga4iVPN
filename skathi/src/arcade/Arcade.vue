@@ -440,7 +440,7 @@
   </div>
 
   <!-- Confirm Action Modal -->
-  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Подтверждение">
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Подтверждение" aria-describedby="confirmMessage">
     <div class="modal-box">
       <h3 id="confirmTitle">Подтвердите действие</h3>
       <p id="confirmMessage" class="hint"></p>
@@ -640,6 +640,7 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .ctx-sep{height:1px;background:#ffffff20;margin:4px}
 .modal-backdrop{position:fixed;inset:0;display:grid;place-items:center;z-index:40;background:#050517ae}
 .modal-box{padding:20px;width:min(400px,90vw)}
+#confirmModal{z-index:45}
 .intro-box{width:min(520px,92vw);display:flex;flex-direction:column;gap:12px}
 .intro-list{list-style:none;display:flex;flex-direction:column;gap:8px}
 .intro-list li{display:flex;align-items:center;gap:10px;background:#23262b;border:1px solid #454950;border-radius:3px;padding:6px 8px}
