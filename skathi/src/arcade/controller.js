@@ -162,7 +162,7 @@ function showAutomation(auto) {
   if (notice) {
     notice.classList?.toggle("error", !!failed || !STATE.daemonUp);
     notice.textContent = !STATE.daemonUp ? "Нет связи со службой" : autoSaving ? "Сохраняю…" :
-      manual ? "Выберите автоматический режим" : !on ? "Автоподбор выключен" :
+      auto.search ? searchProgress(auto.search) : manual ? "Выберите автоматический режим" : !on ? "Автоподбор выключен" :
       auto.game_hold ? "Игра · смена на паузе" : auto.state === "switching" ? "Смена сервера" :
       auto.state === "checking" ? "Проверка серверов…" : failed ? "Сбой · см. решения" :
       STATE.status?.connected ? "Работает" : "Ожидает подключения";
@@ -232,7 +232,35 @@ function syncBalancerMode(trigger = false) {
   return request;
 }
 
+function searchProgress(search) {
+  if (!search) return "";
+  const name = search.mode === "fastest" ? "Билли" : search.mode === "services" ? "Ван" : "Рикардо";
+  if (search.stage === "connecting") return "Подключение · " + search.target;
+  if (search.stage === "final") return name + " · финальная проверка · " + search.count + " из " + search.total;
+  return name + (search.total ? " · отбор из " + search.total : " · поиск серверов…");
+}
+
+async function cancelSearch(search) {
+  if (search.stage === "connecting" || pending) return;
+  if (!await confirmAction("Остановить текущий поиск серверов?", "Отменить поиск")) return;
+  if (pending || STATE.status?.balancer?.search?.id !== search.id) return;
+  pending = "Отмена поиска…";
+  connectionRevision++;
+  try {
+    const res = await host.cancel_search(search.id);
+    if (res.status) STATE.status = res.status;
+    toast(res.ok ? "Поиск отменён" : res.error || "Поиск уже завершён", !res.ok);
+  } catch {
+    toast("Не удалось подтвердить отмену", true);
+  } finally {
+    pending = "";
+    if ($("hero")) renderHero();
+  }
+}
+
 async function toggleMainConnection() {
+  const search = STATE.status?.balancer?.search;
+  if (search && search.source !== "watchdog") return cancelSearch(search);
   if (!STATE.nodes.length && !STATE.status?.connected) return switchPanel("import");
   if (modeChange) await modeChange;
   const auto = STATE.status?.balancer || STATE.settings?.auto_switch;
@@ -375,9 +403,9 @@ async function initArcade() {
   };
 }
 
-async function connectByProfile() {
+async function connectByProfile(group = null) {
   if (pending || !STATE.daemonUp) return;
-  const mode = activeMode();
+  const mode = group === null ? activeMode() : "fastest";
   const modeIdx = modeIndex(mode);
   if (mode === "manual") {
     toast("Ручной режим: выберите сервер в списке");
@@ -388,12 +416,13 @@ async function connectByProfile() {
   try {
     connectionRevision++;
     // Only the daemon sees the fresh probe results.
-    const res = await host.set_balancer_mode(mode, true, true);
+    const res = group === null ? await host.set_balancer_mode(mode, true, true) : await host.search_group(group);
     if (!res?.ok) return toast(res?.error || "Ошибка балансера", true);
-    if (STATE.settings) STATE.settings.auto_switch = res.settings;
+    if (res.settings && STATE.settings) STATE.settings.auto_switch = res.settings;
     if (res.status) STATE.status = res.status;
     showAutomation(res.status?.balancer || res.settings);
-    toast("Балансер «" + fighters[modeIdx].label + "» запущен в фоне");
+    if (res.duplicate) return toast("Поиск уже идёт");
+    toast(group === null ? "Балансер «" + fighters[modeIdx].label + "» запущен в фоне" : "Билли ищет сервер в группе");
     speak("probe");
   } catch {
     toast("Ошибка связи с ядром", true);
@@ -568,14 +597,18 @@ function renderHero() {
   if ($("killSwitch") && !$("killSwitch").disabled && typeof st.kill_switch === "boolean")
     $("killSwitch").checked = st.kill_switch;
   $("hero").classList.toggle("connected", !!online);
-  $("hero").classList.toggle("busy", !!pending);
+  const search = STATE.daemonUp && st.balancer?.search;
+  const progress = searchProgress(search);
+  const committing = search?.stage === "connecting";
+  const cancellable = search && !committing && search.source !== "watchdog";
+  $("hero").classList.toggle("busy", !!pending || !!search);
   const btn = $("connectBtn");
-  btn.disabled = !STATE.daemonUp || !!pending;
-  const action = online ? "Отключить" : empty ? "Добавить сервер" : "Подключить";
-  $("statusLabel").textContent = pending || (!STATE.daemonUp ? "Нет связи с ядром" : dev ? (online ? "Прокси включён" : "Прокси выключен") : online ? "VPN подключён" : "VPN отключён");
+  btn.disabled = !STATE.daemonUp || !!pending || committing;
+  const action = committing ? "Подключение…" : cancellable ? "Отменить поиск" : online ? "Отключить" : empty ? "Добавить сервер" : "Подключить";
+  $("statusLabel").textContent = pending || progress || (!STATE.daemonUp ? "Нет связи с ядром" : dev ? (online ? "Прокси включён" : "Прокси выключен") : online ? "VPN подключён" : "VPN отключён");
   $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
   btn.title = action;
-  if ($("quick")) $("quick").disabled = !!pending || !STATE.daemonUp || empty || !!_probeTimer;
+  if ($("quick")) $("quick").disabled = !!pending || !!search || !STATE.daemonUp || empty || !!_probeTimer;
   const tunReady = !!(st.is_admin ?? STATE.is_admin);
   $("mode").textContent = !empty && (dev || tunReady) ? (dev ? "PROXY" : "TUN") : "";
   $("liveState").classList.toggle("ready", !!(STATE.daemonUp && (dev || tunReady)));
@@ -1493,15 +1526,7 @@ function openGroupMenu(x, y, groupName) {
           hideProbeBar();
         }
       } else if (act === "fastest") {
-        const alive = groupNodes
-          .filter(n => typeof n.probe?.http204_ms === "number")
-          .sort((a, b) => a.probe.http204_ms - b.probe.http204_ms);
-        if (!alive.length) {
-          toast("Нет замеров HTTP 204 — сначала пропингуй группу!", true);
-          return;
-        }
-        const best = alive[0];
-        await changeConnection(best.id);
+        await connectByProfile(groupName);
       } else if (act === "sort") {
         const next = curSort === "none" ? "asc" : (curSort === "asc" ? "desc" : "none");
         if (next === "none") delete STATE.groupSort[groupName];
@@ -1554,7 +1579,7 @@ async function init() {
     button.onclick = () => switchPanel(button.dataset.open);
   });
   $("home").onclick = $("close").onclick = () => switchPanel("nodes");
-  if ($("quick")) $("quick").onclick = connectByProfile;
+  if ($("quick")) $("quick").onclick = () => connectByProfile();
   const closeIntro = () => {
     $("introModal")?.classList.add("hidden");
     if ($("introSkipCheck")?.checked && !introSeen) {
@@ -2073,9 +2098,15 @@ async function init() {
   });
 
   document.getElementById("runBalancerBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    connectionRevision++;
     const res = await host.run_balancer(true);
     if (!res.ok) return toast(res.error || "Не удалось запустить балансер", true);
-    toast("Балансер запущен в фоне — можно спокойно сворачивать");
+    if (res.status) {
+      connectionRevision++;
+      STATE.status = res.status;
+      renderHero();
+    }
+    toast(res.duplicate ? "Поиск уже идёт" : "Балансер запущен в фоне — можно спокойно сворачивать");
   });
 
   if ($("checkUpdateBtn")) $("checkUpdateBtn").onclick = () => checkUpdate(false);
@@ -2198,9 +2229,13 @@ async function init() {
     void checkUpdate(true);
   }
 
-  let ticks = 0;
+  let ticks = 0, polling = false;
   return setInterval(() => {
-    if (++ticks % 3 === 0) void pollStatus();
+    const activeSearch = STATE.status?.balancer?.search && !host.is_window_hidden?.();
+    if ((++ticks % 3 === 0 || activeSearch) && !polling) {
+      polling = true;
+      void pollStatus().finally(() => { polling = false; });
+    }
     if (openTab === "auto" && !host.is_window_hidden?.()) updateClocks();
   }, 1000);
 }

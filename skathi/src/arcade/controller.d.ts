@@ -18,6 +18,8 @@ export interface HostClient {
   probe_node(id: string): Promise<ApiResult>;
   probe_group(node_ids: string[], full_services: boolean): Promise<ApiResult>;
   set_balancer_mode(mode: string, enabled?: boolean, trigger?: boolean): Promise<ApiResult>;
+  cancel_search(id: number): Promise<ApiResult>;
+  search_group(group: string): Promise<ApiResult>;
   run_balancer(connect_if_idle?: boolean): Promise<ApiResult>;
   rename_group(old_name: string, new_name: string): Promise<ApiResult>;
   delete_group(name: string): Promise<ApiResult>;

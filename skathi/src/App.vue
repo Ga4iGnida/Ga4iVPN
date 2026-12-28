@@ -125,7 +125,7 @@ function renderTray(conn: boolean, up: boolean, nodeName: string): void {
         label: conn ? "Отключить VPN" : "Включить VPN",
         disabled: !up,
         onSelect: () => {
-          void daemonCall("POST", "/api/toggle", {}, 20000).then((res) => {
+          void daemonCall("POST", "/api/toggle", {source:"tray"}, 20000).then((res) => {
             if (!res.ok) showMainWindow();
           });
         },
@@ -173,7 +173,7 @@ const host = {
   get_status: () => daemonCall("GET", "/api/status", undefined, 3000),
   get_nodes: () => daemonCall("GET", "/api/nodes", undefined, 3000),
   toggle_connect: (node_id: string | null) => daemonCall("POST", "/api/toggle", { node_id }, 45000),
-  connect_node: (node_id: string) => daemonCall("POST", "/api/connect", { node_id }, 45000),
+  connect_node: (node_id: string) => daemonCall("POST", "/api/connect", { node_id, source:"ui.server" }, 45000),
   set_node_engine: (node_id: string, engine: string) => daemonCall("POST", "/api/node/engine", { node_id, engine }, 5000),
   set_node_role: (node_id: string, role: string) => daemonCall("POST", "/api/node/role", { node_id, role }, 5000),
   delete_node: (node_id: string) => daemonCall("POST", "/api/node/delete", { node_id }, 5000),
@@ -185,6 +185,8 @@ const host = {
     daemonCall("POST", "/api/probe", { node_ids, full_services, perf_check:false }, 120000),
   set_balancer_mode: (mode: string, enabled?: boolean, trigger = false) =>
     daemonCall("POST", "/api/balancer/mode", {mode, enabled, trigger}, 5000),
+  cancel_search: (id: number) => daemonCall("POST", "/api/balancer/cancel", {id}, 5000),
+  search_group: (group: string) => daemonCall("POST", "/api/balancer/group", {group}, 5000),
   run_balancer: (connect_if_idle = true) => daemonCall("POST", "/api/balancer/run", {connect_if_idle}, 5000),
   rename_group: (old_name: string, new_name: string) =>
     daemonCall("POST", "/api/group/rename", {old_name, new_name}, 10000),

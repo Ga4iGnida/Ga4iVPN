@@ -261,7 +261,7 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
         SUP.active_node_id = None
         SUP._save_state(connected=False, node_id=None, engine=None)
         if was_running and (STORE.get_settings().get("auto_switch") or {}).get("enabled") and nodes:
-            SUP.trigger_balancer(connect_if_idle=True)
+            SUP.trigger_balancer(connect_if_idle=True, source="recovery")
     else:
         SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
 
@@ -398,7 +398,7 @@ def _validate_and_import_profile(body: dict[str, Any]) -> tuple[int, dict[str, A
                 STORE.save_split_tun(prev_split)
                 SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
                 if not SUP.is_running() and SUP.active_node_id:
-                    SUP.start(SUP.active_node_id, force_cold=True)
+                    SUP.start(SUP.active_node_id, force_cold=True, source="reload")
                 return 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"}
         if int(STORE.get_settings().get("sub_refresh_hours") or 0) > 0:
             SUP.start_background_balancer()
@@ -650,7 +650,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "status": SUP.get_status(),
+                    "status": SUP.poll_status(),
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
                 },
             )
@@ -703,7 +703,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/connect":
             nid = body.get("node_id")
-            res = SUP.start(nid if isinstance(nid, str) else None)
+            source = "ui.server" if body.get("source") == "ui.server" else "api"
+            res = SUP.start(nid if isinstance(nid, str) else None, source=source)
             return send_json(self, 200, {**res, "nodes": _sanitized_nodes()})
 
         if path == "/api/restore-internet":
@@ -722,7 +723,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 if SUP.is_running() and (nid_s is None or nid_s == SUP.active_node_id):
                     res = SUP.stop()
                 else:
-                    res = SUP.start(nid_s)
+                    res = SUP.start(nid_s, source="tray" if body.get("source") == "tray" else "ui.main")
             return send_json(self, 200, res)
 
         if path == "/api/node/engine":
@@ -869,6 +870,15 @@ class DaemonHandler(BaseHTTPRequestHandler):
             trigger = bool(body.get("trigger", False))
             res = SUP.set_balancer_mode(mode, enabled=enabled, trigger=trigger)
             return send_json(self, 200 if res.get("ok") else 400, res)
+
+        if path == "/api/balancer/cancel":
+            return send_json(self, 200, SUP.cancel_search(body.get("id")))
+
+        if path == "/api/balancer/group":
+            group = body.get("group")
+            if not isinstance(group, str) or not group:
+                return send_json(self, 400, {"ok": False, "error": "Укажите группу"})
+            return send_json(self, 200, SUP.trigger_balancer(connect_if_idle=True, group=group))
 
         if path == "/api/balancer/run":
             connect_if_idle = bool(body.get("connect_if_idle", False))
@@ -1209,10 +1219,10 @@ def _auto_connect_on_boot() -> None:
     st = STORE.get_settings()
     if (st.get("auto_switch") or {}).get("enabled") and is_service_up(PROBE_URL, 1.0):
         SUP._log("Auto-connect on startup: running background balancer.")
-        SUP.trigger_balancer(connect_if_idle=True)
+        SUP.trigger_balancer(connect_if_idle=True, source="startup")
     else:
         SUP._log("Auto-connect on startup: connecting last selected server.")
-        res = SUP.start()
+        res = SUP.start(source="startup")
         if not res.get("ok"):
             SUP._log(f"Auto-connect failed: {res.get('error', '')}")
 

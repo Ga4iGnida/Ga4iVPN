@@ -293,3 +293,56 @@ test("toggle reverts on rejected, inconsistent or missing confirmation", async (
     assert.equal(errors.length,1);
   }
 });
+
+test("main button cancels by search id only after confirmation, without toggling VPN", async () => {
+  const {context,calls} = setup(() => ({ok:true,status:{connected:true,balancer:{enabled:true}}}));
+  const search = {id:42,mode:"fastest",source:"ui.connect",stage:"final",count:4,total:10};
+  context.STATE.status = {connected:true,balancer:{enabled:true,search}};
+  context.confirmAction = async () => false;
+  await context.toggleMainConnection();
+  assert.equal(calls.length,0);
+  context.confirmAction = async () => true;
+  await context.toggleMainConnection();
+  assert.deepEqual(calls,[["cancel_search",42]]);
+  assert.equal(context.STATE.status.connected,true);
+});
+
+test("cancel dialog for old search cannot cancel its replacement", async () => {
+  const {context,calls} = setup(() => ({}));
+  const balancer = {enabled:true,search:{id:3,stage:"search",source:"ui.group"}};
+  context.STATE.status = {connected:false,balancer};
+  context.confirmAction = async () => {
+    balancer.search = {...balancer.search,id:4};
+    return true;
+  };
+  await context.toggleMainConnection();
+  assert.deepEqual(calls,[]);
+});
+
+test("group uses the daemon without cached probes or changing fighter preferences", async () => {
+  const {context,calls} = setup(() => ({ok:true,status:{connected:false,balancer:{
+    mode:"manual",enabled:false,search:{id:5,mode:"fastest",source:"ui.group",stage:"queued"}}}}));
+  context.STATE.settings.auto_switch = {mode:"manual",enabled:false};
+  await context.connectByProfile("My group");
+  assert.deepEqual(calls,[["search_group","My group"]]);
+  assert.equal(context.STATE.settings.auto_switch.mode,"manual");
+  assert.equal(context.STATE.status.balancer.search.id,5);
+});
+
+test("hero shows live stages and locks cancel once connection starts", () => {
+  const {context} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  const search = {id:7,stage:"search",total:10,mode:"fastest",source:"ui.connect"};
+  context.STATE.status = {connected:false,balancer:{mode:"fastest",enabled:true,search}};
+  vm.runInContext("renderServicesStrip=()=>{}; renderHero()",context);
+  assert.match(fields.statusLabel.textContent,/отбор из 10/);
+  assert.equal(fields.actionText.textContent,"Отменить поиск");
+  Object.assign(search,{stage:"final",count:4});
+  context.renderHero();
+  assert.match(fields.statusLabel.textContent,/финальная проверка · 4 из 10/);
+  Object.assign(search,{stage:"connecting",target:"Test server"});
+  context.renderHero();
+  assert.equal(fields.connectBtn.disabled,true);
+  assert.match(fields.statusLabel.textContent,/Подключение · Test server/);
+});

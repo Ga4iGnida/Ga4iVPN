@@ -37,6 +37,15 @@ _PROXY_ERR_RE = re.compile(
 CORE_PID_FILE = DATA_DIR / "core.pid"
 
 
+_SENSITIVE_LOG = re.compile(
+    r"[a-z][a-z0-9+.-]*://\S+|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+    r"|(?:password|token|private_key|privatekey|secret)\s*[:=]\s*\S+", re.I)
+
+
+def _safe_log_text(text: str) -> str:
+    return _SENSITIVE_LOG.sub("[скрыто]", text.replace("\r", " ").replace("\n", " "))
+
+
 class Supervisor:
     """Single-TUN dual-core supervisor managing sing-box.exe and xray.exe."""
 
@@ -86,6 +95,9 @@ class Supervisor:
 
         # Background balancer / watchdog state
         self._generation = 0
+        self._committing: tuple[str | None, dict[str, Any]] | None = None
+        self._scan_seq = 0
+        self._scan: dict[str, Any] | None = None
         self._stop_watchdog = threading.Event()
         self._balancer_wake = threading.Event()
         self._balancer_force = False
@@ -133,6 +145,7 @@ class Supervisor:
             pass
 
     def _log(self, msg: str) -> None:
+        msg = _safe_log_text(msg)
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -187,6 +200,12 @@ class Supervisor:
         schedule["check_in_sec"] = max(0, check)
         return schedule
 
+    def poll_status(self):
+        # A cold start holds self.lock while waiting for the core. UI polls can
+        # still show the chosen node until the start succeeds or fails.
+        commit = self._committing
+        return commit[1] if commit else self.get_status()
+
     def get_status(self) -> dict[str, Any]:
         with self.lock:
             running = self.is_running()
@@ -238,6 +257,8 @@ class Supervisor:
                     "mode": auto.get("mode", "fastest"),
                     "perf_check": bool(auto.get("perf_check", True)),
                     "state": self._balancer_state,
+                    "search": ({k: self._scan[k] for k in ("id", "stage", "source", "mode", "total", "count")}
+                               if self._scan else None),
                     "game_hold": self._game_hold,
                     **self._balancer_schedule(auto, running),
                     "last_run": self._balancer_last_run,
@@ -354,11 +375,14 @@ class Supervisor:
             "connections": items,
         }
 
-    def start(self, node_id: str | None = None, *, tun_mode: bool = True, force_cold: bool = False) -> dict[str, Any]:
+    def start(self, node_id: str | None = None, *, tun_mode: bool = True, force_cold: bool = False, source: str = "api") -> dict[str, Any]:
         # Covers UI, hot-switch fallback, profile reload and watchdog restarts.
         if DEV_MODE:
             tun_mode = False
         with self.lock:
+            if self._scan:
+                self._cancel_scan("Прямое подключение · " + source)
+            self._log(f"Connect · source={source}")
             nodes = self.store.get_nodes()
             if not nodes:
                 return {"ok": False, "error": "Нет ни одной ноды. Сначала импортируй ссылку."}
@@ -446,7 +470,7 @@ class Supervisor:
                         else f"DUNGEON MASTER · {node['name']}"
                     )
                     self._save_state(connected=True, node_id=node["id"], engine="sing-box")
-                    self._log(f"Switched (hot) sing-box ({routing_profile}) -> {self._node_label(node, nodes)}")
+                    self._log(f"Switched (hot) sing-box ({routing_profile}) -> {self._node_label(node, nodes)} · source={source}")
                     if self.on_connected_hook:
                         self.on_connected_hook(node["id"])
                     self._emit_status()
@@ -701,7 +725,7 @@ class Supervisor:
                 else f"DUNGEON MASTER · {node['name']}"
             )
             self._save_state(connected=True, node_id=node["id"], engine=engine)
-            self._log(f"Started {engine} ({routing_profile}) -> {self._node_label(node, nodes)} (mode={'TUN' if tun_mode else 'SOCKS'})")
+            self._log(f"Started {engine} ({routing_profile}) -> {self._node_label(node, nodes)} (mode={'TUN' if tun_mode else 'SOCKS'}) · source={source}")
             if self.on_connected_hook:
                 self.on_connected_hook(node["id"])
             self._ensure_watchdog()
@@ -936,7 +960,7 @@ class Supervisor:
 
     def stop(self, *, silent: bool = False, unexpected: bool = False) -> dict[str, Any]:
         with self.lock:
-            self._cancel_scan()
+            self._cancel_scan("Остановка VPN")
             self._balancer_last_action = ""
             if self.proc:
                 stop_process_cleanly(self.proc, timeout=3.5)
@@ -991,11 +1015,11 @@ class Supervisor:
                 raise ValueError("Подключение изменилось, повторите проверку")
         return lines
 
-    def reload_active(self) -> dict[str, Any]:
+    def reload_active(self, *, source: str = "reload") -> dict[str, Any]:
         with self.lock:
             if not self.is_running():
                 return {"ok": True, "reloaded": False}
-            return self.start(self.active_node_id, tun_mode=self._active_tun_mode, force_cold=True)
+            return self.start(self.active_node_id, tun_mode=self._active_tun_mode, force_cold=True, source=source)
 
     def _save_state(self, *, connected: bool, node_id: str | None, engine: str | None) -> None:
         st = self.store.get_state()
@@ -1007,8 +1031,50 @@ class Supervisor:
         st["probe_stats"] = self.probe_stats
         self.store.save_state(st)
 
-    def _cancel_scan(self) -> None:
+    def _begin_search(self, mode, source, group=None, connect_if_idle=False):
+        self._scan_seq += 1
+        self._scan = dict(id=self._scan_seq, mode=mode, source=source, group=group,
+                          stage="queued", total=0, count=0, connect_if_idle=connect_if_idle)
+        self._set_balancer_action(f"Начат поиск · {mode} · source={source}", record=True)
+
+    def _already_connecting(self, group, mode=None, enabled=None):
+        # Check before taking the start lock. Otherwise a repeat queued during
+        # core startup would launch a new scan immediately after connection.
+        commit = self._committing
+        if not commit or commit[0] != group:
+            return None
+        status = commit[1]
+        bal = status["balancer"]
+        if mode and (mode != bal["search"]["mode"] or (enabled is not None and enabled != bal["enabled"])):
+            return None
+        self._log(f"Balancer · #{bal['search']['id']} · Повторный запуск проигнорирован · подключение")
+        return {"ok": True, "started": False, "duplicate": True, "status": status}
+
+    def _duplicate_search(self, mode, group, connect_if_idle):
+        scan = self._scan
+        if not scan or scan["mode"] != mode or scan["group"] != group:
+            return False
+        return self.is_running() or scan["connect_if_idle"] or not connect_if_idle
+
+    def _repeat_result(self):
+        self._set_balancer_action("Повторный запуск проигнорирован", record=True)
+        return {"ok": True, "started": False, "duplicate": True, "status": self.get_status()}
+
+    def cancel_search(self, search_id):
+        with self.lock:
+            if type(search_id) is not int or not self._scan or self._scan["id"] != search_id:
+                return {"ok": False, "error": "Этот поиск уже завершён", "status": self.get_status()}
+            held_game = self._game_hold
+            self._cancel_scan("По команде пользователя")
+            self._game_hold = held_game
+            self._emit_status()
+            return {"ok": True, "status": self.get_status()}
+
+    def _cancel_scan(self, reason="Изменены настройки") -> None:
         # Called under self.lock. In-flight probes may finish, but cannot switch.
+        if self._scan:
+            self._set_balancer_action("Поиск отменён · " + reason, record=True)
+            self._scan = None
         self._generation += 1
         self._game_hold = ""
         self._balancer_force = False
@@ -1057,9 +1123,25 @@ class Supervisor:
                     self._ensure_watchdog()
                 self._balancer_wake.set()
 
-    def trigger_balancer(self, *, connect_if_idle: bool = False) -> dict[str, Any]:
+    def trigger_balancer(self, *, connect_if_idle: bool = False, group: str | None = None,
+                         source: str = "ui.check") -> dict[str, Any]:
+        if repeat := self._already_connecting(group):
+            return repeat
         with self.lock:
-            self._cancel_scan()
+            mode = self.store.get_settings()["auto_switch"].get("mode", "fastest")
+            if group is not None:
+                if not isinstance(group, str) or not group or not any(
+                        (n.get("group") or "Imported") == group for n in self.store.get_nodes()):
+                    return {"ok": False, "error": "Группа не найдена"}
+                mode, source = "fastest", "ui.group"
+            elif mode == "manual":
+                return {"ok": False, "error": "Выберите автоматический режим"}
+            if self._duplicate_search(mode, group, connect_if_idle):
+                return self._repeat_result()
+            held_game = self._game_hold
+            self._cancel_scan("Новый запрос · " + source)
+            self._game_hold = held_game
+            self._begin_search(mode, source, group, connect_if_idle)
             self._balancer_force = True
             self._balancer_connect_if_idle = connect_if_idle
             self._ensure_watchdog()
@@ -1069,6 +1151,8 @@ class Supervisor:
     def set_balancer_mode(self, mode: str, *, enabled: bool | None = None, trigger: bool = False) -> dict[str, Any]:
         if mode not in ("fastest", "services", "rotate", "manual"):
             return {"ok": False, "error": "Неверный режим балансера"}
+        if trigger and (repeat := self._already_connecting(None, mode, enabled)):
+            return repeat
         patch: dict[str, Any] = {"mode": mode}
         with self.lock:
             auto = self.store.get_settings()["auto_switch"]
@@ -1079,11 +1163,16 @@ class Supervisor:
                 patch["enabled"] = not auto.get("user_paused", False)
             else:
                 patch.update(enabled=bool(enabled), user_paused=not enabled)
+            if (auto.get("mode") == mode and auto.get("enabled") == patch["enabled"]
+                    and self._duplicate_search(mode, None, True)):
+                return {**self._repeat_result(), "settings": auto}
+            if self._scan and self._scan["mode"] != mode:
+                self._cancel_scan("Смена режима · " + mode)
             self.save_settings({"auto_switch": patch})
             label = {"fastest": "Минимальный пинг", "services": "Сервисы", "rotate": "Ротация", "manual": "Ручной выбор"}[mode]
             self._set_balancer_action(label + (" · авто вкл" if patch["enabled"] else " · авто выкл"), record=True)
             if trigger:
-                self.trigger_balancer(connect_if_idle=True)
+                self.trigger_balancer(connect_if_idle=True, source="ui.connect")
             self._emit_status()
             return {"ok": True, "status": self.get_status(), "settings": self.store.get_settings()["auto_switch"]}
 
@@ -1178,6 +1267,8 @@ class Supervisor:
             with self.lock:
                 if generation != self._generation:
                     return None
+                if self._scan:
+                    self._scan.update(stage="final", count=len(batch))
                 self._set_balancer_action("Билли · отбор" + note + " · " + ", ".join(details), record=True)
             if nid:
                 ids.insert(0, nid)
@@ -1287,7 +1378,7 @@ class Supervisor:
                 self._crash_restarts += 1
                 self._last_crash_mono = now_mono
                 self._log(f"Core stopped unexpectedly; auto-restarting ({self._crash_restarts}/5) -> {nid}")
-                res = self.start(nid, tun_mode=self._active_tun_mode, force_cold=True)
+                res = self.start(nid, tun_mode=self._active_tun_mode, force_cold=True, source="recovery")
                 if not res.get("ok"):
                     self._log(f"Auto-recovery restart failed: {res.get('error', '')}")
             return
@@ -1304,17 +1395,17 @@ class Supervisor:
                 return
             if woke_from_sleep:
                 self._log(f"System wake detected (sleep ~{int(mono_delta - unbiased_delta)}s); reloading active tunnel.")
-                self.reload_active()
+                self.reload_active(source="recovery")
             elif self._net_was_offline:
                 self._net_was_offline = False
                 self._log(f"Network restored ({sig[0]}); reloading active core.")
-                self.reload_active()
+                self.reload_active(source="recovery")
             elif prev_sig == ("", "", ""):
                 with self.lock:
                     self._last_phys_sig = sig
             elif sig != prev_sig:
                 self._log(f"Network interface changed ({prev_sig[0]} -> {sig[0]}); reloading active core.")
-                self.reload_active()
+                self.reload_active(source="recovery")
 
     def _watchdog_loop(self) -> None:
         while not self._stop_watchdog.is_set():
@@ -1382,8 +1473,20 @@ class Supervisor:
         return remaining is not None and remaining <= 0
 
     def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
+        try:
+            self._run_balance(generation, force, connect_if_idle)
+        finally:
+            with self.lock:
+                if generation == self._generation and self._scan:
+                    self._scan = None
+                    self._emit_status()
+
+    def _run_balance(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         with self.lock:
             auto = self.store.get_settings().get("auto_switch") or {}
+            group = self._scan["group"] if self._scan else None
+            if group is not None:
+                auto = {**auto, "mode": "fastest"}
             if generation != self._generation or auto.get("mode") == "manual" or (not force and not auto.get("enabled")):
                 return
             nid = self.active_node_id if self.is_running() else None
@@ -1410,11 +1513,15 @@ class Supervisor:
                         if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]
                 if self.guard.active:
                     scan = [n for n in scan if self._can_pin_offline(n)]
+            if group is not None:
+                scan = [n for n in scan if (n.get("group") or "Imported") == group]
             if not scan:
                 self._balancer_state = "idle"
                 self._set_balancer_action("Нет доступных серверов для проверки", record=True)
                 self._emit_status()
                 return
+            if self._scan:
+                self._scan.update(stage="search", total=len(scan))
             self._balancer_state = "checking"
             compare = self._comparison_due(auto)
             deep = self._deep_check_due or self._consecutive_fails > 0 or (
@@ -1482,6 +1589,9 @@ class Supervisor:
         with self.lock:
             if generation != self._generation:
                 return
+            if not self._scan:
+                self._begin_search(mode, "ui.check" if force else "watchdog")
+            self._scan.update(stage="search", total=len(scan))
             self._last_compare_ts = time.monotonic()
         ids = [n["id"] for n in scan if current is None or n["id"] != nid]
         results = self._run_probe(ids, full_services=False, perf_check=False) if ids else {}
@@ -1515,7 +1625,8 @@ class Supervisor:
                 self._set_balancer_action(
                     f"Билли · {cause} · из {len(scan)} серверов прошли отбор {len(eligible)}", record=True)
             eligible.sort(key=lambda n: self._latency_key(initial_204[n["id"]], n["id"]))
-            results = self._fastest_rounds(eligible, initial_204, nid, pick_auto, generation)
+            baseline = nid if any(n["id"] == nid for n in scan) else None
+            results = self._fastest_rounds(eligible, initial_204, baseline, pick_auto, generation)
             if results is None:
                 with self.lock:
                     if generation == self._generation:
@@ -1533,7 +1644,8 @@ class Supervisor:
                 with self.lock:
                     if generation != self._generation:
                         return
-                batch = [n["id"] for n in eligible[offset:offset + 3]]
+                    batch = [n["id"] for n in eligible[offset:offset + 3]]
+                    self._scan.update(stage="final", count=len(batch))
                 batch_res = self._run_probe(batch, full_services=mode == "services", perf_check=perf)
                 if batch_res is None:
                     with self.lock:
@@ -1595,8 +1707,9 @@ class Supervisor:
         with self.lock:
             if generation != self._generation:
                 return
-            if game and ((cur_p or {}).get("http204_ok") or (initial_204.get(nid) or {}).get("http204_ok")):
-                self._hold_game(game, cur_p or initial_204[nid])
+            if game and ((cur_p or {}).get("http204_ok") or (initial_204.get(nid) or {}).get("http204_ok")
+                         or (group is not None and current_node is None and current is None)):
+                self._hold_game(game, cur_p or initial_204.get(nid) or {})
                 return
             self._balancer_last_run = int(time.time())
             if not best:
@@ -1611,11 +1724,23 @@ class Supervisor:
                 metric = self._metric(results[best["id"]])
                 best_label = self._node_label(best, scan)
                 self._set_balancer_action(decision, record=True)
-                res = self.start(best["id"])
+                search = self._scan
+                search.update(stage="connecting", count=1)
+                self._emit_status()
+                source = search["source"] if search["source"] in ("ui.group", "startup", "recovery") else "balancer." + mode
+                snapshot = self.get_status()
+                snapshot["balancer"]["search"]["target"] = best_label
+                self._committing = (group, snapshot)
+                self._scan = None  # The committed start resets probes, not a user cancellation.
+                try:
+                    res = self.start(best["id"], source=source)
+                finally:
+                    self._committing = None
                 self._balancer_state = "ok" if res.get("ok") else "degraded"
                 action = "Горячее переключение" if res.get("hot") else "Подключение"
                 self._set_balancer_action(
-                    f"{action} → {best_label} ({metric})" if res.get("ok") else f"Ошибка: {res.get('error', '')[:40]}",
+                    f"#{search['id']} · {action} → {best_label} ({metric}) · source={source}"
+                    if res.get("ok") else f"#{search['id']} · Ошибка: {res.get('error', '')[:40]}",
                     record=True,
                 )
             else:
@@ -1645,13 +1770,16 @@ class Supervisor:
 
     @staticmethod
     def _node_label(node: dict[str, Any], nodes: list[dict[str, Any]]) -> str:
-        name = str(node.get("name") or node.get("id") or "Без имени")
+        name = str(node.get("name") or "Без имени")
         server = str(node.get("server") or "").strip()
         if server and sum(1 for n in nodes if str(n.get("name") or n.get("id") or "Без имени") == name) > 1:
             return f"{name} ({server})"
         return name
 
     def _set_balancer_action(self, text: str, *, record: bool = False) -> None:
+        text = _safe_log_text(text)
+        if self._scan and record:
+            text = f"#{self._scan['id']} · {text}"
         self._balancer_last_action = text
         if record and text:
             self._balancer_history.append({"ts": int(time.time()), "text": text})

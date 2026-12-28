@@ -31,6 +31,7 @@ class BalancerTests(unittest.TestCase):
         store.get_settings.return_value = {"auto_switch": self.auto, "sing_box_path": "fake"}
         store.save_settings.side_effect = lambda patch: self.auto.update(patch["auto_switch"])
         self.sup = Supervisor(store)
+        self.sup._clash_ready = Mock(return_value=True)
         self.addCleanup(self.close)
 
     def close(self):
@@ -118,7 +119,7 @@ class BalancerTests(unittest.TestCase):
         self.assertEqual(self.sup._run_probe.call_args_list[1:], [
             call(list("abhcd"), full_services=False, perf_check=True),
             call(list("ah"), full_services=False, perf_check=False)])
-        self.sup.start.assert_called_once_with("h")
+        self.sup.start.assert_called_once_with("h", source="balancer.fastest")
         history = " ".join(e["text"] for e in self.sup._balancer_history)
         for word in ("3 → 4", "Hysteria2", "финал", "подтверждение", "Горячее"):
             self.assertIn(word, history)
@@ -169,7 +170,7 @@ class BalancerTests(unittest.TestCase):
         self.sup._balance_once(self.sup._generation, True, True)
         self.assertEqual([x.args[0] for x in self.sup._run_probe.call_args_list],
                          [list("abcdefgh"), list("abcdef"), list("gh")])
-        self.sup.start.assert_called_once_with("g")
+        self.sup.start.assert_called_once_with("g", source="balancer.fastest")
 
     @patch("core.supervisor.running_game", return_value="PathOfExile.exe")
     def test_game_holds_all_modes_even_on_high_ping(self, game):
@@ -212,7 +213,7 @@ class BalancerTests(unittest.TestCase):
         self.tick()
         self.sup.start.assert_not_called()
         self.tick()
-        self.sup.start.assert_called_once_with("b")
+        self.sup.start.assert_called_once_with("b", source="balancer.fastest")
 
     def test_game_options(self):
         from core.store import _validate_settings_patch, default_settings
@@ -253,7 +254,7 @@ class BalancerTests(unittest.TestCase):
         self.assertEqual(self.sup._run_probe.call_args_list, [
             light, light, call(list("bcd"), full_services=False, perf_check=False),
             call(list("abcd"), full_services=False, perf_check=True)])
-        self.sup.start.assert_called_once_with("b")
+        self.sup.start.assert_called_once_with("b", source="balancer.fastest")
         recent = " ".join(entry["text"] for entry in self.sup._balancer_history)
         for word in ("380", "90", "290", "76.3%", "Горячее"):
             self.assertIn(word, recent)
@@ -330,7 +331,7 @@ class BalancerTests(unittest.TestCase):
             self.assertIn("90 с", self.sup._balancer_last_action)
             clock.return_value = 150
             self.tick()
-            self.sup.start.assert_called_once_with("b")
+            self.sup.start.assert_called_once_with("b", source="balancer.fastest")
 
     def test_degradation_searches_before_timer(self):
         self.online()
@@ -342,7 +343,7 @@ class BalancerTests(unittest.TestCase):
             self.tick()
             self.sup.start.assert_not_called()
             self.tick()
-        self.sup.start.assert_called_once_with("b")
+        self.sup.start.assert_called_once_with("b", source="balancer.fastest")
 
     def test_ping_and_service_average_are_separate(self):
         checks = [dict(ms=x, ok=True) for x in (716, 454, 233, 314, 594)]
@@ -365,7 +366,7 @@ class BalancerTests(unittest.TestCase):
         self.sup.start.assert_not_called()
         with patch("core.supervisor.time.monotonic", return_value=70):
             self.tick()
-        self.sup.start.assert_called_once_with("b")
+        self.sup.start.assert_called_once_with("b", source="balancer.rotate")
 
     def test_fail_threshold_and_no_eligible_server(self):
         self.online()
@@ -405,7 +406,7 @@ class BalancerTests(unittest.TestCase):
         self.sup._run_probe = Mock(return_value={"a": probe(), "b": probe()})
         with patch("core.supervisor.time.monotonic", return_value=2):
             self.tick()
-        self.sup.start.assert_called_once_with("b")
+        self.sup.start.assert_called_once_with("b", source="balancer.rotate")
         for sample in self.sup._run_probe.call_args_list:
             self.assertFalse(sample.kwargs["perf_check"])
 
@@ -422,7 +423,7 @@ class BalancerTests(unittest.TestCase):
             call(list("cbd"), full_services=True, perf_check=True),
             call(["a"], full_services=True, perf_check=True),
         ])
-        self.sup.start.assert_called_once_with("a")
+        self.sup.start.assert_called_once_with("a", source="balancer.services")
 
     def test_stop_during_probe_cancels_idle_connect(self):
         self.sup.start = Mock()
@@ -444,15 +445,150 @@ class BalancerTests(unittest.TestCase):
         self.sup._balance_once(self.sup._generation, True, True)
         self.sup.start.assert_not_called()
 
-    def test_quick_connect_via_http(self):
+    def queue_search(self, **kwargs):
+        self.sup._ensure_watchdog = Mock()
+        res = self.sup.trigger_balancer(connect_if_idle=True, **kwargs)
+        self.assertTrue(res["ok"])
+        self.sup._balancer_force = self.sup._balancer_connect_if_idle = False
+        return res["status"]["balancer"]["search"]["id"]
+
+    def test_repeated_connect_during_both_rounds_keeps_result(self):
+        sup = self.sup
+        sup._ensure_watchdog = Mock()
+        def connect():
+            return sup.set_balancer_mode("fastest", enabled=True, trigger=True)
+        search = connect()["status"]["balancer"]["search"]
+        generation = sup._generation
+        self.assertTrue(connect()["duplicate"])
+        sup._balancer_force = sup._balancer_connect_if_idle = False
+        stages = []
+        def measure(ids, **options):
+            with patch("core.supervisor.time.monotonic", return_value=108 if stages else 103):
+                reply = connect()
+            self.assertTrue(reply["duplicate"])
+            self.assertEqual(sup._generation, generation)
+            progress = reply["status"]["balancer"]["search"]
+            self.assertEqual(progress["id"], search["id"])
+            stages.append(progress["stage"])
+            return {"a": probe(90), "b": probe(70)}
+        def commit(node, *, source):
+            current = sup.poll_status()["balancer"]["search"]
+            self.assertEqual((current["stage"], current["target"]), ("connecting", "b"))
+            self.assertTrue(connect()["duplicate"])
+            return {"ok": True}
+        sup._run_probe = Mock(side_effect=measure)
+        sup.start = Mock(side_effect=commit)
+        sup._balance_once(generation, True, True)
+        self.assertEqual(stages, ["search", "final"])
+        sup.store.save_settings.assert_called_once()
+        sup.start.assert_called_once_with("b", source="balancer.fastest")
+        self.assertIsNone(sup.poll_status()["balancer"]["search"])
+        self.assertFalse(sup._balancer_force)
+        log = sup.log_file.read_text(encoding="utf-8")
+        for part in ("#1 · Начат поиск", "Повторный запуск", "Билли · финал", "source=balancer.fastest"):
+            self.assertIn(part, log)
+        self.assertNotIn("Поиск отменён", log)
+
+    def test_cancel_during_final_rejects_late_samples_and_stale_cancel(self):
+        sup = self.sup
+        sid = self.queue_search()
+        sup.start = Mock()
+        def measure(ids, **options):
+            if options["perf_check"]:
+                self.assertFalse(sup.cancel_search(True)["ok"])
+                self.assertTrue(sup.cancel_search(sid)["ok"])
+                self.assertFalse(sup._balancer_force)
+                self.queue_search()
+                self.assertFalse(sup.cancel_search(sid)["ok"])
+            return {"a": probe()}
+        sup._run_probe = measure
+        sup._balance_once(sup._generation, True, True)
+        sup.start.assert_not_called()
+        self.assertEqual(sup.get_status()["balancer"]["search"]["id"], sid + 1)
+        self.assertIn("По команде пользователя", sup.log_file.read_text(encoding="utf-8"))
+        self.assertTrue(self.auto["enabled"])
+
+    def test_fighter_change_during_final_invalidates_search(self):
+        self.queue_search()
+        def measure(ids, **options):
+            if options["perf_check"]:
+                self.sup.set_balancer_mode("rotate")
+            return {"a": probe()}
+        self.sup._run_probe = measure
+        self.sup.start = Mock()
+        self.sup._balance_once(self.sup._generation, True, True)
+        self.sup.start.assert_not_called()
+        self.assertEqual(self.auto["mode"], "rotate")
+        self.assertIn("Смена режима · rotate", self.sup.log_file.read_text(encoding="utf-8"))
+
+    def test_manual_server_during_final_wins(self):
+        sup = self.sup
+        self.queue_search()
+        self.enterContext(patch("core.supervisor.detect_physical_interface", return_value={}))
+        self.enterContext(patch("core.supervisor.build_singbox_config", return_value=({}, {})))
+        self.enterContext(patch("core.supervisor.write_runtime_json", return_value="fake.json"))
+        self.enterContext(patch("core.supervisor.time.sleep"))
+        popen = self.enterContext(patch("core.supervisor.subprocess.Popen"))
+        popen.return_value.poll.return_value = None
+        sup.validate_config = Mock(return_value=(True, ""))
+        def measure(ids, **options):
+            if options["perf_check"]:
+                self.assertTrue(sup.start("d", tun_mode=False, source="ui.server")["ok"])
+            return {"a": probe()}
+        sup._run_probe = measure
+        sup._balance_once(sup._generation, True, True)
+        self.assertEqual(sup.active_node_id, "d")
+        log = sup.log_file.read_text(encoding="utf-8")
+        self.assertIn("Поиск отменён · Прямое подключение · ui.server", log)
+        self.assertIn("source=ui.server", log)
+        self.assertNotIn("source=balancer.fastest", log)
+
+    def test_search_log_redacts_links_identifiers_and_secrets(self):
+        self.queue_search()
+        self.sup._set_balancer_action("https://example.test/abc token=abc "
+                                      "c6f17be9-3421-4cca-94f1-952d68dd5be1", record=True)
+        for text in (self.sup.log_file.read_text(encoding="utf-8"), self.sup._balancer_history[-1]["text"]):
+            self.assertNotIn("abc", text)
+            self.assertNotIn("c6f17be9", text)
+            self.assertIn("#1", text)
+
+    def test_group_one_shot_uses_fresh_final_and_keeps_manual_settings(self):
+        self.auto.update(mode="manual", enabled=False)
+        self.nodes[1]["group"] = self.nodes[2]["group"] = "Private group"
+        self.assertFalse(self.sup.trigger_balancer(group="missing")["ok"])
+        self.queue_search(group="Private group")
+        self.assertTrue(self.sup.trigger_balancer(group="Private group", connect_if_idle=True)["duplicate"])
+        self.sup._run_probe = Mock(side_effect=[
+            {"b": probe(70), "c": probe(90)}, {"b": probe(120), "c": probe(80)}])
+        self.sup.start = Mock(return_value={"ok": True})
+        self.sup._balance_once(self.sup._generation, True, True)
+        self.assertEqual(self.sup._run_probe.call_args_list, [
+            call(["b", "c"], full_services=False, perf_check=False),
+            call(["b", "c"], full_services=False, perf_check=True)])
+        self.sup.start.assert_called_once_with("c", source="ui.group")
+        self.sup.store.save_settings.assert_not_called()
+        self.assertNotIn("Private group", self.sup.log_file.read_text(encoding="utf-8"))
+
+    @patch("core.supervisor.running_game", return_value="PathOfExileSteam.exe")
+    def test_group_search_keeps_live_game_connection(self, game):
+        self.online()
+        self.auto.update(game_mode=True, game_processes=["PathOfExileSteam.exe"])
+        self.nodes[2]["group"] = "Other"
+        self.queue_search(group="Other")
+        self.sup.start = Mock()
+        self.sup._run_probe = Mock(return_value={"a": probe(110)})
+        self.sup._balance_once(self.sup._generation, True, True)
+        self.sup._run_probe.assert_called_once_with(["a"], full_services=False, perf_check=False)
+        self.sup.start.assert_not_called()
+        self.assertTrue(self.sup._game_hold)
+        self.assertIsNone(self.sup.get_status()["balancer"]["search"])
+
+    def isolated_client(self):
         # Load the real handler without reading tokens or touching any running core.
         with patch("core.rpc.get_or_create_token", return_value="test"), \
              patch("core.store.Store", return_value=self.sup.store), \
              patch("core.supervisor.Supervisor", return_value=self.sup):
             handler = runpy.run_path(str(Path(__file__).resolve().parents[1] / "daemon.py"))["DaemonHandler"]
-        done = threading.Event()
-        self.sup._run_probe = Mock(return_value={"a": probe(90), "b": probe(40)})
-        self.sup.start = Mock(side_effect=lambda node: done.set() or {"ok": True})
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), handler))
         thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
         thread.start()
@@ -460,12 +596,68 @@ class BalancerTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         client = self.enterContext(requests.Session())
         client.trust_env = False
-        url = f"http://127.0.0.1:{server.server_port}/api/balancer/mode"
+        client.headers.update({"Authorization": "Bearer test"})
+        return client, f"http://127.0.0.1:{server.server_port}/api"
+
+    def test_group_cancel_and_connection_source_via_http(self):
+        self.sup._ensure_watchdog = Mock()
+        client, api = self.isolated_client()
+        def post(path, **body):
+            return client.post(api + path, json=body, timeout=2).json()
+        self.assertFalse(post("/balancer/group", group="")["ok"])
+        result = post("/balancer/group", group="Imported")
+        sid = result["status"]["balancer"]["search"]["id"]
+        self.assertTrue(post("/balancer/group", group="Imported")["duplicate"])
+        self.assertTrue(post("/balancer/cancel", id=sid)["ok"])
+        self.assertFalse(post("/balancer/cancel", id=sid)["ok"])
+        self.sup.start = Mock(return_value={"ok": True})
+        self.assertTrue(post("/toggle", source="tray")["ok"])
+        self.sup.start.assert_called_once_with(None, source="tray")
+        self.assertTrue(post("/connect", node_id="a", source="ui.server")["ok"])
+        self.sup.start.assert_called_with("a", source="ui.server")
+        self.assertTrue(post("/connect", node_id="b", source="untrusted")["ok"])
+        self.sup.start.assert_called_with("b", source="api")
+
+    def test_http_repeat_while_watchdog_is_in_final(self):
+        client, api = self.isolated_client()
+        final, resume, done = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        def measure(ids, **options):
+            if options["perf_check"]:
+                final.set()
+                if not resume.wait(5):
+                    return None
+            return {"a": probe(81), "b": probe(65)}
+        self.sup._run_probe = Mock(side_effect=measure)
+        self.sup.start = Mock(side_effect=lambda node, **kwargs: done.set() or {"ok": True})
+        def click():
+            return client.post(api + "/balancer/mode", timeout=2, json={
+                "mode": "fastest", "enabled": True, "trigger": True}).json()
+        first = click()["status"]["balancer"]["search"]
+        self.assertTrue(final.wait(2))
+        try:
+            for _ in range(2):
+                response = click()
+                self.assertTrue(response["duplicate"])
+                search = response["status"]["balancer"]["search"]
+                self.assertEqual((search["id"], search["stage"]), (first["id"], "final"))
+        finally:
+            resume.set()
+        self.assertTrue(done.wait(2))
+        self.sup.start.assert_called_once_with("b", source="balancer.fastest")
+        self.assertEqual(self.sup._run_probe.call_count, 2)
+
+    def test_quick_connect_via_http(self):
+        done = threading.Event()
+        self.sup._run_probe = Mock(return_value={"a": probe(90), "b": probe(40)})
+        self.sup.start = Mock(side_effect=lambda node, **kwargs: done.set() or {"ok": True})
+        client, api = self.isolated_client()
+        url = api + "/balancer/mode"
         response = client.post(url, headers={"Authorization": "Bearer test"},
                                json={"mode": "fastest", "enabled": True, "trigger": True}, timeout=2)
         self.assertTrue(response.json()["ok"])
         self.assertTrue(done.wait(2))
-        self.sup.start.assert_called_once_with("b")
+        self.sup.start.assert_called_once_with("b", source="balancer.fastest")
         self.assertEqual(self.sup._run_probe.call_args_list, [
             call(list("abcd"), full_services=False, perf_check=False),
             call(["b", "a"], full_services=False, perf_check=True),
@@ -488,12 +680,12 @@ class BalancerTests(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.STDOUT)
         sup.stop()
         done = threading.Event()
-        sup.start = Mock(side_effect=lambda node: done.set() or {"ok": True})
+        sup.start = Mock(side_effect=lambda node, **kwargs: done.set() or {"ok": True})
         sup._run_probe = Mock(return_value={"a": probe(), "b": probe(services=[{"id":"gpt","ok":True}])})
         self.auto["require_services"] = ["gpt"]
         sup.set_balancer_mode("services", enabled=True, trigger=True)
         self.assertTrue(done.wait(2))
-        sup.start.assert_called_once_with("b")
+        sup.start.assert_called_once_with("b", source="balancer.services")
         self.assertIs(sup._watchdog_thread, thread)
         self.assertTrue(thread.is_alive())
 

@@ -35,6 +35,7 @@ class RelayTests(unittest.TestCase):
         self.db.get_split_tun.return_value = store.default_split_tun()
         self.sup = supervisor.Supervisor(self.db)
         self.sup._ensure_watchdog = Mock()
+        self.sup._wait_tun_released = Mock()
         self.phys = self.enterContext(patch.object(supervisor, "detect_physical_interface",
                                                    return_value={"ip": "192.0.2.1", "alias": "Ethernet"}))
         self.enterContext(patch.object(supervisor, "stop_process_cleanly"))
@@ -157,6 +158,17 @@ class RelayTests(unittest.TestCase):
         s._balance_once(s._generation, True, True)
         s.start.assert_not_called()
 
+    def test_group_search_keeps_relay_out_of_exit_candidates(self):
+        self.r["group"] = self.e["group"] = "One"
+        self.e["role"] = "exit"
+        s = self.sup
+        self.assertTrue(s.trigger_balancer(connect_if_idle=True, group="One")["ok"])
+        s._run_probe = Mock(return_value={"e": {"http204_ok": True, "http204_ms": 90}})
+        s.start = Mock(return_value={"ok": True})
+        s._balance_once(s._generation, True, True)
+        self.assertEqual([c.args[0] for c in s._run_probe.call_args_list], [["e"], ["e"]])
+        s.start.assert_called_once_with("e", source="ui.group")
+
     def test_no_auto_fallback_when_marked_exit_incompatible(self):
         self.other["role"] = "exit"
         self.other.pop("outbound_xr")
@@ -185,7 +197,7 @@ class RelayTests(unittest.TestCase):
             self.phys.return_value = {"alias": alias, "ip": "192.0.2.1"}
             s._last_net_check_mono = -100
             s._recovery_tick()
-            s.start.assert_called_once_with("e", tun_mode=True, force_cold=True)
+            s.start.assert_called_once_with("e", tun_mode=True, force_cold=True, source="recovery")
             s._last_phys_sig = (alias, "192.0.2.1", "")
             s.start.reset_mock()
 
