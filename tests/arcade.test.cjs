@@ -391,6 +391,9 @@ test("verified archive waits for game exit and still needs an explicit click", (
   assert.match(fields.guardianStatus.textContent,/Защита игры активна.*Path of Exile 2/);
   assert.match(fields.packageStatus.textContent,/2.13.9.*SHA-256.*отложена/);
   assert.equal(fields.downloadUpdateBtn.hidden,true);
+  assert.equal(fields.updateProgress.hidden,true);
+  assert.match(fields.watchUpdate.textContent,/отложено/);
+  assert.equal(fields.watchGame.hidden,false);
   context.STATE.guardian = {game:"",reason:"",ready_version:"2.13.9"};
   context.renderGuardian();
   assert.equal(fields.guardianStatus.hidden,true);
@@ -416,4 +419,78 @@ test("connection source is independent of the current fighter and disappears off
   context.renderHero();
   assert.equal(fields.connectionSource.textContent,"");
   assert.doesNotMatch(fields.statusLabel.textContent,/Билли/);
+});
+
+test("game protection allows cancelling both manual actions without touching the daemon", async () => {
+  const {context,calls} = setup(() => ({}));
+  context.STATE.status = {connected:true,node_id:"a"};
+  context.STATE.guardian = {game:"Path of Exile 2"};
+  const labels = [];
+  context.confirmAction = async (_,label) => { labels.push(label); return false; };
+  await context.changeConnection("b");
+  await context.toggleMainConnection();
+  assert.deepEqual(labels,["Сменить сервер","Отключить VPN"]);
+  assert.deepEqual(calls,[]);
+});
+
+test("a stale game prompt cannot toggle a disconnected tunnel back on", async () => {
+  const {context,calls} = setup(() => ({}));
+  context.STATE.status = {connected:true,node_id:"a",balancer:{game_hold:"PoE"}};
+  context.confirmAction = async () => { context.STATE.status.connected = false; return true; };
+  await context.toggleMainConnection();
+  assert.deepEqual(calls,[]);
+});
+
+test("group action confirms, respects a competing search and only sends the chosen group", async () => {
+  const {context,calls} = setup(() => ({ok:true}));
+  context.STATE.status = {connected:true,balancer:{}};
+  context.confirmAction = async () => false;
+  await context.requestGroupConnection("EU");
+  context.confirmAction = async () => { context.STATE.status.balancer.search = {}; return true; };
+  await context.requestGroupConnection("EU");
+  assert.deepEqual(calls,[]);
+  context.STATE.status.balancer.search = null;
+  context.confirmAction = async () => { context.STATE.status.node_id = "other"; return true; };
+  await context.requestGroupConnection("EU");
+  assert.deepEqual(calls,[]);
+  context.confirmAction = async () => true;
+  await context.requestGroupConnection("DE");
+  assert.deepEqual(calls,[["search_group","DE"]]);
+});
+
+test("server strip counts down locally and distinguishes game hold from disabled auto", () => {
+  const {context,calls} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  const balancer = {enabled:true,mode:"fastest",check_in_sec:37,compare_in_sec:272};
+  context.STATE.status = {connected:true,balancer};
+  context.updateClocks(1000);
+  context.updateClocks(3000);
+  assert.match(fields.watchTime.textContent,/00:35.*04:30/);
+  balancer.game_hold = "PoE";
+  context.updateClocks(4000);
+  assert.match(fields.watchTime.textContent,/на паузе/);
+  balancer.enabled = false;
+  context.updateClocks(5000);
+  assert.equal(fields.watchProfile.textContent,"Авто выкл");
+  assert.deepEqual(calls,[]);
+});
+
+test("settings subpages expose one pressed button and preserve input values", () => {
+  const {context} = setup(() => ({}));
+  const fields = {"tab-auto":{scrollTop:35}};
+  const buttons = ["balanceDeck","generalDeck","updateCard"].map(settings => {
+    fields[settings] = {value:123,classList:{toggle(_,hidden){fields[settings].hidden = hidden;}}};
+    return {dataset:{settings},setAttribute(_,v){this.pressed=v;}};
+  });
+  context.document.getElementById = id => fields[id] ??= {};
+  context.document.querySelectorAll = () => buttons;
+  context.bindSettingsNav();
+  buttons[2].onclick();
+  assert.deepEqual(buttons.map(b=>b.pressed),["false","false","true"]);
+  assert.equal(fields["tab-auto"].scrollTop,0);
+  assert.equal(fields.updateCard.hidden,false);
+  buttons[0].onclick();
+  assert.equal(fields.balanceDeck.value,123);
+  assert.equal(fields.updateCard.hidden,true);
 });

@@ -26,7 +26,7 @@
     <section class="keys">
       <button id="connectBtn" disabled><i></i><span id="actionText">Запуск</span></button>
       <button id="probeAllBtn" title="Замерить задержку всех серверов по HTTP 204">Замерить пинг</button>
-      <button id="checkFiveBtn" title="Проверить пять сервисов на выбранном сервере">Чек сервисов</button>
+      <button id="checkFiveBtn" title="Проверить пять сервисов на выбранном сервере">Проверить сервисы</button>
       <div class="vents"></div>
       <div class="sound-wrap">
         <button id="sound" title="Включить или отключить голос · F3" aria-label="Озвучка бойцов" aria-pressed="true">
@@ -46,16 +46,27 @@
     <aside id="panel">
       <div class="panel-top" hidden>
         <div id="panelTitle"></div>
+        <div id="settingsNav" class="hidden" role="group" aria-label="Раздел настроек">
+          <button data-settings="balanceDeck" aria-pressed="true">Балансер</button>
+          <button data-settings="generalDeck" aria-pressed="false">Общие</button>
+          <button data-settings="updateCard" aria-pressed="false">Обновления</button>
+        </div>
         <button id="close" title="Закрыть (Esc)">×</button>
       </div>
       <section class="tab active" id="tab-nodes">
         <div class="toolbar">
-          <input type="search" id="searchInput" class="input search" aria-label="Поиск сервера" placeholder="Поиск сервера, группы или протокола      Ctrl+F"/>
+          <input type="search" id="searchInput" class="input search" aria-label="Поиск сервера" placeholder="Сервер, адрес, группа или протокол   ·   Ctrl+F"/>
           <button id="expandAllBtn">Свернуть группы</button>
           <button id="sortPingBtn" title="Сортировать по задержке">↕ По пингу</button>
         </div>
-        <div class="columns"><span>Сервер</span><span>Адрес</span><span>Ядро</span><span>Протокол</span><span>Пинг</span></div>
+        <div class="columns"><span>Сервер</span><span>Адрес</span><span>Ядро</span><span>Протокол</span><span class="speedCell">Мбит/с</span><span class="serviceCell">Сервисы</span><span>Пинг</span><span class="uptimeCell" title="Успешные проверки за 24 часа">За 24 ч</span></div>
         <div id="nodesList"></div>
+        <div id="watchBar">
+          <button id="watchProfile" title="Открыть настройки балансера"></button>
+          <span id="watchTime"></span>
+          <button id="watchGame" class="hidden"></button>
+          <button id="watchUpdate" class="hidden" title="Открыть обновления"></button>
+        </div>
       </section>
       <!-- TAB: IMPORT -->
       <section class="tab" id="tab-import">
@@ -310,7 +321,7 @@
             </div>
           </div>
         </div>
-        <div class="card">
+        <div class="card hidden" id="generalDeck">
           <h3>Общие настройки</h3>
           <label class="switch"><input type="checkbox" id="compactMode" /> Компактный классический вид (без аркадной темы и озвучки)</label>
           <label class="switch"><input type="checkbox" id="killSwitch" /> Kill Switch · весь трафик через VPN, без Split-TUN <span id="killState"></span></label>
@@ -330,10 +341,10 @@
             <button class="btn" id="importProfileBtn">Импорт профиля</button>
           </div>
         </div>
-        <div class="card" id="updateCard">
-          <h3>Микросервисы и ядра</h3>
-          <div class="kv"><span>версия:</span><code id="appVersion">—</code></div>
-          <div class="kv"><span>обновления:</span><code id="updateStatus">Не проверялось</code></div>
+        <div class="card hidden" id="updateCard">
+          <h3>Обновление Ga4iVPN</h3>
+          <div class="kv"><span>Установлена</span><code id="appVersion">—</code></div>
+          <div class="kv"><span>Обновление</span><code id="updateStatus">Не проверялось</code></div>
           <div id="packageStatus" class="hidden" role="status"></div>
           <div id="updateProgress" class="hidden">
             <div class="probe-progress-top"><span id="updateProgressText">Подготовка…</span><span id="updateProgressPct">0%</span></div>
@@ -344,6 +355,7 @@
             <button class="btn btn-gold hidden" id="downloadUpdateBtn">Обновить и перезапустить</button>
             <button class="btn hidden" id="copyUpdateUrlBtn">Скопировать ссылку</button>
           </div>
+          <h3 class="serviceHeading">Службы и ядра</h3>
           <div class="kv"><span>daemon API:</span><code id="daemonApiUrl">http://127.0.0.1:17777</code></div>
           <div class="kv"><span>probe API:</span><code id="probeApiUrl">http://127.0.0.1:17778</code></div>
           <div class="kv"><span>sing-box:</span><code id="pathSb"></code></div>
@@ -535,7 +547,7 @@ kbd{font:11px Consolas;background:#292c31;color:#f4cd87;padding:1px 4px}
 .toolbar .search{padding:4px 9px;font-size:13px}
 .columns,.happ-row{
  display:grid;align-items:center;gap:10px;
- grid-template-columns:minmax(0,1.35fr) minmax(0,1.12fr) .52fr .81fr minmax(123px,.8fr) 60px;
+ grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 75px minmax(82px,.6fr) 62px 66px 122px 52px 60px;
  padding:0 10px
 }
 .columns{background:#393d43;color:#c9ccd0;min-height:24px;font:12px "Segoe UI";border-top:1px solid #565a60;border-bottom:1px solid #111317}
@@ -553,10 +565,13 @@ kbd{font:11px Consolas;background:#292c31;color:#f4cd87;padding:1px 4px}
 .happ-row{height:clamp(27px,4.35vh,36px);font-size:13px;cursor:pointer;color:#babfc6}
 .happ-row:nth-child(even){background:#1a1d20}
 .happ-row:hover,.group-header:hover{background:#31353b}
-.happ-row.selected{background:#f2bd61;color:#262018}
+.happ-row.selected{background:#342c20;color:#ffe1a3;box-shadow:inset 4px 0 var(--blue)}
+.happ-row.selected:hover{background:#403423}
+.happ-row.selected .dot,.selected .row-name{color:var(--blue)}
+.happ-row.selected .row-ping{color:var(--white)}
 .row-title{min-width:0}
 .row-name{font-weight:600;color:#f0f0ec}
-.selected .row-name,.selected .row-ping,.selected small{color:inherit}
+.selected small{color:inherit}
 .dot{width:22px;flex:none;font-size:11px;text-align:center}
 .row-addr,.protocol,.engine,.row-ping{font:13px Consolas}
 small{font-size:12px;color:#90959d}
@@ -603,8 +618,6 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .btn-danger{color:#fff;background:#b83e32;box-shadow:inset 1px 1px #e2786a,inset -1px -2px #7a2119,0 2px #131619}
 .btn-danger:hover{background:#d44d3f}
 .onboard{align-items:flex-start;max-width:560px;margin:24px auto;padding:24px!important;border:1px solid var(--border);background:#1b1e23;border-radius:4px}
-.stab-pill{font:11px Consolas;color:var(--muted);margin-left:4px}
-.selected .stab-pill{color:inherit;opacity:.85}
 .probe-progress{width:55vw}
 .probe-progress-top{display:flex;justify-content:space-between}
 .probe-track{height:3px;overflow:hidden;background:#151719;margin-top:8px}
@@ -632,7 +645,6 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
  #connectBtn{min-width:123px}
  .keys .vents{margin:0}
  .keys{gap:4px}
- .columns,.happ-row{grid-template-columns:1.35fr 1.15fr .55fr .72fr 98px 58px;gap:6px;padding:0 6px}
  .meter{width:36px;mask:repeating-linear-gradient(90deg,black 0 3px,transparent 3px 4px)}
  .meter:before{width:calc(var(--bars)*4px)}
  .protocol small{display:none}
@@ -714,15 +726,43 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .conn-badge.block{background:#5c2626;color:#fca5a5}
 .conn-actions{display:flex;gap:4px;flex:none}
 .row-title{display:flex;align-items:center;gap:4px;min-width:0}
-.row-badges{display:inline-flex;gap:3px;flex:none;margin-left:auto}
-.node-badge{font:10px Consolas,monospace;padding:0 4px;border-radius:3px;background:#2f343d;color:#cbd5e1;line-height:15px;flex:none}
-.node-badge.ok{background:#1f4e3d;color:#86efac}
-.node-badge.bad{background:#5c2626;color:#fca5a5}
-.selected .node-badge{background:#0003;color:inherit}
 .bal-history{display:flex;flex-direction:column;gap:2px;max-height:130px;overflow:auto;font:11.5px Consolas,monospace;color:var(--muted)}
 .bal-hist-row{white-space:normal;overflow-wrap:anywhere;flex-shrink:0;line-height:1.45}
 
-#tab-auto .card{width:100%;max-width:1120px;flex-shrink:0;margin-inline:auto}
+#tab-auto .card{width:100%;max-width:1120px;flex-shrink:0;margin-inline:auto;padding-top:0;border-top:none}
+#tab-auto #generalDeck,#tab-auto #updateCard{max-width:810px}
+#settingsNav{display:flex;margin-right:auto;margin-left:20px;gap:6px}
+#settingsNav button{font:600 13px "Segoe UI";color:#c3c6cb;padding:5px 13px}
+#settingsNav button:hover,#watchBar button:hover,.group-fast:hover{color:var(--white);background:#383d43}
+#settingsNav button[aria-pressed=true]{color:var(--blue);background:var(--screen);box-shadow:inset 0 -2px var(--blue)}
+.serviceHeading{margin-top:12px;border-top:1px solid var(--border);padding-top:18px}
+#updateCard .kv{justify-content:flex-start}
+#updateCard .kv span{flex:0 0 130px}
+#updateCard .kv code{min-width:0;white-space:normal}
+.speedCell,.uptimeCell{text-align:right}
+.serviceCell{text-align:center}
+.happ-row .speedCell,.happ-row .serviceCell,.happ-row .uptimeCell{font:13px Consolas}
+.serviceCell.good{color:var(--green)}
+.serviceCell.partial{color:var(--blue)}
+.group-fast{font:600 12px "Segoe UI";color:#edc58b;margin-left:auto;margin-right:8px;padding:3px 8px;flex:none}
+.toggle-group{min-width:0}
+.group-header .more{flex:none}
+#watchBar{display:flex;align-items:center;gap:10px;min-height:33px;padding:0 7px;background:#1c2024;border-top:1px solid #41454b;font:13px Consolas;flex:none}
+#watchBar button{font:600 12px "Segoe UI";padding:5px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#watchProfile{color:var(--blue);flex:none}
+#watchTime{min-width:0;overflow:hidden;text-overflow:ellipsis;color:#c8ccd1;white-space:nowrap;flex:1}
+#watchGame{color:var(--green);min-width:0}
+#watchUpdate{color:var(--blue);flex:none}
+#watchProfile.off{color:#bbc0c6}
+@media(max-width:940px){
+ .columns,.happ-row{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr) 60px minmax(70px,.55fr) 59px 100px 58px;gap:6px;padding:0 6px}
+ .speedCell,.uptimeCell{display:none}
+ #watchBar{font-size:12px;gap:4px}
+ #watchBar button{padding-inline:5px}
+}
+@media(min-width:1350px){
+ .columns,.happ-row{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) .4fr .6fr .34fr .34fr .6fr .34fr 60px;gap:22px;padding-inline:18px}
+}
 #balanceDeck{gap:8px}
 #balanceDeck h2{font:19px Russo,sans-serif}
 .balanceHead{gap:10px 14px}

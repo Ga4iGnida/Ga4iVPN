@@ -142,6 +142,16 @@ function updateClocks(now = Date.now()) {
   if (check) check.textContent = !active ? "—" : checking ? "идёт" : clockText(bal.check_in_sec, elapsed);
   if (compare) compare.textContent = !active ? "—" : bal.game_hold ? "пауза" :
     bal.mode !== "fastest" ? "—" : checking ? "…" : clockText(bal.compare_in_sec, elapsed);
+  if (!$("watchTime")) return;
+  const profile = $("watchProfile");
+  const enabled = bal?.enabled && bal.mode !== "manual";
+  const name = compactMode ? fighters[modeIndex(bal?.mode)].label : fighters[modeIndex(bal?.mode)].name;
+  profile.textContent = !STATE.daemonUp ? "Нет связи" : enabled ? name + " · авто" : "Авто выкл";
+  profile.classList.toggle("off", !enabled || !STATE.daemonUp);
+  $("watchTime").textContent = !STATE.daemonUp ? "" : bal?.search ? searchProgress(bal.search) :
+    !enabled ? "Настроить автовыбор" : !active ? "Ожидает подключения" :
+    checking ? "Проверка соединения…" : "Проверка " + check.textContent +
+    (bal.game_hold ? "  ·  Смена на паузе" : bal.mode === "fastest" ? "  ·  Поиск " + compare.textContent : "");
 }
 
 function showAutomation(auto) {
@@ -525,6 +535,13 @@ let pending = "";
 async function changeConnection(id) {
   if (pending || !STATE.daemonUp) return;
   const wasConnected = STATE.status?.connected;
+  if (wasConnected && (STATE.guardian?.game || STATE.status.balancer?.game_hold)) {
+    const node = STATE.status.node_id, revision = connectionRevision;
+    const action = id ? "Сменить сервер" : "Отключить VPN";
+    if (!await confirmAction("Игра запущена. Соединение с игровым сервером может прерваться. " + action + "?", action)) return;
+    if (pending || !STATE.daemonUp || revision !== connectionRevision ||
+        !STATE.status?.connected || node !== STATE.status.node_id) return;
+  }
   connectionRevision++;
   pending = !id && STATE.status?.connected ? "Отключение…" : "Подключение…";
   renderHero();
@@ -558,15 +575,38 @@ let connsFilter = "all";
 let connsSearch = "";
 let connsPaused = false;
 let lastConns = { available: false, reason: "", connections: [], count: 0, upload_total: 0, download_total: 0, memory: 0 };
-function switchPanel(tab) {
+let settingsPage = "balanceDeck";
+function bindSettingsNav() {
+  document.querySelectorAll("[data-settings]").forEach(b => {
+    b.onclick = () => selectSettings(b.dataset.settings);
+  });
+  $("watchProfile").onclick = $("watchGame").onclick = () => switchPanel("auto", "balanceDeck");
+  $("watchUpdate").onclick = () => switchPanel("auto", "updateCard");
+}
+
+function selectSettings(page) {
+  settingsPage = page;
+  document.querySelectorAll("[data-settings]").forEach(b => {
+    const chosen = b.dataset.settings === page;
+    b.setAttribute("aria-pressed", String(chosen));
+    $(b.dataset.settings).classList.toggle("hidden", !chosen);
+  });
+  $("tab-auto").scrollTop = 0;
+}
+
+function switchPanel(tab, page = settingsPage) {
   closeGroupMenu();
   openTab = tab || "nodes";
   const list = openTab === "nodes";
   document.querySelector(".panel-top").hidden = list;
-  $("panelTitle").textContent = {import:"Импорт серверов",split:"Split-TUN",auto:"Настройки и автовыбор",logs:"Журнал"}[openTab] || "";
+  $("panelTitle").textContent = {import:"Импорт серверов",split:"Split-TUN",auto:"Настройки",logs:"Журнал"}[openTab] || "";
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + openTab));
   document.querySelectorAll("[data-open]").forEach(b => b.setAttribute("aria-expanded", String(b.dataset.open === openTab)));
-  if (openTab === "auto") updateClocks();
+  $("settingsNav").classList.toggle("hidden", openTab !== "auto");
+  if (openTab === "auto") {
+    selectSettings(page);
+    updateClocks();
+  }
   if (openTab === "import") $("importText").focus();
   if (openTab === "logs") {
     if (logsView === "conns") void refreshConnections();
@@ -606,21 +646,31 @@ function renderGuardian() {
     indicator.textContent = game ? "Защита игры активна · " + game.split(" (")[0] : reason || "";
     indicator.title = game || reason || "";
   }
+  const gameBtn = $("watchGame"), readyBtn = $("watchUpdate");
+  if (gameBtn) {
+    gameBtn.classList.toggle("hidden", !game);
+    gameBtn.textContent = game ? "Защита · " + game.split(" (")[0] : "";
+    gameBtn.title = game || "";
+  }
+  if (readyBtn) {
+    readyBtn.classList.toggle("hidden", !guard?.ready_version || !!STATE.status?.dev_mode);
+    readyBtn.textContent = guard?.ready_version ?
+      guard.ready_version + (reason ? " · отложено" : " · готово") : "";
+  }
   const pkg = $("packageStatus");
   if (!pkg || STATE.status?.dev_mode) return;
   const ready = guard?.ready_version;
   pkg.classList.toggle("hidden", !ready);
   pkg.classList.toggle("held", !!reason);
   pkg.textContent = ready ? "ZIP " + ready + " · SHA-256 проверен · " +
-    (reason || "Готов к установке") : "";
+    (reason ? reason + ". Установку нужно запустить вручную." : "Готов к установке. При перезапуске VPN отключится.") : "";
   const btn = $("downloadUpdateBtn");
   if (!btn || btn.disabled || !guard) return;
   downloadOnly = !!reason && !ready;
   if (ready) {
     btn.classList.toggle("hidden", !!reason);
     btn.textContent = "Установить и перезапустить";
-    if ($("updateProgressText")) $("updateProgressText").textContent = reason
-      ? "Установка отложена" : "Готово к установке";
+    $("updateProgress")?.classList.toggle("hidden", true);
     if ($("updateStatus")) $("updateStatus").textContent = "Скачана версия " + ready;
   } else {
     btn.textContent = downloadOnly ? "Скачать без установки" : "Обновить и перезапустить";
@@ -648,11 +698,12 @@ function renderHero() {
   $("hero").classList.toggle("busy", !!pending || !!search);
   const btn = $("connectBtn");
   btn.disabled = !STATE.daemonUp || !!pending || committing;
-  const action = committing ? "Подключение…" : cancellable ? "Отменить поиск" : online ? "Отключить" : empty ? "Добавить сервер" : "Подключить";
+  const automatic = st.balancer?.enabled && activeMode() !== "manual";
+  const action = committing ? "Подключение…" : cancellable ? "Отменить поиск" : online ? "Отключить" : empty ? "Добавить сервер" : automatic ? "Автоподбор" : "Подключить";
   $("statusLabel").textContent = pending || progress || (!STATE.daemonUp ? "Нет связи с ядром" : dev ? (online ? "Прокси включён" : "Прокси выключен") : online ? "VPN подключён" : "VPN отключён");
   if (source && !pending && !progress) $("statusLabel").textContent += " · " + source;
   $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
-  btn.title = action;
+  btn.title = action === "Автоподбор" ? "Найти сервер и подключиться · " + fighters[modeIndex(activeMode())].label : action;
   if ($("quick")) $("quick").disabled = !!pending || !!search || !STATE.daemonUp || empty || !!_probeTimer;
   const tunReady = !!(st.is_admin ?? STATE.is_admin);
   $("mode").textContent = !empty && (dev || tunReady) ? (dev ? "PROXY" : "TUN") : "";
@@ -896,33 +947,34 @@ function renderNodes() {
       const meter = element("span", "meter");
       meter.style.setProperty("--bars", String(bars));
       const stab = p.stability || {};
-      const stab24Badge = typeof stab.success_rate_24h === "number" && (stab.samples_24h || 0) >= 2
-        ? [element("span", "stab-pill", `${Math.round(stab.success_rate_24h)}%`)]
-        : [];
-      const pingTip = [
+      const uptime = typeof stab.success_rate_24h === "number" && (stab.samples_24h || 0) >= 2
+        ? Math.round(stab.success_rate_24h) + "%" : "—";
+      const speed = typeof p.speed_mbps === "number" ? p.speed_mbps.toFixed(2) : "—";
+      const pingDetails = [
         "HTTP 204",
         ...(typeof stab.success_rate_24h === "number" ? [`пробы 24ч: ${stab.success_rate_24h}%` + (typeof stab.avg_ms_24h === "number" ? ` (${stab.avg_ms_24h} мс)` : "")] : []),
         ...(typeof stab.success_rate_7d === "number" ? [`пробы 7д: ${stab.success_rate_7d}%` + (typeof stab.avg_ms_7d === "number" ? ` (${stab.avg_ms_7d} мс)` : "")] : []),
-      ].join(" · ");
+      ];
       const roleTag = n.role === "relay" ? " [RELAY]" : (n.role === "exit" ? " [EXIT]" : "");
-      const rowBadges = [];
-      if (typeof p.perf_score === "number" && p.perf_score > 0) rowBadges.push(element("span", "node-badge", `s${p.perf_score}`, {title: `Perf Score: ${p.perf_score}`}));
-      if (typeof p.speed_mbps === "number") rowBadges.push(element("span", "node-badge", `${p.speed_mbps}M`, {title: `Скорость: ${p.speed_mbps} Mbps`}));
       const svcs = Array.isArray(p.services) ? p.services : [];
-      if (svcs.length) {
-        const okCnt = svcs.filter(s => s && s.ok).length;
-        rowBadges.push(element("span", `node-badge ${okCnt === svcs.length ? "ok" : "bad"}`, `${okCnt}/${svcs.length}`, {title: `Сервисы: ${okCnt} из ${svcs.length}`}));
-      }
+      const ok = svcs.filter(s => s?.ok).length;
+      const serviceLabel = svcs.length ? ok + "/" + svcs.length : "—";
+      const serviceStyle = !svcs.length ? "" : ok === svcs.length ? " good" : " partial";
+      if (p.perf_score > 0) pingDetails.push("Оценка " + p.perf_score);
+      if (speed !== "—") pingDetails.push(speed + " Мбит/с");
+      const pingTip = pingDetails.join(" · ");
       return box("happ-row" + (isSelected ? " selected" : ""), [
         box("row-title", [
           element("span", "dot " + dotCls, isSelected ? "▶" : ""),
           element("span", "row-name", n.name + roleTag),
-          ...(rowBadges.length ? [element("span", "row-badges", null, {}, rowBadges)] : []),
         ]),
         element("div", "row-addr", addr, {title:addr}),
         element("span", "engine", n.engine),
         element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
-        box("row-ping " + pingCls, [meter, element("span", "", pingText, {}, stab24Badge)], {title:pingTip}),
+        element("span", "speedCell", speed, {title:pingTip}),
+        element("span", "serviceCell" + serviceStyle, serviceLabel, {title:"Доступность сервисов"}),
+        box("row-ping " + pingCls, [meter, element("span", "", pingText)], {title:pingTip}),
+        element("span", "uptimeCell", uptime, {title:pingTip}),
         box("row-actions", [
           element("button", "", "↻", {"data-act":"probe","data-id":n.id,title:"Пинг и пять сервисов"}),
           element("button", "", "•••", {"data-act":"options","data-id":n.id,title:"Действия с сервером"})
@@ -932,7 +984,9 @@ function renderNodes() {
     const toggle = element("button", "toggle-group", (isCollapsed ? "▸ " : "▾ ") + gname,
       {"aria-expanded":!isCollapsed}, [element("span", "cnt", "(" + items.length + ")" + sortHint)]);
     sections.push(box("happ-group" + (isCollapsed ? " collapsed" : ""), [
-      box("group-header", [toggle, element("button", "more", "•••", {title:"Меню группы"})]),
+      box("group-header", [toggle,
+        element("button", "group-fast", "Подключить лучший", {title:"Сравнить всю группу и подключиться к самому быстрому серверу"}),
+        element("button", "more", "•••", {title:"Меню группы"})]),
       box("group-rows", rows)
     ], {"data-group":gname}));
   }
@@ -945,6 +999,9 @@ function renderNodes() {
 
   wrap.querySelectorAll(".group-header").forEach(hdr => {
     hdr.onclick = ev => {
+      if (ev.target.closest(".group-fast")) {
+        return requestGroupConnection(hdr.parentElement.dataset.group);
+      }
       if (ev.target.closest(".more")) {
         ev.stopPropagation();
         return openGroupMenu(ev.clientX,ev.clientY,hdr.parentElement.dataset.group);
@@ -966,7 +1023,7 @@ function renderNodes() {
   wrap.querySelectorAll(".happ-row").forEach(row => {
     row.tabIndex = 0;
     row.setAttribute("role", "button");
-    row.title = row.querySelector(".row-name").textContent + " · Подключиться";
+    row.title = row.querySelector(".row-name").textContent + " · Подключиться вручную";
     row.onkeydown = ev => { if (ev.target === row && ev.key === "Enter") row.click(); };
     row.oncontextmenu = ev => {
       ev.preventDefault();
@@ -1534,6 +1591,18 @@ function positionMenu(menu, x, y) {
   menu.style.top = `${Math.max(8, py)}px`;
 }
 
+async function requestGroupConnection(group) {
+  if (!STATE.daemonUp) return toast("Нет связи со службой VPN", true);
+  if (pending) return toast(pending);
+  if (STATE.status?.balancer?.search) return toast("Поиск уже идёт");
+  const revision = connectionRevision, node = STATE.status?.node_id;
+  if (STATE.status?.connected && !await confirmAction(
+    "Сравнить серверы группы «" + group + "» и подключиться к лучшему? При смене сервера связь может прерваться.",
+    "Сравнить и подключиться")) return;
+  if (revision !== connectionRevision || node !== STATE.status?.node_id || STATE.status?.balancer?.search) return;
+  await connectByProfile(group);
+}
+
 function openGroupMenu(x, y, groupName) {
   const menu = document.getElementById("groupCtxMenu");
   const groupNodes = STATE.nodes.filter(n => (n.group || "Imported") === groupName);
@@ -1578,7 +1647,7 @@ function openGroupMenu(x, y, groupName) {
           hideProbeBar();
         }
       } else if (act === "fastest") {
-        await connectByProfile(groupName);
+        await requestGroupConnection(groupName);
       } else if (act === "sort") {
         const next = curSort === "none" ? "asc" : (curSort === "asc" ? "desc" : "none");
         if (next === "none") delete STATE.groupSort[groupName];
@@ -1627,6 +1696,7 @@ async function init() {
   };
   await initArcade();
   switchPanel("nodes");
+  bindSettingsNav();
   document.querySelectorAll("[data-open]").forEach(button => {
     button.onclick = () => switchPanel(button.dataset.open);
   });
@@ -2181,9 +2251,8 @@ async function init() {
 
   if ($("checkUpdateBtn")) $("checkUpdateBtn").onclick = () => checkUpdate(false);
   if ($("updateBadge")) $("updateBadge").onclick = async () => {
-    if (lastUpdateUrl) {
-      switchPanel("auto");
-      $("updateCard")?.scrollIntoView({behavior: "smooth", block: "center"});
+    if (lastUpdateUrl || STATE.guardian?.ready_version) {
+      switchPanel("auto", "updateCard");
       return;
     }
     await checkUpdate(false);
@@ -2306,7 +2375,7 @@ async function init() {
       polling = true;
       void pollStatus().finally(() => { polling = false; });
     }
-    if (openTab === "auto" && !host.is_window_hidden?.()) updateClocks();
+    if ((openTab === "auto" || openTab === "nodes") && !host.is_window_hidden?.()) updateClocks();
   }, 1000);
 }
 
