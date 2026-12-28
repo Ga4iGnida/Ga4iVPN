@@ -747,7 +747,7 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .tuneGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px}
 .tune{display:flex;align-items:center;justify-content:space-between;gap:5px;color:#d4d6da;font-size:13px}
 .tune input{width:75px;flex-shrink:0;text-align:right;font:14px Consolas,monospace;padding:4px 5px}
-#asGames{height:82px;resize:vertical;line-height:1.3}
+#asGames{height:82px;line-height:1.3}
 #balanceDeck .bal-history{max-height:175px;font-size:12px;gap:6px;color:#c4c6ca}
 #balanceDeck .bal-hist-row{padding-bottom:5px;border-bottom:1px solid var(--border)}
 #balanceDeck .bal-hist-row:first-child{color:var(--white)}

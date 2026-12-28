@@ -228,6 +228,68 @@ test("game preferences save names without triggering a network scan", async () =
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "save_settings");
   const auto = calls[0][1].auto_switch;
+  assert.equal("enabled" in auto, false);
+  assert.equal("mode" in auto, false);
   assert.equal(auto.game_mode,true);
   assert.deepEqual([...auto.game_processes],["Game.exe","PathOfExile.exe"]);
+});
+
+function automationUI(reply, enabled = false) {
+  const ui = setup(reply);
+  const fields = {reqSvcChips:{replaceChildren(){}, querySelectorAll:()=>[]}};
+  ui.context.document.getElementById = id => id === "hero" ? null : fields[id] ??= {classList:{toggle(){}}};
+  const auto = {mode:"fastest", enabled};
+  ui.context.STATE.settings.auto_switch = {...auto};
+  ui.context.STATE.status = {connected:true, balancer:auto};
+  ui.context.showAutomation(auto);
+  return {...ui,fields};
+}
+
+test("initial settings render keeps live game hold and clock state", () => {
+  const {context, fields} = automationUI(null, true);
+  Object.assign(context.STATE.status.balancer, {game_hold:"Game.exe",check_in_sec:10});
+  context.renderAuto();
+  assert.match(fields.autoNotice.textContent, /Игра/);
+  assert.equal(fields.compareClock.textContent, "пауза");
+  vm.runInContext("updateClocks(clockStart + 2000)", context);
+  assert.equal(fields.checkClock.textContent, "00:08");
+});
+
+test("quick connection immediately adopts daemon status", async () => {
+  const settings = {enabled:true,mode:"fastest"};
+  const status = {connected:true,balancer:{...settings,state:"checking"}};
+  const {context,fields} = automationUI(() => ({ok:true,settings,status}));
+  await context.connectByProfile();
+  assert.equal(context.STATE.status,status);
+  assert.equal(fields.asEnabled.checked,true);
+  assert.match(fields.autoNotice.textContent,/Проверка/);
+});
+
+test("toggle saves only enabled once and waits for confirmation in both directions", async () => {
+  for (const enabled of [true,false]) {
+    const auto = {enabled,mode:"fastest"};
+    const {context,fields,calls} = automationUI(() => ({
+      ok:true,settings:{auto_switch:auto},status:{connected:true,balancer:auto}
+    }), !enabled);
+    fields.asEnabled.checked = enabled;
+    const pending = context.changeAutomation(fields.asEnabled);
+    assert.equal(fields.asEnabled.disabled,true);
+    await Promise.all([pending,context.changeAutomation(fields.asEnabled)]);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)),[["save_settings",{auto_switch:{enabled}}]]);
+    assert.equal(fields.asEnabled.disabled,false);
+    assert.equal(fields.asEnabled.checked,enabled);
+    assert.equal(context.STATE.status.balancer.enabled,enabled);
+  }
+});
+
+test("toggle reverts on rejected, inconsistent or missing confirmation", async () => {
+  for (const reply of [()=>({ok:false}),()=>({ok:true,settings:{auto_switch:{enabled:true}},
+    status:{balancer:{enabled:false}}}),()=>{throw Error("offline")}]) {
+    const {context,fields,errors} = automationUI(reply);
+    fields.asEnabled.checked = true;
+    await context.changeAutomation(fields.asEnabled);
+    assert.equal(fields.asEnabled.checked,false);
+    assert.equal(fields.asEnabled.disabled,false);
+    assert.equal(errors.length,1);
+  }
 });

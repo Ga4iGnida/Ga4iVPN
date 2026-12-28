@@ -178,10 +178,12 @@ class Supervisor:
         except (TypeError, ValueError, OverflowError):
             interval = 45
         check = 0 if self._deep_check_due or self._balancer_force else self._last_balance_mono + interval - now
-        if auto.get("mode") == "fastest" and not self._game_hold:
-            comparison = self._last_compare_ts + self._compare_interval(auto) - now
-            schedule["compare_in_sec"] = max(0, comparison)
+        comparison = self._comparison_remaining(auto, now)
+        if comparison is not None:
+            # During a game the same deadline still triggers a light connection check.
             check = min(check, comparison)
+            if not self._game_hold:
+                schedule["compare_in_sec"] = max(0, comparison)
         schedule["check_in_sec"] = max(0, check)
         return schedule
 
@@ -1370,9 +1372,14 @@ class Supervisor:
         value = auto.get("compare_interval_sec")
         return value if isinstance(value, int) and 60 <= value <= 3600 else 300
 
+    def _comparison_remaining(self, auto: dict[str, Any], now: float) -> float | None:
+        if self.active_node_id and auto.get("mode") == "fastest":
+            return self._last_compare_ts + self._compare_interval(auto) - now
+        return None
+
     def _comparison_due(self, auto: dict[str, Any]) -> bool:
-        return bool(self.active_node_id and auto.get("mode") == "fastest"
-                    and time.monotonic() - self._last_compare_ts >= self._compare_interval(auto))
+        remaining = self._comparison_remaining(auto, time.monotonic())
+        return remaining is not None and remaining <= 0
 
     def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         with self.lock:

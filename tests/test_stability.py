@@ -68,6 +68,39 @@ class BalancerTests(unittest.TestCase):
         self.sup.active_node_id = "a"
         self.sup.active_engine = "sing-box"
 
+    @patch("core.supervisor.time.monotonic", return_value=1000)
+    def test_game_keeps_light_check_deadline_but_hides_comparison(self, clock):
+        self.online()
+        self.auto.update(interval_sec=45, compare_interval_sec=300)
+        self.sup._last_balance_mono = 990
+        self.sup._last_compare_ts = 710
+        schedule = self.sup._balancer_schedule
+        self.assertEqual(schedule(self.auto, True), dict(check_in_sec=10, compare_in_sec=10))
+        self.sup._game_hold = "PathOfExile.exe"
+        self.assertEqual(schedule(self.auto, True), dict(check_in_sec=10, compare_in_sec=None))
+        self.assertFalse(self.sup._comparison_due(self.auto))
+        clock.return_value += 10
+        self.assertTrue(self.sup._comparison_due(self.auto))
+        self.assertEqual(schedule(self.auto, True), dict(check_in_sec=0, compare_in_sec=None))
+
+    @patch("core.supervisor.time.monotonic", return_value=1000)
+    def test_balancer_deadlines_follow_mode_and_activity(self, clock):
+        self.online()
+        self.sup._last_balance_mono = 990
+        self.sup._last_compare_ts = 999
+        schedule = self.sup._balancer_schedule
+        hidden = dict(check_in_sec=None, compare_in_sec=None)
+        self.assertEqual(schedule(self.auto, True), dict(check_in_sec=35, compare_in_sec=299))
+        self.assertEqual(schedule(dict(self.auto, mode="rotate"), True), dict(check_in_sec=35, compare_in_sec=None))
+        self.assertEqual(schedule(self.auto, False), hidden)
+        self.assertEqual(schedule(dict(self.auto, enabled=False), True), hidden)
+        self.assertEqual(schedule(dict(self.auto, mode="manual"), True), hidden)
+        self.sup._deep_check_due = True
+        self.assertEqual(schedule(self.auto, True)["check_in_sec"], 0)
+        for state in ("checking", "switching"):
+            self.sup._balancer_state = state
+            self.assertEqual(schedule(self.auto, True), hidden)
+
     def tick(self):
         self.sup._balance_once(self.sup._generation, False, False)
 

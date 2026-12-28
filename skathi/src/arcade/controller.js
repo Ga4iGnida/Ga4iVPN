@@ -386,12 +386,13 @@ async function connectByProfile() {
   pending = "Подключение…";
   if ($("hero")) renderHero();
   try {
+    connectionRevision++;
     // Only the daemon sees the fresh probe results.
     const res = await host.set_balancer_mode(mode, true, true);
     if (!res?.ok) return toast(res?.error || "Ошибка балансера", true);
     if (STATE.settings) STATE.settings.auto_switch = res.settings;
-    const asEl = $("asEnabled");
-    if (asEl) asEl.checked = true;
+    if (res.status) STATE.status = res.status;
+    showAutomation(res.status?.balancer || res.settings);
     toast("Балансер «" + fighters[modeIdx].label + "» запущен в фоне");
     speak("probe");
   } catch {
@@ -1101,7 +1102,7 @@ function renderAuto() {
       updateProfile();
     }
   }
-  showAutomation(a);
+  showAutomation(STATE.status?.balancer || a);
   $("asGameMode").checked = !!a.game_mode;
   $("asGames").value = arrToLines(a.game_processes);
   $("asCompareInterval").value = a.compare_interval_sec || 300;
