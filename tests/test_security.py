@@ -6,9 +6,8 @@ from unittest.mock import patch
 
 from core import store
 
-# Importing the daemon normally can reap a running installation's core.
-with patch("core.rpc.get_or_create_token", return_value="test"), patch("core.store.Store"), \
-     patch("core.supervisor.Supervisor._cleanup_orphan_core"):
+# Avoid reading the user's data while importing the handler.
+with patch("core.rpc.get_or_create_token", return_value="test"), patch("core.store.Store"):
     import daemon
 
 

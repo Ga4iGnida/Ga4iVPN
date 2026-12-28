@@ -1256,23 +1256,28 @@ class DaemonHandler(BaseHTTPRequestHandler):
         send_json(self, 404, {"ok": False, "error": "not found"})
 
 
-def _auto_connect_on_boot() -> None:
+def _auto_connect_on_boot(generation: int) -> None:
     """Connect automatically after daemon startup when auto_connect is enabled."""
-    time.sleep(2.0)
-    if SUP._stop_watchdog.is_set() or SUP.is_running():
+    if SUP._stop_watchdog.wait(2.0) or not is_admin():
         return
-    nodes = STORE.get_nodes()
-    if not nodes or not is_admin():
-        return
-    st = STORE.get_settings()
-    if (st.get("auto_switch") or {}).get("enabled") and is_service_up(PROBE_URL, 1.0):
-        SUP._log("Auto-connect on startup: running background balancer.")
-        SUP.trigger_balancer(connect_if_idle=True, source="startup")
-    else:
-        SUP._log("Auto-connect on startup: connecting last selected server.")
-        res = SUP.start(source="startup")
-        if not res.get("ok"):
-            SUP._log(f"Auto-connect failed: {res.get('error', '')}")
+    probe_ready = is_service_up(PROBE_URL, 1.0)
+    with SUP.lock:
+        # A manual stop or search during startup takes priority, including while
+        # waiting for the probe service. Never queue another connection after it.
+        if (SUP._stop_watchdog.is_set() or SUP._generation != generation or
+                SUP.is_running() or SUP._scan or not STORE.get_nodes()):
+            return
+        st = STORE.get_settings()
+        if not st.get("auto_connect"):
+            return
+        if (st.get("auto_switch") or {}).get("enabled") and probe_ready:
+            SUP._log("Auto-connect on startup: running background balancer.")
+            SUP.trigger_balancer(connect_if_idle=True, source="startup")
+        else:
+            SUP._log("Auto-connect on startup: connecting last selected server.")
+            res = SUP.start(source="startup")
+            if not res.get("ok"):
+                SUP._log(f"Auto-connect failed: {res.get('error', '')}")
 
 
 def _install_shutdown_handlers(server: ExclusiveThreadingHTTPServer) -> Any:
@@ -1306,23 +1311,25 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not harden_data_dir(DATA_DIR):
         raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
-    st = STORE.get_settings()
-    if (st.get("auto_switch") or {}).get("enabled") or int(st.get("sub_refresh_hours") or 0) > 0:
-        SUP.start_background_balancer()
-    if st.get("auto_connect") and STORE.get_nodes():
-        threading.Thread(target=_auto_connect_on_boot, daemon=True).start()
-    server = ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler)
-    _ctrl_ref = _install_shutdown_handlers(server)
-    if sys.stdout:
-        print(f"[ga4ivpn-daemon] listening on http://{DAEMON_HOST}:{DAEMON_PORT}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        _shutdown_all(None)
-        server.server_close()
-        del _ctrl_ref
+    # A second launch must fail at bind before it can touch the first launch's
+    # core.pid, probe service, tunnel, or scheduled tasks.
+    with ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler) as server:
+        st = STORE.get_settings()
+        SUP._cleanup_orphan_core()
+        _ctrl_ref = _install_shutdown_handlers(server)
+        try:
+            if (st.get("auto_switch") or {}).get("enabled") or int(st.get("sub_refresh_hours") or 0) > 0:
+                SUP.start_background_balancer()
+            if st.get("auto_connect") and STORE.get_nodes():
+                threading.Thread(target=_auto_connect_on_boot, args=(SUP._generation,), daemon=True).start()
+            if sys.stdout:
+                print(f"[ga4ivpn-daemon] listening on http://{DAEMON_HOST}:{DAEMON_PORT}", flush=True)
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            _shutdown_all(None)
+            del _ctrl_ref
 
 
 if __name__ == "__main__":

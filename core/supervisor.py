@@ -92,7 +92,6 @@ class Supervisor:
         self._exit_status = "idle"
         self._chain_error = ""
         self.last_relay_probe: dict[str, Any] = {}
-        self._cleanup_orphan_core()
 
         # Background balancer / watchdog state
         self._generation = 0
@@ -133,6 +132,7 @@ class Supervisor:
             self.probe_stats = state["probe_stats"]
 
     def _cleanup_orphan_core(self) -> None:
+        """Only the process that owns the exclusive daemon socket may reap a core."""
         if not CORE_PID_FILE.exists():
             return
         try:

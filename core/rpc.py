@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import socket
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -44,34 +45,41 @@ class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
+def _read_token() -> str:
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+
+
 def get_or_create_token() -> str:
     with _TOKEN_LOCK:
         ensure_dirs()
-        if TOKEN_FILE.exists():
-            tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
-            if tok:
-                return tok
-        tok = secrets.token_hex(24)
-        # Exclusive atomic creation prevents two services racing on first startup.
-        try:
-            fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if existing := _read_token():
+            return existing
+        # The launcher, daemon and probe can all start at once. Serialize only
+        # first creation and recovery of a previously empty file across processes.
+        with TOKEN_FILE.with_suffix(".lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if existing := _read_token():
+                return existing
+            token = secrets.token_hex(24)
+            fd, tmp = tempfile.mkstemp(dir=TOKEN_FILE.parent, prefix=".token-", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(tok)
+                    fh.write(token)
                     fh.flush()
                     os.fsync(fh.fileno())
-            except Exception:
-                TOKEN_FILE.unlink(missing_ok=True)
-                raise
-            return tok
-        except FileExistsError:
-            existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
-            if existing:
-                return existing
-            tmp = TOKEN_FILE.with_name(f".{TOKEN_FILE.name}.{os.getpid()}.tmp")
-            tmp.write_text(tok, encoding="utf-8")
-            os.replace(tmp, TOKEN_FILE)
-            return tok
+                os.replace(tmp, TOKEN_FILE)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            return token
 
 
 def host_ok(host_header: str | None, port: int) -> bool:
@@ -149,6 +157,7 @@ def api_request(base_url: str, method: str, path: str, body: dict[str, Any] | No
             headers=headers,
             data=json.dumps(body).encode("utf-8") if body is not None else None,
             timeout=timeout,
+            allow_redirects=False,
         ) as resp:
             try:
                 data = resp.json()
@@ -163,7 +172,7 @@ def api_request(base_url: str, method: str, path: str, body: dict[str, Any] | No
 
 def is_service_up(base_url: str, timeout: float = 0.6) -> bool:
     try:
-        with get_session().get(f"{base_url}/health", timeout=timeout) as r:
+        with get_session().get(f"{base_url}/health", timeout=timeout, allow_redirects=False) as r:
             return r.status_code == 200
     except Exception:
         return False

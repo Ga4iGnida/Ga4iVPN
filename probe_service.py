@@ -137,19 +137,18 @@ def _watch_daemon(server: ExclusiveThreadingHTTPServer) -> None:
 def main() -> None:
     from core.store import verify_binaries
     verify_binaries()
-    cleanup_stale_probe_configs()
-    server = ExclusiveThreadingHTTPServer((PROBE_HOST, PROBE_PORT), ProbeHandler)
-    threading.Thread(target=_watch_daemon, args=(server,), daemon=True).start()
-    if sys.stdout:
-        print(f"[ga4ivpn-probe] listening on http://{PROBE_HOST}:{PROBE_PORT}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_active_probes()
+    with ExclusiveThreadingHTTPServer((PROBE_HOST, PROBE_PORT), ProbeHandler) as server:
         cleanup_stale_probe_configs()
-        server.server_close()
+        threading.Thread(target=_watch_daemon, args=(server,), daemon=True).start()
+        if sys.stdout:
+            print(f"[ga4ivpn-probe] listening on http://{PROBE_HOST}:{PROBE_PORT}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_active_probes()
+            cleanup_stale_probe_configs()
 
 
 if __name__ == "__main__":

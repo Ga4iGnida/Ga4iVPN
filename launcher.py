@@ -171,6 +171,9 @@ def request_services(*, wait_for_autostart_daemon: bool = False):
     # An existing elevated daemon already has the required TUN rights.
     if daemon_up:
         status = api_request(DAEMON_URL, "GET", "/api/status", timeout=4)
+        if status.get("error") == "unauthorized":
+            cleanup_probe()
+            raise RuntimeError("Уже работает другая копия Ga4iVPN. Откройте её через значок в трее.")
         if status.get("ok") and status.get("status", {}).get("is_admin"):
             finish_probe()
             logging.info("Reusing elevated daemon")
