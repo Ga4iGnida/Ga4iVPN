@@ -635,6 +635,11 @@ function sourceLabel(source) {
   })[source] || "";
 }
 
+function readyUpdate(guard) {
+  if (!guard?.ready_version || (latestVersion && latestVersion !== guard.ready_version)) return "";
+  return guard.ready_version;
+}
+
 function renderGuardian() {
   const guard = STATE.daemonUp && STATE.guardian;
   const game = guard?.game;
@@ -652,28 +657,28 @@ function renderGuardian() {
     gameBtn.textContent = game ? "Защита · " + game.split(" (")[0] : "";
     gameBtn.title = game || "";
   }
+  const ready = readyUpdate(guard);
   if (readyBtn) {
-    readyBtn.classList.toggle("hidden", !guard?.ready_version || !!STATE.status?.dev_mode);
-    readyBtn.textContent = guard?.ready_version ?
-      guard.ready_version + (reason ? " · отложено" : " · готово") : "";
+    readyBtn.classList.toggle("hidden", !ready || !!STATE.status?.dev_mode);
+    readyBtn.textContent = ready ? ready + (reason ? " · отложено" : " · готово") : "";
   }
   const pkg = $("packageStatus");
-  if (!pkg || STATE.status?.dev_mode) return;
-  const ready = guard?.ready_version;
-  pkg.classList.toggle("hidden", !ready);
-  pkg.classList.toggle("held", !!reason);
-  pkg.textContent = ready ? "ZIP " + ready + " · SHA-256 проверен · " +
-    (reason ? reason + ". Установку нужно запустить вручную." : "Готов к установке. При перезапуске VPN отключится.") : "";
+  if (STATE.status?.dev_mode) return;
+  if (pkg) {
+    pkg.classList.toggle("hidden", !ready && !(canDownload && reason));
+    pkg.classList.toggle("held", !!reason);
+    pkg.textContent = ready ? "ZIP " + ready + " · SHA-256 проверен · " +
+      (reason ? reason + ". Установку нужно запустить вручную." : "Готов к установке. При перезапуске VPN отключится.") : reason || "";
+  }
   const btn = $("downloadUpdateBtn");
-  if (!btn || btn.disabled || !guard) return;
-  downloadOnly = !!reason && !ready;
-  if (ready) {
-    btn.classList.toggle("hidden", !!reason);
-    btn.textContent = "Установить и перезапустить";
+  if (!btn || updating) return;
+  $("downloadOnlyBtn")?.classList.toggle("hidden", !canDownload || !!ready || !STATE.daemonUp);
+  $("updateHint")?.classList.toggle("hidden", !canDownload || !!ready || !STATE.daemonUp);
+  btn.classList.toggle("hidden", !STATE.daemonUp || !!reason || (!ready && !canDownload));
+  btn.textContent = ready ? "Установить и перезапустить" : "Обновить и перезапустить";
+  if (ready && !checkingUpdate) {
     $("updateProgress")?.classList.toggle("hidden", true);
     if ($("updateStatus")) $("updateStatus").textContent = "Скачана версия " + ready;
-  } else {
-    btn.textContent = downloadOnly ? "Скачать без установки" : "Обновить и перезапустить";
   }
 }
 
@@ -1287,16 +1292,21 @@ function renderAuto() {
   renderBalancerHistory(STATE.status?.balancer?.history);
 }
 
-let downloadOnly = false;
+let canDownload = false;
+let latestVersion = "";
+let checkingUpdate = false;
+let updating = false;
 let lastUpdateUrl = "";
 let updateChecked = false;
 async function checkUpdate(silent = false) {
-  if (STATE.status?.dev_mode) return;
+  if (STATE.status?.dev_mode || updating || checkingUpdate) return;
+  checkingUpdate = true;
   const btn = $("checkUpdateBtn");
   const badge = $("updateBadge");
   const statusEl = $("updateStatus");
   const copyBtn = $("copyUpdateUrlBtn");
   const curLabel = STATE.version ? "v" + STATE.version : "v—";
+  for (const id of ["downloadOnlyBtn", "downloadUpdateBtn"]) if ($(id)) $(id).disabled = true;
   if (btn) btn.disabled = true;
   if (badge) {
     badge.disabled = true;
@@ -1324,22 +1334,23 @@ async function checkUpdate(silent = false) {
       if ($("appVersion")) $("appVersion").textContent = res.current;
     }
     if (res.available) {
+      latestVersion = res.latest;
+      canDownload = !!(res.asset_url && res.sha256_url);
       lastUpdateUrl = res.url || "";
       if (badge) {
         badge.classList.add("available");
         badge.textContent = `↑ v${res.latest}`;
         badge.title = `Доступно обновление ${res.latest} · Нажмите, чтобы открыть обновление`;
       }
-      if (res.guardian) STATE.guardian = res.guardian;
-      downloadOnly = res.download_only ?? !!STATE.status?.balancer?.game_hold;
-      if ($("downloadUpdateBtn")) $("downloadUpdateBtn").textContent = downloadOnly
-        ? "Скачать без установки" : "Обновить и перезапустить";
-      if (statusEl) statusEl.textContent = `Доступна ${res.latest} · SHA-256 проверяется автоматически`;
+      STATE.guardian = res.guardian || {reason: res.download_only ? "Установка временно отложена" : ""};
+      if (statusEl) statusEl.textContent = "Доступна " + res.latest +
+        (canDownload ? " · SHA-256 проверяется автоматически" : " · архив ещё не опубликован");
       if (copyBtn) copyBtn.classList.toggle("hidden", !lastUpdateUrl);
-      if ($("downloadUpdateBtn")) $("downloadUpdateBtn").classList.toggle("hidden", !res.asset_url || !res.sha256_url);
       toast(`Доступно обновление Ga4iVPN ${res.latest}`);
     } else {
       lastUpdateUrl = "";
+      latestVersion = res.current;
+      canDownload = false;
       if (badge) {
         badge.classList.remove("available");
         badge.textContent = `v${res.current}`;
@@ -1361,8 +1372,85 @@ async function checkUpdate(silent = false) {
       toast("Не удалось проверить обновления", true);
     }
   } finally {
+    checkingUpdate = false;
+    for (const id of ["downloadOnlyBtn", "downloadUpdateBtn"]) if ($(id)) $(id).disabled = false;
     if (btn) btn.disabled = false;
     if (badge) badge.disabled = false;
+    renderGuardian();
+  }
+}
+
+async function runUpdate(deferInstall) {
+  if (updating || checkingUpdate || !STATE.daemonUp || STATE.status?.dev_mode) return;
+  const ready = readyUpdate(STATE.guardian);
+  const target = ready || latestVersion;
+  if (!target || (!ready && !canDownload)) return;
+  if (!deferInstall && STATE.guardian?.reason) return toast(STATE.guardian.reason);
+  const controls = ["checkUpdateBtn", "downloadOnlyBtn", "downloadUpdateBtn", "updateBadge"].map($).filter(Boolean);
+  const bar = $("updateProgress");
+  const status = $("updateStatus");
+  function show(label, pct) {
+    bar.classList.remove("hidden");
+    bar.setAttribute("aria-valuenow", String(pct));
+    $("updateProgressText").textContent = label;
+    $("updateProgressPct").textContent = pct + "%";
+    $("updateProgressBar").style.width = pct + "%";
+  }
+  updating = true;
+  for (const btn of controls) btn.disabled = true;
+  try {
+    status.textContent = "Версия " + target;
+    if (!ready) {
+      show("Подготовка…", 0);
+      const start = await host.download_update(target);
+      if (!start?.ok) throw new Error(start?.error || "Не удалось начать загрузку");
+      let missing = 0;
+      const mb = bytes => (bytes / 1048576).toFixed(1);
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const p = (await host.get_update_progress())?.progress;
+        if (!p?.state || p.state === "idle") {
+          if (++missing < 5) continue;
+          throw new Error("Нет данных о загрузке. Проверьте связь со службой.");
+        }
+        missing = 0;
+        if (p.state === "checking") {
+          show("Проверка релиза…", 0);
+        } else if (p.state === "downloading") {
+          const pct = p.total > 0 ? Math.min(99, Math.round(p.downloaded / p.total * 100)) : 0;
+          show("Скачивание " + mb(p.downloaded) + (p.total ? " / " + mb(p.total) : "") + " МБ", pct);
+        } else if (p.state === "verifying") {
+          show("Проверка SHA-256…", 100);
+        } else if (p.state === "ready") {
+          if (p.version !== target) throw new Error("Версия изменилась. Проверьте обновления ещё раз.");
+          STATE.guardian = {...STATE.guardian, ready_version: target};
+          break;
+        } else {
+          throw new Error(p.error || "Загрузка прервана. Проверьте обновления ещё раз.");
+        }
+      }
+    }
+    // The intent belongs to this click, even when the game closes during download.
+    if (deferInstall || STATE.guardian?.reason) {
+      return toast("Пакет " + target + " проверен. Для установки потребуется отдельное нажатие.");
+    }
+    show("Распаковка и проверка установщика…", 100);
+    const applied = await host.apply_update(target);
+    if (applied?.deferred) {
+      STATE.guardian = {...STATE.guardian, reason: applied.reason};
+      return toast(applied.reason);
+    }
+    if (!applied?.ok) throw new Error(applied?.error || "Ошибка установки");
+    toast("Устанавливаю обновление и перезапускаюсь…");
+    setTimeout(() => host.quit_for_update?.(), 250);
+  } catch (error) {
+    STATE.guardian = {...STATE.guardian, ready_version: ""};
+    status.textContent = error.message || "Ошибка обновления";
+    toast(status.textContent, true);
+  } finally {
+    bar.classList.add("hidden");
+    updating = false;
+    for (const btn of controls) btn.disabled = false;
     renderGuardian();
   }
 }
@@ -2077,95 +2165,8 @@ async function init() {
     });
   });
 
-  if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
-    const deferInstall = downloadOnly;
-    const barWrap = $("updateProgress");
-    const bar = $("updateProgressBar");
-    const txt = $("updateProgressText");
-    const pctEl = $("updateProgressPct");
-    const stEl = $("updateStatus");
-    const show = (label, pct) => {
-      barWrap?.classList.remove("hidden");
-      if (txt) txt.textContent = label;
-      if (pctEl) pctEl.textContent = `${pct}%`;
-      if (bar) bar.style.width = `${pct}%`;
-    };
-    const fmtMb = b => (b / 1048576).toFixed(1);
-    const cur = (await host.get_update_progress())?.progress || {};
-    let readyVersion = cur.version;
-    if (cur.state !== "ready") {
-      show("Подготовка…", 0);
-      const start = await host.download_update();
-      if (!start?.ok && !start?.progress) {
-        barWrap?.classList.add("hidden");
-        return toast(start?.error || "Ошибка загрузки обновления", true);
-      }
-      let missing = 0;
-      while (true) {
-        await new Promise(r => setTimeout(r, 300));
-        const resp = await host.get_update_progress();
-        const p = resp?.progress || {};
-        if (!p.state || p.state === "idle") {
-          if (++missing < 5) continue;
-          barWrap?.classList.add("hidden");
-          const msg = "Нет данных о загрузке. Проверьте связь со службой и повторите попытку.";
-          if (stEl) stEl.textContent = msg;
-          return toast(msg, true);
-        }
-        missing = 0;
-        if (p.state === "checking") {
-          show("Проверка релиза…", 0);
-        } else if (p.state === "downloading") {
-          const pct = p.total > 0 ? Math.min(99, Math.round((p.downloaded / p.total) * 100)) : 0;
-          const label = p.total > 0
-            ? `Скачивание: ${fmtMb(p.downloaded)} / ${fmtMb(p.total)} МБ`
-            : `Скачивание: ${fmtMb(p.downloaded)} МБ`;
-          show(label, pct);
-          if (stEl) stEl.textContent = label;
-        } else if (p.state === "verifying") {
-          show("Проверка SHA-256…", 100);
-          if (stEl) stEl.textContent = "Проверка SHA-256…";
-        } else if (p.state === "ready") {
-          readyVersion = p.version;
-          show("Готово к установке", 100);
-          if (stEl) {
-            stEl.textContent = `Проверено (SHA-256 OK) · ${p.version || ""}`;
-            stEl.title = p.path || "";
-          }
-          break;
-        } else if (p.state === "error") {
-          barWrap?.classList.add("hidden");
-          if (stEl) stEl.textContent = p.error || "Ошибка обновления";
-          return toast(p.error || "Ошибка загрузки обновления", true);
-        }
-      }
-    }
-    if (readyVersion && STATE.guardian) STATE.guardian.ready_version = readyVersion;
-    if (deferInstall) {
-      downloadOnly = false;
-      show("Пакет проверен · установка отложена", 100);
-      $("downloadUpdateBtn").textContent = "Установить и перезапустить";
-      if (stEl) stEl.textContent = "После выхода из игры нажмите «Установить и перезапустить».";
-      return toast("Обновление скачано. VPN продолжает работать.");
-    }
-    show("Распаковка и проверка установщика…", 100);
-    if (stEl) stEl.textContent = "Дождитесь открытия установщика";
-    const applied = await host.apply_update();
-    if (applied?.deferred) {
-      if (STATE.guardian) STATE.guardian.reason = applied.reason;
-      show("Пакет проверен · установка отложена", 100);
-      if (stEl) stEl.textContent = applied.reason;
-      $("downloadUpdateBtn").textContent = "Установить и перезапустить";
-      return toast(applied.reason);
-    }
-    if (!applied?.ok) {
-      barWrap?.classList.add("hidden");
-      if (stEl) stEl.textContent = applied?.error || "Ошибка установки";
-      return toast(applied?.error || "Не удалось установить обновление", true);
-    }
-    toast("Устанавливаю обновление и перезапускаюсь…");
-    setTimeout(() => host.quit_for_update?.(), 250);
-  }).finally(renderGuardian);
+  $("downloadOnlyBtn").onclick = () => runUpdate(true);
+  $("downloadUpdateBtn").onclick = () => runUpdate(false);
 
   const applyClientImport = (res) => {
     if (!res?.ok) return toast(res?.error || "Ошибка импорта", true);

@@ -36,9 +36,9 @@ export interface HostClient {
   is_window_hidden(): boolean;
   export_diagnostics(): Promise<ApiResult>;
   check_update(force?: boolean): Promise<ApiResult>;
-  download_update(): Promise<ApiResult>;
+  download_update(version?: string): Promise<ApiResult>;
   get_update_progress(): Promise<ApiResult>;
-  apply_update(): Promise<ApiResult>;
+  apply_update(version?: string): Promise<ApiResult>;
   detect_clients(): Promise<ApiResult>;
   import_client(payload: Record<string, unknown>): Promise<ApiResult>;
   quit_for_update(): void;

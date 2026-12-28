@@ -346,15 +346,17 @@
           <div class="kv"><span>Установлена</span><code id="appVersion">—</code></div>
           <div class="kv"><span>Обновление</span><code id="updateStatus">Не проверялось</code></div>
           <div id="packageStatus" class="hidden" role="status"></div>
-          <div id="updateProgress" class="hidden">
+          <div id="updateProgress" class="hidden" role="progressbar" aria-label="Загрузка обновления" aria-valuemin="0" aria-valuemax="100">
             <div class="probe-progress-top"><span id="updateProgressText">Подготовка…</span><span id="updateProgressPct">0%</span></div>
             <div class="probe-track"><div id="updateProgressBar" class="update-fill"></div></div>
           </div>
           <div class="row">
             <button class="btn" id="checkUpdateBtn">Проверить обновления</button>
+            <button class="btn hidden" id="downloadOnlyBtn" title="Скачать проверенный архив и оставить VPN включённым">Скачать без установки</button>
             <button class="btn btn-gold hidden" id="downloadUpdateBtn">Обновить и перезапустить</button>
             <button class="btn hidden" id="copyUpdateUrlBtn">Скопировать ссылку</button>
           </div>
+          <div id="updateHint" class="hidden">Скачивание не прерывает соединение. Установка перезапустит клиент и отключит VPN.</div>
           <h3 class="serviceHeading">Службы и ядра</h3>
           <div class="kv"><span>daemon API:</span><code id="daemonApiUrl">http://127.0.0.1:17777</code></div>
           <div class="kv"><span>probe API:</span><code id="probeApiUrl">http://127.0.0.1:17778</code></div>
@@ -739,6 +741,8 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #updateCard .kv{justify-content:flex-start}
 #updateCard .kv span{flex:0 0 130px}
 #updateCard .kv code{min-width:0;white-space:normal}
+#updateCard .row{flex-wrap:wrap}
+#updateHint{color:var(--muted);font:13px "Segoe UI"}
 .speedCell,.uptimeCell{text-align:right}
 .serviceCell{text-align:center}
 .happ-row .speedCell,.happ-row .serviceCell,.happ-row .uptimeCell{font:13px Consolas}

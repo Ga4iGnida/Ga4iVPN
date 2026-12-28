@@ -49,11 +49,14 @@ from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, 
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
+    begin_download,
     check_for_update,
     download_and_verify_update,
     get_current_version,
     get_update_progress,
     install_update_and_restart,
+    refresh_cached_update,
+    fail_download,
 )
 
 TOKEN = get_or_create_token()
@@ -621,9 +624,11 @@ def _update_state() -> dict[str, str]:
     return {**_guardian_status(), "ready_version": ready or ""}
 
 
-def _download_update() -> None:
-    result = download_and_verify_update(DATA_DIR / "downloads")
+def _download_update(version: str) -> None:
+    result = download_and_verify_update(DATA_DIR / "downloads", requested_version=version, reserved=True)
     if result.get("verified"):
+        if result.get("reused"):
+            SUP._log(f"Обновление {result['version']} · использован ранее скачанный ZIP · SHA-256 OK")
         reason = _update_hold_reason()
         if reason:
             SUP._log(f"Обновление {result['version']} · SHA-256 OK · {reason}")
@@ -696,6 +701,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/update":
             force = parse_qs(urlparse(self.path).query).get("force") == ["1"]
             info = check_for_update(force=force)
+            if not DEV_MODE and info.get("latest"):
+                refresh_cached_update(info, DATA_DIR / "downloads")
             if info.get("available"):
                 # Process state must not be cached with the GitHub release.
                 guardian = _update_state()
@@ -1205,13 +1212,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 )
 
         if path == "/api/update/download":
-            prog = get_update_progress()
-            if prog.get("state") in ("checking", "downloading", "verifying", "installing"):
-                return send_json(self, 409, {"ok": False, "error": "Обновление уже выполняется", "progress": prog})
-            threading.Thread(
-                target=_download_update,
-                daemon=True,
-            ).start()
+            if not begin_download():
+                return send_json(self, 409, {"ok": False, "error": "Обновление уже выполняется", "progress": get_update_progress()})
+            try:
+                threading.Thread(target=_download_update, args=(str(body.get("version") or ""),), daemon=True).start()
+            except RuntimeError as exc:
+                return send_json(self, 500, fail_download(str(exc)))
             return send_json(self, 200, {"ok": True, "started": True})
 
         if path == "/api/update/apply":
@@ -1222,6 +1228,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 Path(prog["path"]),
                 str(prog["sha256"]),
                 downloads_dir=DATA_DIR / "downloads",
+                requested_version=str(body.get("version") or ""),
                 hold_reason=_update_hold_reason,
             )
             if res.get("deferred"):

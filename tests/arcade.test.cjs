@@ -347,36 +347,86 @@ test("hero shows live stages and locks cancel once connection starts", () => {
   assert.match(fields.statusLabel.textContent,/Подключение · Test server/);
 });
 
-test("update offers download only before the first balancer tick", async () => {
-  const {context} = setup(() => ({ok:true,available:true,latest:"2.13.7",
-    asset_url:"archive",sha256_url:"checksum",download_only:true}));
-  const btn = {classList:{toggle(){}}};
-  context.document.getElementById = id => id === "downloadUpdateBtn" ? btn : null;
+function updateClient(guardian = {}) {
+  const {context, calls, errors} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {
+    style:{}, setAttribute(){},
+    classList:{
+      add(name){ if (name === "hidden") fields[id].hidden = true; },
+      remove(name){ if (name === "hidden") fields[id].hidden = false; },
+      toggle(name, flag){ if (name === "hidden") fields[id].hidden = flag; }
+    }
+  };
+  context.setTimeout = fn => fn();
+  context.api = {
+    check_update:async () => ({ok:true,available:true,latest:"2.13.9",guardian,
+      asset_url:"archive",sha256_url:"checksum",download_only:!!guardian.reason}),
+    download_update:async version => { calls.push(["download", version]); return {ok:true}; },
+    get_update_progress:async () => ({progress:{state:"ready",version:"2.13.9"}}),
+    apply_update:async version => { calls.push(["apply", version]); return {ok:true}; },
+    quit_for_update:()=>calls.push(["quit"])
+  };
+  vm.runInContext("host = api",context);
+  return {context, fields, calls, errors};
+}
+
+test("game before first balancer tick hides install and still permits download", async () => {
+  const {context,fields,calls} = updateClient({game:"PoE",reason:"Установка отложена"});
   await context.checkUpdate();
-  assert.equal(btn.textContent,"Скачать без установки");
+  assert.equal(fields.downloadOnlyBtn.hidden,false);
+  assert.equal(fields.downloadUpdateBtn.hidden,true);
+  await context.runUpdate(false);
+  assert.deepEqual(calls,[]);
 });
 
-test("download-only and daemon game hold never quit the client", async () => {
-  const {context} = setup(() => ({}));
-  const fields = {};
-  context.document.getElementById = id => fields[id] ??= {classList:{add(){},remove(){},toggle(){}},style:{}};
-  const calls = [];
-  context.api = {
-    get_update_progress:async () => ({progress:{state:"ready"}}),
-    apply_update:async () => { calls.push("apply"); return {ok:false,deferred:true,reason:"Game running"}; },
-    quit_for_update:()=>calls.push("quit")
-  };
-  const start = code.indexOf('if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick');
-  const end = code.indexOf('const applyClientImport',start);
-  vm.runInContext("host = api; downloadOnly = true;" + code.slice(start,end),context);
-  const btn = fields.downloadUpdateBtn;
-  await btn.onclick({currentTarget:btn});
+test("download-only remains safe when the game closes mid-download or is absent", async () => {
+  for (const reason of ["Game running",""]) {
+    const {context,fields,calls} = updateClient({reason});
+    await context.checkUpdate();
+    const task = context.runUpdate(true);
+    context.STATE.guardian.reason = "";
+    await Promise.all([task, context.runUpdate(false)]);
+    assert.deepEqual(calls,[["download","2.13.9"]]);
+    assert.equal(fields.downloadOnlyBtn.hidden,true);
+    assert.equal(fields.downloadUpdateBtn.textContent,"Установить и перезапустить");
+    assert.equal(fields.downloadUpdateBtn.disabled,false);
+    await context.runUpdate(false);
+    assert.deepEqual(calls,[["download","2.13.9"],["apply","2.13.9"],["quit"]]);
+  }
+});
+
+test("daemon hold during staging never quits the client", async () => {
+  const {context,fields,calls} = updateClient({ready_version:"2.13.9"});
+  context.api.apply_update = async () => ({ok:false,deferred:true,reason:"Game running"});
+  await context.checkUpdate();
+  await context.runUpdate(false);
   assert.deepEqual(calls,[]);
-  assert.equal(btn.textContent,"Установить и перезапустить");
-  await btn.onclick({currentTarget:btn});
-  assert.deepEqual(calls,["apply"]);
-  assert.equal(fields.updateStatus.textContent,"Game running");
-  assert.equal(btn.disabled,false);
+  assert.match(fields.packageStatus.textContent,/Game running/);
+  assert.equal(fields.downloadUpdateBtn.hidden,true);
+  assert.equal(fields.downloadUpdateBtn.disabled,false);
+});
+
+test("a stale ZIP cannot substitute another version at install time", async () => {
+  const {context,calls,errors,fields} = updateClient({ready_version:"2.13.8"});
+  context.api.get_update_progress = async () => ({progress:{state:"ready",version:"2.13.8"}});
+  await context.checkUpdate();
+  assert.equal(fields.watchUpdate.hidden,true);
+  await context.runUpdate(false);
+  assert.deepEqual(calls,[["download","2.13.9"]]);
+  assert.match(errors[0],/Версия изменилась/);
+  assert.equal(fields.updateProgress.hidden,true);
+});
+
+test("missing status releases both update actions without installing", async () => {
+  const {context,calls,fields,errors} = updateClient();
+  context.api.get_update_progress = async () => ({ok:false});
+  await context.checkUpdate();
+  await context.runUpdate(false);
+  assert.deepEqual(calls,[["download","2.13.9"]]);
+  assert.equal(fields.downloadOnlyBtn.disabled,false);
+  assert.equal(fields.downloadUpdateBtn.disabled,false);
+  assert.match(errors[0],/Нет данных/);
 });
 
 test("verified archive waits for game exit and still needs an explicit click", () => {

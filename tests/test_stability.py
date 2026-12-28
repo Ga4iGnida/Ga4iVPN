@@ -627,7 +627,7 @@ class BalancerTests(unittest.TestCase):
         self.auto.update(enabled=False, game_mode=False)
         logged = threading.Event()
         self.sup.on_event = lambda event: logged.set() if event["type"] == "log" else None
-        def download(*args):
+        def download(*args, **kwargs):
             updates._set_progress(state="ready", path="test.zip", version="99.0.0", sha256="fake")
             return {"verified": True, "version": "99.0.0"}
         with patch.dict(updates._progress, state="idle"), \
