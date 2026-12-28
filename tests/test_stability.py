@@ -599,6 +599,62 @@ class BalancerTests(unittest.TestCase):
         client.headers.update({"Authorization": "Bearer test"})
         return client, f"http://127.0.0.1:{server.server_port}/api"
 
+    def test_game_blocks_update_even_with_balancer_off(self):
+        from core import updates
+        self.auto.update(enabled=False, game_mode=False)
+        ready = dict(state="ready", path="test.zip", sha256="fake", version="99.0.0")
+        with patch.dict(updates._progress, ready), patch.object(updates, "_extract") as extract, \
+             patch("core.platform.running_game", return_value="PathOfExileSteam.exe") as game:
+            client, api = self.isolated_client()
+            res = client.post(api + "/update/apply", json={}, timeout=2).json()
+            self.assertTrue(res["deferred"])
+            self.assertFalse(res["ok"])
+            self.assertIn("PathOfExileSteam.exe", game.call_args.args[0])
+            self.assertEqual(updates.get_update_progress()["state"], "ready")
+            extract.assert_not_called()
+            self.assertFalse(self.sup._stop_watchdog.is_set())
+
+    def test_update_check_rechecks_custom_game_and_process_errors(self):
+        from core import updates
+        self.auto.update(enabled=False, game_mode=True, game_processes=["AnotherGame.exe"])
+        info = {"ok": True, "available": True}
+        with patch.object(updates, "check_for_update", return_value=info), \
+             patch("core.platform.running_game", side_effect=["AnotherGame.exe", None, OSError()]) as game, \
+             patch.dict(updates._progress, state="ready", path="test.zip", sha256="fake"), \
+             patch.object(updates, "_extract") as extract:
+            client, api = self.isolated_client()
+            self.assertTrue(client.get(api + "/update", timeout=2).json()["download_only"])
+            self.assertIn("AnotherGame.exe", game.call_args.args[0])
+            self.assertFalse(client.get(api + "/update", timeout=2).json()["download_only"])
+            self.assertNotIn("download_only", info)
+            result = client.post(api + "/update/apply", json={}, timeout=2).json()
+            self.assertTrue(result["deferred"])
+            self.assertEqual(updates.get_update_progress()["state"], "ready")
+            extract.assert_not_called()
+
+    def test_game_launch_during_staging_blocks_handoff_and_allows_retry(self):
+        from core import updates
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(updates._progress, state="ready", version="99.0.0"), \
+             patch.object(updates, "_extract") as extract, patch.object(updates.subprocess, "Popen") as spawn:
+            root = Path(tmp)
+            archive = root / "test.zip"
+            archive.touch()
+            def stage(*args, **kwargs):
+                path = root / ("stage" + str(spawn.call_count))
+                path.mkdir()
+                (path / "ready").touch()
+                return path
+            extract.return_value = root / "test"
+            with patch.object(updates.tempfile, "mkdtemp", side_effect=stage):
+                hold = Mock(side_effect=["", "Game.exe", "", ""])
+                def apply():
+                    return updates.install_update_and_restart(archive, "fake", downloads_dir=root, hold_reason=hold)
+                self.assertTrue(apply()["deferred"])
+                self.assertFalse((root / "stage0" / "go").exists())
+                spawn.return_value.terminate.assert_called_once()
+                self.assertTrue(apply()["restarting"])
+                self.assertTrue((root / "stage1" / "go").exists())
+
     def test_group_cancel_and_connection_source_via_http(self):
         self.sup._ensure_watchdog = Mock()
         client, api = self.isolated_client()

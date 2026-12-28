@@ -30,7 +30,7 @@ if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists(
 from core.migrate import detect_clients, extract_from_client, extract_from_text, merge_split_tun
 from core.netprobe import compute_perf_score
 from core.parsers import fetch_subscription, parse_text_or_config
-from core.platform import get_autostart, harden_data_dir, is_admin, open_in_explorer, set_autostart
+from core.platform import get_autostart, harden_data_dir, is_admin, open_in_explorer, running_game, set_autostart
 from core.rpc import (
     DAEMON_HOST,
     DAEMON_PORT,
@@ -45,7 +45,7 @@ from core.rpc import (
     sanitize_node,
     send_json,
 )
-from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store
+from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store, POE_PROCESSES
 from core.subscriptions import sync_nodes
 from core.supervisor import Supervisor
 from core.updates import (
@@ -598,6 +598,21 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _update_hold_reason() -> str:
+    # PoE is protected even before the first balance tick and with automation off.
+    auto = STORE.get_settings().get("auto_switch") or {}
+    names = list(POE_PROCESSES)
+    if auto.get("game_mode"):
+        names.extend(auto.get("game_processes") or [])
+    try:
+        game = running_game(names)
+    except OSError:
+        return "Не удалось проверить запущенные игры. Повторите установку позже."
+    if game:
+        return f"Игра запущена ({game}). После выхода нажмите «Установить и перезапустить»."
+    return ""
+
+
 class DaemonHandler(BaseHTTPRequestHandler):
     timeout = 30
 
@@ -662,7 +677,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200, SUP.get_connections())
         if path == "/api/update":
             force = parse_qs(urlparse(self.path).query).get("force") == ["1"]
-            return send_json(self, 200, check_for_update(force=force))
+            info = check_for_update(force=force)
+            if info.get("available"):
+                # Process state must not be cached with the GitHub release.
+                info = {**info, "download_only": bool(_update_hold_reason())}
+            return send_json(self, 200, info)
         if path == "/api/update/progress":
             return send_json(self, 200, {"ok": True, "progress": get_update_progress()})
         if path == "/api/import/clients":
@@ -1185,7 +1204,11 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 Path(prog["path"]),
                 str(prog["sha256"]),
                 downloads_dir=DATA_DIR / "downloads",
+                hold_reason=_update_hold_reason,
             )
+            if res.get("deferred"):
+                SUP._log("Обновление отложено · " + res["reason"])
+                return send_json(self, 200, res)
             if res.get("ok"):
                 _shutdown_all(self.server, delay=0.25)  # type: ignore[arg-type]
             return send_json(self, 200 if res.get("ok") else 400, res)

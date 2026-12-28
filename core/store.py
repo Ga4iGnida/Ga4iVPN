@@ -106,6 +106,13 @@ COUNTRY_PRESETS = [
 ]
 
 
+POE_PROCESSES = (
+    "PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExileSteam.exe",
+    "PathOfExile_x64Steam.exe", "PathOfExile2.exe", "PathOfExile2Steam.exe",
+    "PathOfExile2_x64.exe", "PathOfExile2_x64Steam.exe",
+)
+
+
 def default_settings() -> dict[str, Any]:
     return {
         **{key: str(DEPS_DIR / name) for key, name in CORE_FILES.items()},
@@ -127,10 +134,7 @@ def default_settings() -> dict[str, Any]:
             "compare_interval_sec": 300,
             "user_paused": False,
             "game_mode": False,
-            "game_processes": [
-                "PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExileSteam.exe",
-                "PathOfExile_x64Steam.exe", "PathOfExile2.exe", "PathOfExile2Steam.exe",
-            ],
+            "game_processes": list(POE_PROCESSES),
             "max_avg_ping_ms": 450,
             "fail_threshold": 2,
             "cooldown_sec": 150,

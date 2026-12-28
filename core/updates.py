@@ -19,7 +19,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.13.6"
+FALLBACK_VERSION = "2.13.7"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
@@ -301,13 +301,16 @@ def _extract(archive, stage, expected, version):
     return root
 
 
-def install_update_and_restart(zip_path: Path, expected_sha256: str, *, downloads_dir: Path) -> dict[str, Any]:
+def install_update_and_restart(zip_path: Path, expected_sha256: str, *, downloads_dir: Path,
+                               hold_reason: Callable[[], str] | None = None) -> dict[str, Any]:
     """The daemon only shuts down after the independent installer signals readiness."""
     stage = proc = None
     with _PROGRESS_LOCK:
         if _progress["state"] != "ready":
             return {"ok": False, "error": "Обновление не готово или уже запущено"}
         version = _progress["version"]
+        if hold_reason and (reason := hold_reason()):
+            return {"ok": False, "deferred": True, "reason": reason}
         _progress.update(state="installing", error="")
     try:
         if not re.fullmatch(r"\d+\.\d+\.\d+", version) or parse_version(version) <= parse_version(get_current_version()):
@@ -327,6 +330,13 @@ def install_update_and_restart(zip_path: Path, expected_sha256: str, *, download
             if proc.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("Установщик не подтвердил запуск. См. data/logs/update.log")
             time.sleep(.1)
+        # A game may have launched while the verified package was being staged.
+        if hold_reason and (reason := hold_reason()):
+            proc.terminate()
+            proc.wait(timeout=5)
+            shutil.rmtree(stage, ignore_errors=True)
+            _set_progress(state="ready", error="")
+            return {"ok": False, "deferred": True, "reason": reason}
         (stage / "go").touch()
         return {"ok": True, "restarting": True}
     except Exception as exc:

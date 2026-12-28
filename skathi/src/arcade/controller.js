@@ -1185,6 +1185,7 @@ function renderAuto() {
   renderBalancerHistory(STATE.status?.balancer?.history);
 }
 
+let downloadOnly = false;
 let lastUpdateUrl = "";
 let updateChecked = false;
 async function checkUpdate(silent = false) {
@@ -1227,6 +1228,9 @@ async function checkUpdate(silent = false) {
         badge.textContent = `↑ v${res.latest}`;
         badge.title = `Доступно обновление ${res.latest} · Нажмите, чтобы открыть обновление`;
       }
+      downloadOnly = res.download_only ?? !!STATE.status?.balancer?.game_hold;
+      if ($("downloadUpdateBtn")) $("downloadUpdateBtn").textContent = downloadOnly
+        ? "Скачать без установки" : "Обновить и перезапустить";
       if (statusEl) statusEl.textContent = `Доступна ${res.latest} · SHA-256 проверяется автоматически`;
       if (copyBtn) copyBtn.classList.toggle("hidden", !lastUpdateUrl);
       if ($("downloadUpdateBtn")) $("downloadUpdateBtn").classList.toggle("hidden", !res.asset_url || !res.sha256_url);
@@ -1956,6 +1960,7 @@ async function init() {
   });
 
   if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
+    const deferInstall = downloadOnly;
     const barWrap = $("updateProgress");
     const bar = $("updateProgressBar");
     const txt = $("updateProgressText");
@@ -2015,9 +2020,22 @@ async function init() {
         }
       }
     }
+    if (deferInstall) {
+      downloadOnly = false;
+      show("Пакет проверен · установка отложена", 100);
+      $("downloadUpdateBtn").textContent = "Установить и перезапустить";
+      if (stEl) stEl.textContent = "После выхода из игры нажмите «Установить и перезапустить».";
+      return toast("Обновление скачано. VPN продолжает работать.");
+    }
     show("Распаковка и проверка установщика…", 100);
     if (stEl) stEl.textContent = "Дождитесь открытия установщика";
     const applied = await host.apply_update();
+    if (applied?.deferred) {
+      show("Пакет проверен · установка отложена", 100);
+      if (stEl) stEl.textContent = applied.reason;
+      $("downloadUpdateBtn").textContent = "Установить и перезапустить";
+      return toast(applied.reason);
+    }
     if (!applied?.ok) {
       barWrap?.classList.add("hidden");
       if (stEl) stEl.textContent = applied?.error || "Ошибка установки";

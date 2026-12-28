@@ -346,3 +346,35 @@ test("hero shows live stages and locks cancel once connection starts", () => {
   assert.equal(fields.connectBtn.disabled,true);
   assert.match(fields.statusLabel.textContent,/Подключение · Test server/);
 });
+
+test("update offers download only before the first balancer tick", async () => {
+  const {context} = setup(() => ({ok:true,available:true,latest:"2.13.7",
+    asset_url:"archive",sha256_url:"checksum",download_only:true}));
+  const btn = {classList:{toggle(){}}};
+  context.document.getElementById = id => id === "downloadUpdateBtn" ? btn : null;
+  await context.checkUpdate();
+  assert.equal(btn.textContent,"Скачать без установки");
+});
+
+test("download-only and daemon game hold never quit the client", async () => {
+  const {context} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{add(){},remove(){}},style:{}};
+  const calls = [];
+  context.api = {
+    get_update_progress:async () => ({progress:{state:"ready"}}),
+    apply_update:async () => { calls.push("apply"); return {ok:false,deferred:true,reason:"Game running"}; },
+    quit_for_update:()=>calls.push("quit")
+  };
+  const start = code.indexOf('if ($("downloadUpdateBtn")) $("downloadUpdateBtn").onclick');
+  const end = code.indexOf('const applyClientImport',start);
+  vm.runInContext("host = api; downloadOnly = true;" + code.slice(start,end),context);
+  const btn = fields.downloadUpdateBtn;
+  await btn.onclick({currentTarget:btn});
+  assert.deepEqual(calls,[]);
+  assert.equal(btn.textContent,"Установить и перезапустить");
+  await btn.onclick({currentTarget:btn});
+  assert.deepEqual(calls,["apply"]);
+  assert.equal(fields.updateStatus.textContent,"Game running");
+  assert.equal(btn.disabled,false);
+});
