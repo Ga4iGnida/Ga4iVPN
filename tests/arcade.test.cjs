@@ -359,7 +359,7 @@ test("update offers download only before the first balancer tick", async () => {
 test("download-only and daemon game hold never quit the client", async () => {
   const {context} = setup(() => ({}));
   const fields = {};
-  context.document.getElementById = id => fields[id] ??= {classList:{add(){},remove(){}},style:{}};
+  context.document.getElementById = id => fields[id] ??= {classList:{add(){},remove(){},toggle(){}},style:{}};
   const calls = [];
   context.api = {
     get_update_progress:async () => ({progress:{state:"ready"}}),
@@ -377,4 +377,43 @@ test("download-only and daemon game hold never quit the client", async () => {
   assert.deepEqual(calls,["apply"]);
   assert.equal(fields.updateStatus.textContent,"Game running");
   assert.equal(btn.disabled,false);
+});
+
+test("verified archive waits for game exit and still needs an explicit click", () => {
+  const {context,calls} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {
+    classList:{toggle(name,hidden){if(name==="hidden") fields[id].hidden=hidden;}}};
+  context.STATE.status = {balancer:{enabled:false}};
+  context.STATE.guardian = {game:"Path of Exile 2 (PathOfExileSteam.exe)",ready_version:"2.13.9",
+    reason:"Установка отложена до выхода из игры · PathOfExileSteam.exe"};
+  context.renderGuardian();
+  assert.match(fields.guardianStatus.textContent,/Защита игры активна.*Path of Exile 2/);
+  assert.match(fields.packageStatus.textContent,/2.13.9.*SHA-256.*отложена/);
+  assert.equal(fields.downloadUpdateBtn.hidden,true);
+  context.STATE.guardian = {game:"",reason:"",ready_version:"2.13.9"};
+  context.renderGuardian();
+  assert.equal(fields.guardianStatus.hidden,true);
+  assert.match(fields.packageStatus.textContent,/Готов к установке/);
+  assert.equal(fields.downloadUpdateBtn.hidden,false);
+  assert.equal(fields.downloadUpdateBtn.textContent,"Установить и перезапустить");
+  assert.deepEqual(calls,[]);
+});
+
+test("connection source is independent of the current fighter and disappears offline", () => {
+  const {context} = setup(() => ({}));
+  const fields = {};
+  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
+  context.STATE.status = {connected:true,node_id:"a",connection_source:"ui.server",
+    balancer:{enabled:true,mode:"rotate"}};
+  vm.runInContext("renderServicesStrip=()=>{}; renderHero()",context);
+  assert.match(fields.statusLabel.textContent,/Вручную/);
+  context.STATE.status.connection_source = "balancer.fastest";
+  context.renderHero();
+  assert.match(fields.statusLabel.textContent,/Авто · Билли/);
+  assert.match(fields.connectionSource.textContent,/Билли/);
+  context.STATE.status.connected = false;
+  context.renderHero();
+  assert.equal(fields.connectionSource.textContent,"");
+  assert.doesNotMatch(fields.statusLabel.textContent,/Билли/);
 });

@@ -87,10 +87,20 @@ class RelayTests(unittest.TestCase):
 
     def test_same_chain_rollback_restores_config_and_exit(self):
         self.online()
-        self.sup._spawn_core.side_effect = [{"ok": False, "error": "failed"}, {"ok": True}]
+        self.sup.connection_source = "balancer.services"
+
+        def spawn(*args, **kwargs):
+            if self.sup._spawn_core.call_count == 1:
+                return {"ok": False, "error": "failed"}
+            self.sup.proc = Mock()
+            self.sup.proc.poll.return_value = None
+            return {"ok": True}
+
+        self.sup._spawn_core.side_effect = spawn
         self.assertTrue(self.sup.start("other", force_cold=True)["rolled_back"])
         self.assertEqual(self.sup.active_node_id, "e")
         self.assertEqual((self.root / "active_singbox.json").read_text(), "old")
+        self.assertEqual(self.sup.get_status()["connection_source"], "balancer.services")
 
     def test_rollback_restores_hot_selection_not_original_default(self):
         self.online()

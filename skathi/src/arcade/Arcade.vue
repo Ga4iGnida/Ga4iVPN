@@ -257,6 +257,7 @@
           <div class="balanceReadout">
             <div class="row">
               <strong id="autoProfile"></strong>
+              <span id="connectionSource"></span>
               <span>Проверка <b id="checkClock">—</b></span>
               <span>Сравнение <b id="compareClock">—</b></span>
             </div>
@@ -293,6 +294,7 @@
               </div>
             </div>
             <div class="balanceSide">
+              <div id="guardianStatus" class="hidden" role="status"></div>
               <div class="balanceOptions">
                 <label class="switch"><input type="checkbox" id="asGameMode" /> Игровой режим</label>
                 <div class="hint" id="gameStatus"></div>
@@ -332,6 +334,7 @@
           <h3>Микросервисы и ядра</h3>
           <div class="kv"><span>версия:</span><code id="appVersion">—</code></div>
           <div class="kv"><span>обновления:</span><code id="updateStatus">Не проверялось</code></div>
+          <div id="packageStatus" class="hidden" role="status"></div>
           <div id="updateProgress" class="hidden">
             <div class="probe-progress-top"><span id="updateProgressText">Подготовка…</span><span id="updateProgressPct">0%</span></div>
             <div class="probe-track"><div id="updateProgressBar" class="update-fill"></div></div>
@@ -737,6 +740,9 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .balanceReadout .row{gap:8px 26px}
 .balanceReadout b,#balancerMetrics{font:14px Consolas,monospace}
 .balanceReadout b{color:var(--white);margin-left:5px}
+#guardianStatus,#packageStatus{font:13px Consolas,monospace;color:#99dca1;overflow-wrap:anywhere}
+#guardianStatus.warning,#packageStatus.held{color:var(--blue)}
+#connectionSource{color:var(--white)}
 #autoProfile{color:var(--blue);font:15px Russo,sans-serif}
 #balancerMetrics{font-size:13px;line-height:1.45}
 .balanceColumns{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:20px}

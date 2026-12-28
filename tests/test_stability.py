@@ -538,6 +538,13 @@ class BalancerTests(unittest.TestCase):
         sup._run_probe = measure
         sup._balance_once(sup._generation, True, True)
         self.assertEqual(sup.active_node_id, "d")
+        self.assertEqual(sup.get_status()["connection_source"], "ui.server")
+        sup.sb_tag_map = {"b": "test"}
+        sup._clash_switch = Mock(return_value=True)
+        self.assertTrue(sup.start("b", tun_mode=False, source="balancer.rotate")["hot"])
+        self.assertEqual(sup.get_status()["connection_source"], "balancer.rotate")
+        sup.stop()
+        self.assertEqual(sup.get_status()["connection_source"], "")
         log = sup.log_file.read_text(encoding="utf-8")
         self.assertIn("Поиск отменён · Прямое подключение · ui.server", log)
         self.assertIn("source=ui.server", log)
@@ -599,6 +606,50 @@ class BalancerTests(unittest.TestCase):
         client.headers.update({"Authorization": "Bearer test"})
         return client, f"http://127.0.0.1:{server.server_port}/api"
 
+    @unittest.skipUnless(os.name == "nt", "Windows window ownership")
+    def test_poe2_label_requires_matching_window_pid(self):
+        from core.platform import _game_label
+        exe = "PathOfExileSteam.exe"
+        with patch("core.platform.ctypes.WinDLL") as dll:
+            user = dll.return_value
+            user.FindWindowW.side_effect = lambda cls, title: 100 if title == "Path of Exile 2" else 0
+            def owner(hwnd, out):
+                out._obj.value = 42
+                return 1
+            user.GetWindowThreadProcessId.side_effect = owner
+            self.assertEqual(_game_label(exe, 42), "Path of Exile 2 (PathOfExileSteam.exe)")
+            self.assertEqual(_game_label(exe, 15), exe)
+            user.FindWindowW.side_effect = OSError()
+            self.assertEqual(_game_label(exe, 42), exe)
+
+    def test_verified_download_logs_game_and_status_follows_exit(self):
+        from core import updates
+        self.auto.update(enabled=False, game_mode=False)
+        logged = threading.Event()
+        self.sup.on_event = lambda event: logged.set() if event["type"] == "log" else None
+        def download(*args):
+            updates._set_progress(state="ready", path="test.zip", version="99.0.0", sha256="fake")
+            return {"verified": True, "version": "99.0.0"}
+        with patch.dict(updates._progress, state="idle"), \
+             patch.object(updates, "download_and_verify_update", side_effect=download), \
+             patch("core.platform.running_game", return_value="PathOfExileSteam.exe") as game, \
+             patch("core.rpc.is_service_up", return_value=True), \
+             patch.object(updates, "install_update_and_restart") as install:
+            client, api = self.isolated_client()
+            self.assertTrue(client.post(api + "/update/download", json={}, timeout=2).json()["started"])
+            self.assertTrue(logged.wait(2))
+            def guardian():
+                return client.get(api + "/status", timeout=2).json()["guardian"]
+            state = guardian()
+            self.assertEqual(state["game"], "PathOfExileSteam.exe")
+            self.assertEqual(state["ready_version"], "99.0.0")
+            self.assertNotIn("path", state)
+            self.assertIn("отложена", state["reason"])
+            game.return_value = None
+            self.assertEqual(guardian(), {"game": "", "reason": "", "ready_version": "99.0.0"})
+            self.assertEqual(self.sup.log_file.read_text(encoding="utf-8").count("PathOfExileSteam.exe"), 1)
+            install.assert_not_called()
+
     def test_game_blocks_update_even_with_balancer_off(self):
         from core import updates
         self.auto.update(enabled=False, game_mode=False)
@@ -613,6 +664,7 @@ class BalancerTests(unittest.TestCase):
             self.assertEqual(updates.get_update_progress()["state"], "ready")
             extract.assert_not_called()
             self.assertFalse(self.sup._stop_watchdog.is_set())
+            self.assertIn("PathOfExileSteam.exe", self.sup.log_file.read_text(encoding="utf-8"))
 
     def test_update_check_rechecks_custom_game_and_process_errors(self):
         from core import updates

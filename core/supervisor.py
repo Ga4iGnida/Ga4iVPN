@@ -57,6 +57,7 @@ class Supervisor:
         self.on_event = on_event
         self.proc: subprocess.Popen | None = None
         self.active_engine: str | None = None
+        self.connection_source = ""
         self.active_node_id: str | None = None
         self.sb_tag_map: dict[str, str] = {}
         self.lock = threading.RLock()
@@ -228,6 +229,7 @@ class Supervisor:
             split_mode = self._active_split_mode if running else (rr.get("split_mode") or "full_tunnel")
             return {
                 "connected": running,
+                "connection_source": self.connection_source if running else "",
                 "dev_mode": DEV_MODE,
                 "geo_status": geo_rules.status(
                     (self._geo_sources if running else []) + self._geo_missing,
@@ -459,6 +461,7 @@ class Supervisor:
                 tag = self.sb_tag_map[node["id"]]
                 if self._clash_switch(tag, selector_tag):
                     self.active_node_id = node["id"]
+                    self.connection_source = source
                     self._chain_error = ""
                     if relay_id:
                         self._exit_status = "checking"
@@ -497,6 +500,7 @@ class Supervisor:
             # Snapshot current session BEFORE overwriting active_*.json so rollback restores the working config.
             prev_engine = self.active_engine
             prev_node_id = self.active_node_id
+            prev_source = self.connection_source
             prev_profile = self._active_profile
             prev_relay_id = self._active_relay_id
             prev_split_mode = self._active_split_mode
@@ -661,6 +665,7 @@ class Supervisor:
                         if rb["ok"]:
                             self.active_engine = prev_engine
                             self.active_node_id = prev_node_id
+                            self.connection_source = prev_source
                             self._active_profile = prev_profile
                             self._active_relay_id = prev_relay_id
                             self._active_split_mode = prev_split_mode
@@ -701,6 +706,7 @@ class Supervisor:
             self._geo_next = 0
             self.active_engine = engine
             self.active_node_id = node["id"]
+            self.connection_source = source
             self._active_profile = routing_profile
             self._active_relay_id = relay_id
             self._active_split_mode = split_mode
@@ -984,6 +990,7 @@ class Supervisor:
                 self._active_env = None
             self._connected_since_wall = 0
             self.active_engine = None
+            self.connection_source = ""
             self.sb_tag_map = {}
             if not silent:
                 self._active_profile = self.store.get_settings().get("routing_profile") or "ru_direct"

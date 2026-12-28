@@ -598,19 +598,35 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _update_hold_reason() -> str:
+def _guardian_status() -> dict[str, str]:
     # PoE is protected even before the first balance tick and with automation off.
     auto = STORE.get_settings().get("auto_switch") or {}
     names = list(POE_PROCESSES)
     if auto.get("game_mode"):
         names.extend(auto.get("game_processes") or [])
     try:
-        game = running_game(names)
+        game = running_game(names, display=True) or ""
     except OSError:
-        return "Не удалось проверить запущенные игры. Повторите установку позже."
-    if game:
-        return f"Игра запущена ({game}). После выхода нажмите «Установить и перезапустить»."
-    return ""
+        return {"game": "", "reason": "Не удалось проверить запущенные игры. Повторите установку позже."}
+    return {"game": game, "reason": f"Установка отложена до выхода из игры · {game}" if game else ""}
+
+
+def _update_hold_reason() -> str:
+    return _guardian_status()["reason"]
+
+
+def _update_state() -> dict[str, str]:
+    progress = get_update_progress()
+    ready = progress.get("version") if progress.get("state") == "ready" else ""
+    return {**_guardian_status(), "ready_version": ready or ""}
+
+
+def _download_update() -> None:
+    result = download_and_verify_update(DATA_DIR / "downloads")
+    if result.get("verified"):
+        reason = _update_hold_reason()
+        if reason:
+            SUP._log(f"Обновление {result['version']} · SHA-256 OK · {reason}")
 
 
 class DaemonHandler(BaseHTTPRequestHandler):
@@ -647,6 +663,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "version": get_current_version(),
                     "status": SUP.get_status(),
+                    "guardian": _update_state(),
                     "nodes": _sanitized_nodes(),
                     "subs": STORE.get_subs(),
                     "split_tun": STORE.get_split_tun(),
@@ -666,6 +683,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "status": SUP.poll_status(),
+                    "guardian": _update_state(),
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
                 },
             )
@@ -680,7 +698,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
             info = check_for_update(force=force)
             if info.get("available"):
                 # Process state must not be cached with the GitHub release.
-                info = {**info, "download_only": bool(_update_hold_reason())}
+                guardian = _update_state()
+                info = {**info, "download_only": bool(guardian["reason"]), "guardian": guardian}
             return send_json(self, 200, info)
         if path == "/api/update/progress":
             return send_json(self, 200, {"ok": True, "progress": get_update_progress()})
@@ -1190,8 +1209,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
             if prog.get("state") in ("checking", "downloading", "verifying", "installing"):
                 return send_json(self, 409, {"ok": False, "error": "Обновление уже выполняется", "progress": prog})
             threading.Thread(
-                target=download_and_verify_update,
-                args=(DATA_DIR / "downloads",),
+                target=_download_update,
                 daemon=True,
             ).start()
             return send_json(self, 200, {"ok": True, "started": True})
@@ -1207,7 +1225,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 hold_reason=_update_hold_reason,
             )
             if res.get("deferred"):
-                SUP._log("Обновление отложено · " + res["reason"])
+                SUP._log("Обновление · " + res["reason"])
                 return send_json(self, 200, res)
             if res.get("ok"):
                 _shutdown_all(self.server, delay=0.25)  # type: ignore[arg-type]

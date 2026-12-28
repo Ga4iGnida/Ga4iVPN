@@ -22,8 +22,29 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
 _JOB_HANDLE = None
 
 
-def running_game(names: list[str]) -> str | None:
-    """Read Windows process basenames only. No handles to individual games."""
+def _game_label(exe: str, pid: int) -> str:
+    # Both Steam editions may use PathOfExileSteam.exe. Only trust a known
+    # window title if its owner matches this process. Never log arbitrary titles.
+    if not exe.casefold().startswith("pathofexile"):
+        return exe
+    from ctypes import wintypes as wt
+    try:
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+        user.FindWindowW.restype = wt.HWND
+        user.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        for title in ("Path of Exile 2", "Path of Exile"):
+            hwnd = user.FindWindowW(None, title)
+            owner = wt.DWORD()
+            if hwnd and user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner)) and owner.value == pid:
+                return f"{title} ({exe})"
+    except OSError:
+        pass
+    return exe
+
+
+def running_game(names: list[str], *, display: bool = False) -> str | None:
+    """Match Windows process basenames without opening handles to individual games."""
     if os.name != "nt" or not names:
         return None
     from ctypes import wintypes as wt
@@ -52,7 +73,7 @@ def running_game(names: list[str]) -> str | None:
         read = first
         while read(snapshot, ctypes.byref(entry)):
             if entry.exe.casefold() in wanted:
-                return entry.exe
+                return _game_label(entry.exe, entry.pid) if display else entry.exe
             read = following
         error = ctypes.get_last_error()
         if error != 18:  # ERROR_NO_MORE_FILES

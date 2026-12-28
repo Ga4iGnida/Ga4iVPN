@@ -586,11 +586,55 @@ function setLogsView(view) {
   else void refreshLogs();
 }
 
+function sourceLabel(source) {
+  return ({
+    "ui.server":"Вручную", "ui.main":"Кнопка подключения", tray:"Из трея",
+    "balancer.fastest":"Авто · Билли", "balancer.services":"Авто · Ван",
+    "balancer.rotate":"Авто · Рикардо", "ui.group":"Билли · по группе",
+    startup:"Автозапуск", recovery:"Восстановление", reload:"Перезапуск", api:"API"
+  })[source] || "";
+}
+
+function renderGuardian() {
+  const guard = STATE.daemonUp && STATE.guardian;
+  const game = guard?.game;
+  const reason = guard?.reason;
+  const indicator = $("guardianStatus");
+  if (indicator) {
+    indicator.classList.toggle("hidden", !game && !reason);
+    indicator.classList.toggle("warning", !game && !!reason);
+    indicator.textContent = game ? "Защита игры активна · " + game.split(" (")[0] : reason || "";
+    indicator.title = game || reason || "";
+  }
+  const pkg = $("packageStatus");
+  if (!pkg || STATE.status?.dev_mode) return;
+  const ready = guard?.ready_version;
+  pkg.classList.toggle("hidden", !ready);
+  pkg.classList.toggle("held", !!reason);
+  pkg.textContent = ready ? "ZIP " + ready + " · SHA-256 проверен · " +
+    (reason || "Готов к установке") : "";
+  const btn = $("downloadUpdateBtn");
+  if (!btn || btn.disabled || !guard) return;
+  downloadOnly = !!reason && !ready;
+  if (ready) {
+    btn.classList.toggle("hidden", !!reason);
+    btn.textContent = "Установить и перезапустить";
+    if ($("updateProgressText")) $("updateProgressText").textContent = reason
+      ? "Установка отложена" : "Готово к установке";
+    if ($("updateStatus")) $("updateStatus").textContent = "Скачана версия " + ready;
+  } else {
+    btn.textContent = downloadOnly ? "Скачать без установки" : "Обновить и перезапустить";
+  }
+}
+
 function renderHero() {
   const st = STATE.status || {};
   const dev = !!st.dev_mode;
   const online = STATE.daemonUp && st.connected;
   const empty = !STATE.nodes.length && !st.connected;
+  const source = online ? sourceLabel(st.connection_source) : "";
+  if ($("connectionSource")) $("connectionSource").textContent = source ? "Подключение · " + source : "";
+  renderGuardian();
   if ($("killState")) $("killState").textContent = !STATE.daemonUp ? "· нет связи" :
     st.kill_switch_active ? (online ? "· защита активна" : "· интернет заблокирован") :
     st.kill_switch ? "· ожидает VPN" : "";
@@ -606,6 +650,7 @@ function renderHero() {
   btn.disabled = !STATE.daemonUp || !!pending || committing;
   const action = committing ? "Подключение…" : cancellable ? "Отменить поиск" : online ? "Отключить" : empty ? "Добавить сервер" : "Подключить";
   $("statusLabel").textContent = pending || progress || (!STATE.daemonUp ? "Нет связи с ядром" : dev ? (online ? "Прокси включён" : "Прокси выключен") : online ? "VPN подключён" : "VPN отключён");
+  if (source && !pending && !progress) $("statusLabel").textContent += " · " + source;
   $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
   btn.title = action;
   if ($("quick")) $("quick").disabled = !!pending || !!search || !STATE.daemonUp || empty || !!_probeTimer;
@@ -699,7 +744,7 @@ function renderHero() {
     balEl.title = [baseTip, ...histLines].filter(Boolean).join("\n");
   }
   if ($("gameStatus")) $("gameStatus").textContent = bal.game_hold
-    ? "Плановая смена отложена · " + bal.game_hold
+    ? (STATE.guardian?.game ? "Плановая смена на паузе · лёгкие проверки включены" : "Плановая смена отложена · " + bal.game_hold)
     : "Во время игры остаются лёгкие проверки и восстановление при потере связи.";
   renderBalancerHistory(bal.history);
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
@@ -1228,6 +1273,7 @@ async function checkUpdate(silent = false) {
         badge.textContent = `↑ v${res.latest}`;
         badge.title = `Доступно обновление ${res.latest} · Нажмите, чтобы открыть обновление`;
       }
+      if (res.guardian) STATE.guardian = res.guardian;
       downloadOnly = res.download_only ?? !!STATE.status?.balancer?.game_hold;
       if ($("downloadUpdateBtn")) $("downloadUpdateBtn").textContent = downloadOnly
         ? "Скачать без установки" : "Обновить и перезапустить";
@@ -1260,6 +1306,7 @@ async function checkUpdate(silent = false) {
   } finally {
     if (btn) btn.disabled = false;
     if (badge) badge.disabled = false;
+    renderGuardian();
   }
 }
 
@@ -1315,6 +1362,7 @@ async function pollStatus() {
     const newChecked = res.status?.active_probe?.checked_at;
     if (revision !== connectionRevision) return;
     STATE.status = res.status;
+    STATE.guardian = res.guardian;
     renderGeo();
     renderHero();
     if (changed) renderNodes();
@@ -1974,6 +2022,7 @@ async function init() {
     };
     const fmtMb = b => (b / 1048576).toFixed(1);
     const cur = (await host.get_update_progress())?.progress || {};
+    let readyVersion = cur.version;
     if (cur.state !== "ready") {
       show("Подготовка…", 0);
       const start = await host.download_update();
@@ -2007,6 +2056,7 @@ async function init() {
           show("Проверка SHA-256…", 100);
           if (stEl) stEl.textContent = "Проверка SHA-256…";
         } else if (p.state === "ready") {
+          readyVersion = p.version;
           show("Готово к установке", 100);
           if (stEl) {
             stEl.textContent = `Проверено (SHA-256 OK) · ${p.version || ""}`;
@@ -2020,6 +2070,7 @@ async function init() {
         }
       }
     }
+    if (readyVersion && STATE.guardian) STATE.guardian.ready_version = readyVersion;
     if (deferInstall) {
       downloadOnly = false;
       show("Пакет проверен · установка отложена", 100);
@@ -2031,6 +2082,7 @@ async function init() {
     if (stEl) stEl.textContent = "Дождитесь открытия установщика";
     const applied = await host.apply_update();
     if (applied?.deferred) {
+      if (STATE.guardian) STATE.guardian.reason = applied.reason;
       show("Пакет проверен · установка отложена", 100);
       if (stEl) stEl.textContent = applied.reason;
       $("downloadUpdateBtn").textContent = "Установить и перезапустить";
@@ -2043,7 +2095,7 @@ async function init() {
     }
     toast("Устанавливаю обновление и перезапускаюсь…");
     setTimeout(() => host.quit_for_update?.(), 250);
-  });
+  }).finally(renderGuardian);
 
   const applyClientImport = (res) => {
     if (!res?.ok) return toast(res?.error || "Ошибка импорта", true);
