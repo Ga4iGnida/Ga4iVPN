@@ -325,11 +325,12 @@ if __name__ == "__main__":
         else:
             if DEV_MODE:
                 ensure_dev_gui()
-            from core.store import verify_binaries
+            from core.store import Store, verify_binaries
             verify_binaries()
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             if not harden_data_dir(DATA_DIR):
                 raise RuntimeError(f"Не удалось ограничить права доступа (ACL) для {DATA_DIR}.")
+            Store().check_profile()
             get_or_create_token()
             minimized = "--minimized" in sys.argv[1:]
             if post_update and (find_gui() or health(DAEMON_PORT)):

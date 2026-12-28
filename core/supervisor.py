@@ -1415,8 +1415,19 @@ class Supervisor:
                 self.reload_active(source="recovery")
 
     def _watchdog_loop(self) -> None:
+        profile_error = False
         while not self._stop_watchdog.is_set():
-            settings = self.store.get_settings()
+            try:
+                settings = self.store.get_settings()
+            except (OSError, ValueError) as exc:
+                if not profile_error:
+                    self._log(f"Настройки временно недоступны, повтор через 5 с: {exc}")
+                    profile_error = True
+                self._stop_watchdog.wait(5)
+                continue
+            if profile_error:
+                self._log("Настройки снова доступны, фоновые проверки возобновлены")
+                profile_error = False
             auto = settings.get("auto_switch") or {}
             try:
                 interval = min(threading.TIMEOUT_MAX, max(15, int(auto.get("interval_sec", 45))))

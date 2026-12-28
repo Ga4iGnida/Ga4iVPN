@@ -289,8 +289,7 @@ def _scheduled_sub_refresh() -> None:
                 if not target:
                     continue
                 added = sync_nodes(nodes, target, parsed)
-                STORE.save_nodes(nodes)
-                STORE.save_subs(subs)
+                STORE.save_catalog(nodes, subs)
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(nodes)
                 diff = target.get("last_diff") or {}
@@ -835,11 +834,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         changed += 1
                 if not changed:
                     return send_json(self, 404, {"ok": False, "error": "Группа не найдена"})
-                STORE.save_nodes(nodes)
                 for s in subs:
                     if s.get("name") == old_name:
                         s["name"] = new_name
-                STORE.save_subs(subs)
+                STORE.save_catalog(nodes, subs)
                 return send_json(self, 200, {"ok": True, "changed": changed, "nodes": _sanitized_nodes(), "subs": subs})
 
         if path == "/api/group/delete":
@@ -853,9 +851,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 removed = len(removed_ids)
                 if not removed:
                     return send_json(self, 404, {"ok": False, "error": "Группа не найдена"})
-                STORE.save_nodes(kept)
                 subs = [s for s in STORE.get_subs() if s.get("name") != gname]
-                STORE.save_subs(subs)
+                STORE.save_catalog(kept, subs)
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(kept)
                 return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
@@ -891,8 +888,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         errors.append(str(exc))
                 if not succeeded:
                     return send_json(self, 400, {"ok": False, "error": f"Ошибка обновления: {'; '.join(errors) or 'подписка удалена'}"})
-                STORE.save_nodes(nodes)
-                STORE.save_subs(subs)
+                STORE.save_catalog(nodes, subs)
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(nodes)
                 return send_json(self, 200, {"ok": True, "added": added, "errors": errors, "nodes": _sanitized_nodes(), "subs": subs, "status": SUP.get_status()})
@@ -950,8 +946,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             subs.append(target)
                         nodes = STORE.get_nodes()
                         added = sync_nodes(nodes, target, parsed)
-                        STORE.save_nodes(nodes)
-                        STORE.save_subs(subs)
+                        STORE.save_catalog(nodes, subs)
                         SUP.sb_tag_map = {}
                         _reconcile_after_sub_sync(nodes)
                         return send_json(
@@ -1023,9 +1018,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         succeeded += 1
                     except Exception as exc:
                         errors.append(f"{target.get('name')}: {exc}")
-                STORE.save_subs(subs)
-                STORE.save_nodes(nodes)
                 if succeeded:
+                    STORE.save_catalog(nodes, subs)
                     SUP.sb_tag_map = {}
                     _reconcile_after_sub_sync(nodes)
                 all_failed = succeeded == 0 and bool(errors)
@@ -1187,8 +1181,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         existing_ids.add(n["id"])
                         nodes.append(dict(n, source_id="manual"))
                         nodes_added += 1
-                STORE.save_nodes(nodes)
-                STORE.save_subs(subs)
+                STORE.save_catalog(nodes, subs)
                 split_merged, rules_added = merge_split_tun(STORE.get_split_tun(), extracted["rules"])
                 if rules_added:
                     STORE.save_split_tun(split_merged)
@@ -1314,6 +1307,7 @@ def main() -> None:
     # A second launch must fail at bind before it can touch the first launch's
     # core.pid, probe service, tunnel, or scheduled tasks.
     with ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler) as server:
+        STORE.initialize_profile()
         st = STORE.get_settings()
         SUP._cleanup_orphan_core()
         _ctrl_ref = _install_shutdown_handlers(server)

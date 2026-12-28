@@ -44,6 +44,17 @@ class BalancerTests(unittest.TestCase):
     def pick(self, results, current=None, **options):
         return self.sup._pick_candidate(self.nodes, results, options, current)
 
+    def test_watchdog_survives_temporary_profile_read_failure(self):
+        sup = self.sup
+        sup.store.get_settings.side_effect = [PermissionError(), ValueError(), {"auto_switch": self.auto}]
+        sup._log = Mock()
+        with patch.object(sup._stop_watchdog, "wait") as retry, \
+             patch.object(sup._balancer_wake, "wait", side_effect=lambda _: sup._stop_watchdog.set()):
+            sup._watchdog_loop()
+        self.assertEqual(retry.call_args_list, [call(5), call(5)])
+        self.assertEqual(sup._log.call_count, 2)
+        self.assertIn("возобновлены", sup._log.call_args.args[0])
+
     def test_services_require_success_even_with_missing_data(self):
         for checks in ([], [{"id": "gpt", "ok": False}], [{"id": "gemini", "ok": True}]):
             self.assertIsNone(self.pick({"a": probe(services=checks)}, mode="services", require_services=["gpt"]))

@@ -158,7 +158,7 @@ def default_settings() -> dict[str, Any]:
             "split_mode": "full_tunnel",
             "chain_mtu": 1400,
         },
-        "services": DEFAULT_SERVICES,
+        "services": copy.deepcopy(DEFAULT_SERVICES),
         "srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set",
         "geoip_srs_base_url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set",
         **(DEV_SETTINGS if DEV_MODE else {}),
@@ -244,51 +244,88 @@ _STORE_LOCK = threading.RLock()
 _JSON_CACHE: dict[Path, tuple[int, int, int, Any]] = {}
 
 
+class ProfileError(ValueError):
+    """Do not replace an unreadable user profile with an empty default."""
+
+    def __init__(self, path: Path):
+        super().__init__(f"Проверьте файл {path}. Исходный файл оставлен на месте. "
+                         "Исправьте его или восстановите из резервной копии профиля.")
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"Недопустимое значение JSON: {value}")
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cached = _JSON_CACHE.get(path)
+    if cached is not None and cached[:3] == sig:
+        return copy.deepcopy(cached[3])
+    with path.open(encoding="utf-8-sig") as fh:
+        # Another service can atomically replace a file between stat and open.
+        st = os.fstat(fh.fileno())
+        parsed = json.load(fh, parse_constant=_invalid_constant)
+    if not isinstance(parsed, type(default)):
+        raise ProfileError(path)
+    _JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(parsed))
+    return parsed
+
+
 def load_json(path: Path, default: Any) -> Any:
     with _STORE_LOCK:
         ensure_dirs()
-        if not path.exists():
-            _JSON_CACHE.pop(path, None)
-            save_json(path, default)
-            return copy.deepcopy(default)
-        try:
-            st = path.stat()
-            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-            cached = _JSON_CACHE.get(path)
-            if cached is not None and cached[:3] == sig:
-                return copy.deepcopy(cached[3])
-            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
-            _JSON_CACHE[path] = (*sig, copy.deepcopy(parsed))
-            return parsed
-        except Exception as exc:
-            _JSON_CACHE.pop(path, None)
-            backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        for attempt in range(3):
             try:
+                return _read_json(path, default)
+            except FileNotFoundError:
+                _JSON_CACHE.pop(path, None)
+                try:
+                    save_json(path, default, create=True)
+                except FileExistsError:
+                    return _read_json(path, default)
+                return copy.deepcopy(default)
+            except PermissionError:
+                # A transient sharing violation is not corrupt JSON.
+                if attempt == 2:
+                    raise
+                time.sleep(.05)
+            except (ValueError, RecursionError) as exc:
+                _JSON_CACHE.pop(path, None)
+                if path not in (STATE_FILE, DATA_DIR / "arcade.json"):
+                    raise ProfileError(path) from exc
+                # Only regenerate transient history and cosmetic preferences.
+                backup = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
                 os.replace(path, backup)
-            except OSError:
-                backup = path
-            try:
-                log_path = LOGS_DIR / "ga4ivpn.log"
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Corrupt JSON {path.name} ({exc}); backed up to {backup.name}\n")
-            except OSError:
-                pass
-            return copy.deepcopy(default)
+                try:
+                    with (LOGS_DIR / "ga4ivpn.log").open("a", encoding="utf-8") as lf:
+                        lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Corrupt JSON {path.name}; saved as {backup.name}\n")
+                except OSError:
+                    pass
+                save_json(path, default)
+                return copy.deepcopy(default)
 
 
-def save_json(path: Path, data: Any) -> None:
+def save_json(path: Path, data: Any, *, create: bool = False) -> None:
     with _STORE_LOCK:
         ensure_dirs()
         fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
         tmp = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
+                json.dump(data, fh, ensure_ascii=False, indent=2, allow_nan=False)
                 fh.flush()
                 os.fsync(fh.fileno())
+                written = os.fstat(fh.fileno())
             for attempt in range(3):
                 try:
-                    os.replace(tmp, path)
+                    if create and os.name == "nt":
+                        os.rename(tmp, path)  # Windows refuses to replace a simultaneous first write.
+                    elif create:
+                        os.link(tmp, path)
+                        tmp.unlink()
+                    else:
+                        os.replace(tmp, path)
                     break
                 except PermissionError:
                     if attempt == 2:
@@ -296,7 +333,10 @@ def save_json(path: Path, data: Any) -> None:
                     time.sleep(0.05)
             try:
                 st = path.stat()
-                _JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(data))
+                if written.st_ino == st.st_ino:
+                    _JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(data))
+                else:
+                    _JSON_CACHE.pop(path, None)
             except OSError:
                 _JSON_CACHE.pop(path, None)
         except Exception:
@@ -322,7 +362,7 @@ def _clamp_int(value: Any, lo: int, hi: int, label: str) -> int:
         raise ValueError(f"Неверное число для {label}")
     try:
         n = int(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Неверное число для {label}") from exc
     if not (lo <= n <= hi):
         raise ValueError(f"{label}: допустимо {lo}..{hi}")
@@ -334,7 +374,7 @@ def _clamp_float(value: Any, lo: float, hi: float, label: str) -> float:
         raise ValueError(f"Неверное число для {label}")
     try:
         n = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Неверное число для {label}") from exc
     if not (lo <= n <= hi):
         raise ValueError(f"{label}: допустимо {lo}..{hi}")
@@ -511,20 +551,88 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
     return cur
 
 
+def _records(path: Path, key: str, records: Any) -> list[dict[str, Any]]:
+    if not isinstance(records, list):
+        raise ProfileError(path)
+    for row in records:
+        if not isinstance(row, dict) or not isinstance(row.get(key), str) or not row[key]:
+            raise ProfileError(path)
+    return records
+
+
 class Store:
     def __init__(self) -> None:
         ensure_dirs()
         self.lock = _STORE_LOCK
+        self._catalog_backup = DATA_DIR / ".catalog-rollback.json"
+
+    def check_profile(self) -> None:
+        """Check shapes before any connection. Leave invalid user data in place."""
+        self.get_settings()
+        self.get_split_tun()
+        if not self._catalog_backup.exists():
+            self.get_nodes()
+            self.get_subs()
+
+    def initialize_profile(self) -> None:
+        """Run once in the daemon, after acquiring its exclusive socket."""
+        with self.lock:
+            self._recover_catalog()
+            self.check_profile()
+            settings = load_json(SETTINGS_FILE, default_settings())
+            if not settings.get("clash_api_secret"):
+                # Legacy partial profiles must not change the secret on every read.
+                settings["clash_api_secret"] = secrets.token_hex(16)
+                save_json(SETTINGS_FILE, settings)
+
+    def _finish_catalog(self) -> None:
+        self._catalog_backup.unlink()
+        _JSON_CACHE.pop(self._catalog_backup, None)
+
+    def _recover_catalog(self) -> None:
+        if not self._catalog_backup.exists():
+            return
+        old = load_json(self._catalog_backup, {})
+        nodes = _records(self._catalog_backup, "id", old.get("nodes"))
+        subs = _records(self._catalog_backup, "url", old.get("subs"))
+        save_json(NODES_FILE, nodes)
+        save_json(SUBS_FILE, subs)
+        self._finish_catalog()
+
+    def save_catalog(self, nodes: list[dict[str, Any]], subs: list[dict[str, Any]]) -> None:
+        """Commit nodes and subscription ownership together, even across a crash."""
+        with self.lock:
+            if self._catalog_backup.exists():
+                raise RuntimeError("Незавершённое обновление подписок. Перезапустите клиент для восстановления.")
+            _records(NODES_FILE, "id", nodes)
+            _records(SUBS_FILE, "url", subs)
+            old_nodes, old_subs = self.get_nodes(), self.get_subs()
+            if nodes == old_nodes:
+                if subs != old_subs:
+                    self.save_subs(subs)
+                return
+            if subs == old_subs:
+                self.save_nodes(nodes)
+                return
+            save_json(self._catalog_backup, {"nodes": old_nodes, "subs": old_subs})
+            try:
+                save_json(NODES_FILE, nodes)
+                save_json(SUBS_FILE, subs)
+                self._finish_catalog()
+            except Exception:
+                self._recover_catalog()
+                raise
 
     def get_prefs(self) -> dict[str, Any]:
         prefs = load_json(
             DATA_DIR / "arcade.json",
             {"fighter": 0, "linked": True, "sound": True, "compact": False, "volume": 100, "intro_seen": False},
         )
-        if type(prefs.get("compact")) is not bool:
-            prefs["compact"] = False
-        if type(prefs.get("intro_seen")) is not bool:
-            prefs["intro_seen"] = False
+        if type(prefs.get("fighter")) is not int or prefs["fighter"] not in range(4):
+            prefs["fighter"] = 0
+        for key in ("linked", "sound", "compact", "intro_seen"):
+            if type(prefs.get(key)) is not bool:
+                prefs[key] = key in ("linked", "sound")
         vol = prefs.get("volume", 100)
         prefs["volume"] = vol if type(vol) is int and 0 <= vol <= 100 else 100
         return prefs
@@ -556,6 +664,23 @@ class Store:
     def get_settings(self) -> dict[str, Any]:
         base = default_settings()
         cur = load_json(SETTINGS_FILE, base)
+        if any(not isinstance(cur[key], dict) for key in ("auto_switch", "dpi", "ru_relay") if key in cur):
+            raise ProfileError(SETTINGS_FILE)
+        if any(type(cur[key]) is not bool for key in ("auto_connect", "auto_recovery", "kill_switch") if key in cur):
+            raise ProfileError(SETTINGS_FILE)
+        auto = cur.get("auto_switch", {})
+        for key in ("enabled", "perf_check", "allow_cross_engine", "user_paused", "game_mode"):
+            if key in auto and type(auto[key]) is not bool:
+                raise ProfileError(SETTINGS_FILE)
+        processes = auto.get("game_processes", list(POE_PROCESSES))
+        if (not isinstance(processes, list) or not all(isinstance(p, str) for p in processes)
+                or (auto.get("game_mode") and not processes)):
+            raise ProfileError(SETTINGS_FILE)
+        if "sub_refresh_hours" in cur:
+            try:
+                cur["sub_refresh_hours"] = _clamp_int(cur["sub_refresh_hours"], 0, 168, "sub_refresh_hours")
+            except ValueError as exc:
+                raise ProfileError(SETTINGS_FILE) from exc
         merged = {**base, **{k: v for k, v in cur.items() if k not in CORE_FILES}}
         if isinstance(cur.get("auto_switch"), dict):
             merged["auto_switch"] = {**base["auto_switch"], **cur["auto_switch"]}
@@ -573,28 +698,37 @@ class Store:
     def save_settings(self, data: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             cur = self.get_settings()
-            cur = _validate_settings_patch(cur, data)
-            save_json(SETTINGS_FILE, cur)
-            return cur
+            updated = _validate_settings_patch(dict(cur), data)
+            if updated != cur:
+                save_json(SETTINGS_FILE, updated)
+            return updated
 
     def get_nodes(self) -> list[dict[str, Any]]:
-        return load_json(NODES_FILE, [])
+        return _records(NODES_FILE, "id", load_json(NODES_FILE, []))
 
     def save_nodes(self, nodes: list[dict[str, Any]]) -> None:
-        save_json(NODES_FILE, nodes)
+        with self.lock:
+            if self._catalog_backup.exists():
+                raise ProfileError(self._catalog_backup)
+            save_json(NODES_FILE, _records(NODES_FILE, "id", nodes))
 
     def get_subs(self) -> list[dict[str, Any]]:
-        return load_json(SUBS_FILE, [])
+        return _records(SUBS_FILE, "url", load_json(SUBS_FILE, []))
 
     def save_subs(self, subs: list[dict[str, Any]]) -> None:
-        save_json(SUBS_FILE, subs)
+        with self.lock:
+            if self._catalog_backup.exists():
+                raise ProfileError(self._catalog_backup)
+            save_json(SUBS_FILE, _records(SUBS_FILE, "url", subs))
 
     def get_split_tun(self) -> dict[str, Any]:
-        base = default_split_tun()
-        cur = load_json(SPLIT_TUN_FILE, base)
-        return {**base, **cur}
+        try:
+            return self.normalize_split_tun(load_json(SPLIT_TUN_FILE, default_split_tun()))
+        except ValueError as exc:
+            raise ProfileError(SPLIT_TUN_FILE) from exc
 
-    def save_split_tun(self, data: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def normalize_split_tun(data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise ValueError("Split-TUN должен быть JSON-объектом")
         cur = {**default_split_tun(), **data}
@@ -675,6 +809,10 @@ class Store:
                     seen.add(s)
                     cleaned.append(s)
             cur[key] = cleaned
+        return cur
+
+    def save_split_tun(self, data: dict[str, Any]) -> dict[str, Any]:
+        cur = self.normalize_split_tun(data)
         save_json(SPLIT_TUN_FILE, cur)
         return cur
 
