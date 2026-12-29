@@ -77,6 +77,59 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(unrelated.read_bytes(), b"private")
         self.assertEqual(self.launch.call_count, 2)
 
+    def test_rollback_of_first_launch_isolates_new_profile_and_unfinished_journal(self):
+        self.keep.unlink()
+        created = ("settings.json", "arcade.json", ".catalog-rollback.json")
+
+        def launch(dst, data, expected=None):
+            if expected:
+                for name in created:
+                    (data / name).write_bytes(b"new")
+                (data / "notes.txt").write_bytes(b"keep")
+                raise RuntimeError("interrupted first run")
+            for name in created:
+                self.assertFalse((data / name).exists())
+                self.assertEqual((self.backup / "failed-profile" / name).read_bytes(), b"new")
+            self.assertEqual((data / "notes.txt").read_bytes(), b"keep")
+
+        self.launch.side_effect = launch
+        with self.assertLogs(level=logging.ERROR), self.assertRaisesRegex(RuntimeError, "восстановлена"):
+            self.install()
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_rollback_restores_preexisting_journal_used_by_failed_launch(self):
+        journal = self.data / ".catalog-rollback.json"
+        journal.write_bytes(b"previous")
+
+        def launch(dst, data, expected=None):
+            if expected:
+                journal.unlink()
+                raise RuntimeError("interrupted after recovery")
+            self.assertEqual(journal.read_bytes(), b"previous")
+
+        self.launch.side_effect = launch
+        with self.assertLogs(level=logging.ERROR), self.assertRaisesRegex(RuntimeError, "восстановлена"):
+            self.install()
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_partial_backup_index_does_not_prevent_auto_restart(self):
+        write = Path.write_text
+
+        def fail_index(path, content, **kwargs):
+            write(path, content[:1], **kwargs)
+            raise OSError("disk full")
+
+        (self.src.parent / "go").touch()
+        argv = ["updater", "--auto", "--target", str(self.dst), "--data", str(self.data)]
+        with patch("sys.argv", argv), patch.object(updater, "SOURCE", self.src), \
+                patch.object(updater, "idle", return_value=True), patch.object(updater.time, "sleep"), \
+                patch.object(logging, "basicConfig"), patch.object(Path, "write_text", fail_index), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            updater.main()
+        self.launch.assert_called_once_with(self.dst, self.data)
+        self.assertEqual(updater.version(self.dst), "2.9.2")
+        self.assertFalse(list((self.data / "backups").glob("*/changes.json")))
+
     def test_damaged_profile_backup_never_overwrites_the_only_remaining_copy(self):
         def launch(*args):
             self.keep.write_bytes(b"new")

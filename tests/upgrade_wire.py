@@ -70,8 +70,10 @@ def exercise(old, new, *, rollback=False):
             def fail_first_launch(dest, profile, expected=None):
                 if expected:
                     (profile / "settings.json").write_text("interrupted migration", encoding="utf-8")
+                    (profile / ".catalog-rollback.json").write_bytes(b"unfinished transaction")
                     raise RuntimeError("Simulated launch failure")
                 assert updater.version(dest) == before
+                assert not (profile / ".catalog-rollback.json").exists()
 
             with patch.object(updater, "launch", side_effect=fail_first_launch) as launches, \
                     patch.object(updater, "shortcuts"), patch.object(logging, "exception"):
@@ -83,6 +85,7 @@ def exercise(old, new, *, rollback=False):
                     raise AssertionError("Expected rollback")
                 assert launches.call_count == 2
             assert updater.verify_release(dst) == baseline
+            assert (data / "failed/failed-profile/.catalog-rollback.json").read_bytes() == b"unfinished transaction"
             for name in files.keys() - baseline.keys():
                 assert not (dst / name).exists(), name
             for name, content in fixtures.items():

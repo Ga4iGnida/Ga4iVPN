@@ -23,7 +23,8 @@ REQUIRED = {CONFIG, GUI, "skathi/dist/release/icu.skpk", "runtime/pythonw.exe",
             "runtime/python.exe", "launcher.py", "daemon.py", "core/updater.py",
             "core/updates.py", "core/store.py", "core/rpc.py", "core/supervisor.py",
             "probe_service.py", "deps/sing-box.exe", "deps/xray.exe", "start.bat"}
-PROFILE_FILES = ("settings.json", "nodes.json", "subscriptions.json", "split-tun.json", "arcade.json", "state.json")
+PROFILE_FILES = ("settings.json", "nodes.json", "subscriptions.json", "split-tun.json",
+                 "arcade.json", "state.json", ".catalog-rollback.json")
 SOURCE = Path(__file__).resolve().parents[1]
 
 
@@ -168,14 +169,23 @@ def launch(dst, data, expected=None):
 def restore_profile(data, backup, originals):
     """Keep edits from the failed first launch before restoring the pre-update profile."""
     failures = []
-    for name, expected in originals.items():
+    for name in PROFILE_FILES:
         try:
             target = checked(data, name)
+            if name not in originals:
+                # The failed launch may have created a profile or left an incomplete
+                # catalog transaction. Do not let the old app replay it on restart.
+                if target.is_file():
+                    saved = checked(backup, "failed-profile/" + name)
+                    saved.parent.mkdir(exist_ok=True)
+                    target.rename(saved)
+                continue
+            expected = originals[name]
             if target.is_file():
                 current = digest(target)
                 if current == expected:
                     continue
-                replace(target, backup / "failed-profile" / name, current)
+                replace(target, checked(backup, "failed-profile/" + name), current)
             replace(backup / "profile" / name, target, expected)
         except Exception:
             failures.append(name)
@@ -203,7 +213,11 @@ def install(src, dst, data, files, backup):
         if previous:
             replace(target, backup / "files" / name, previous)
         old[name] = previous
-    (backup / "changes.json").write_text(json.dumps(old, indent=2), encoding="utf-8")
+    # main() uses this marker to decide whether the original app can restart.
+    # A partial write (e.g. disk full) must not signal that installation started.
+    pending = backup / "changes.tmp"
+    pending.write_text(json.dumps(old, indent=2), encoding="utf-8")
+    pending.replace(backup / "changes.json")
     report(f"[3/5] Установка · изменено файлов: {len(old)}")
     applied = []
     tried_launch = False
