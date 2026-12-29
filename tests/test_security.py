@@ -1,10 +1,12 @@
+import json
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from core import store
+from core import diagnostics, store
 
 # Avoid reading the user's data while importing the handler.
 with patch("core.rpc.get_or_create_token", return_value="test"), patch("core.store.Store"):
@@ -12,6 +14,75 @@ with patch("core.rpc.get_or_create_token", return_value="test"), patch("core.sto
 
 
 class RedactionTests(unittest.TestCase):
+    def test_escaped_fields_headers_and_paths(self):
+        body = json.dumps({
+            "api_token": "plain-secret",
+            "password": 'part"more-secret',
+            "privateKey": "another-secret",
+            "file": r"C:\Users\Fake Name\Ga4iVPN\logs",
+        })
+        filtered = diagnostics.redact(body)
+        self.assertNotIn("secret", filtered)
+        self.assertNotIn("Fake Name", filtered)
+        self.assertIn("Ga4iVPN", json.loads(filtered)["file"])
+        message = "\n".join((
+            "Authorization: Bearer abc+long/token-body==",
+            "Proxy-Authorization: Basic dGhpcy1pcy1mYWtl",
+            "socks5://socks-name:socks-password@localhost:1080",
+            "api_token=token-value private_key=key-value shortId=the-id",
+            "GET /sub/sensitive-path?ref=hidden HTTP/1.1",
+            "192.0.2.3:443 -> [fe80::1%my-lan]:8080",
+            "user@example.test at edge.example.test:443 12:34:56",
+        ))
+        filtered = diagnostics.redact(message, hide_hosts=True)
+        for secret in ("token-body", "dGhp", "socks-name", "socks-password", "token-value",
+                       "key-value", "the-id", "sensitive-path", "hidden", "192.0.2.", "fe80", "my-lan",
+                       "user@", "example.test"):
+            self.assertNotIn(secret, filtered)
+        self.assertIn("12:34:56", filtered)
+
+    def test_log_tail_is_bounded_and_drops_incomplete_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/"test.log"
+            tail = "вторая\r\nтретья\r\n".encode()
+            path.write_bytes(b"Bearer " + b"a"*1_000_000 + b"\n" + tail)
+            for limit in (len(tail), len(tail) + 10):
+                self.assertEqual(diagnostics.log_tail(path, 3, limit), ["вторая", "третья"])
+            self.assertEqual(diagnostics.log_tail(path, 1), ["третья"])
+            self.assertEqual(diagnostics.log_tail(path, 0), [])
+            self.assertEqual(diagnostics.log_tail(path, 5, 3), [])
+            path.unlink()
+            self.assertEqual(diagnostics.log_tail(path, 1), [])
+
+    def test_real_diagnostic_zip_uses_only_known_fields_and_log_names(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            settings = store.default_settings()
+            settings["auto_switch"].update(game_processes=["private-game.exe"], extra="private-extra")
+            settings["clash_api_secret"] = "plain-internal-key"
+            settings["ru_relay"]["relay_node_id"] = "private-node-id"
+            settings["sing_box_path"] = r"C:\Users\Fake Name\Ga4iVPN\deps\sing-box.exe"
+            (root/"update.log").write_text("v2.13.9 · SHA-256 OK", encoding="utf-8")
+            (root/"api_token.txt").write_text("private-file")
+            (root/"core.log").write_text(
+                "\n".join([str(i) for i in range(500)]) +
+                "\nsecret-loose-value plain-internal-key edge.example.com:443\n", encoding="utf-8")
+            with patch.multiple(daemon, DATA_DIR=root, LOGS_DIR=root, TOKEN="secret-loose-value",
+                                is_admin=lambda: False, is_service_up=lambda *args: False), \
+                 patch.object(daemon.STORE, "get_settings", return_value=settings):
+                paths = [Path(daemon._export_diagnostics()["path"]) for _ in range(2)]
+            self.assertNotEqual(*paths)
+            for path in paths:
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(set(archive.namelist()), {"summary.json","logs/core.log","logs/update.log"})
+                    summary = json.loads(archive.read("summary.json"))
+                    self.assertEqual(summary["settings"]["auto_switch"]["games_count"], 1)
+                    self.assertEqual(len(archive.read("logs/core.log").splitlines()), 400)
+                    contents = b"".join(archive.read(name) for name in archive.namelist()).decode()
+                    self.assertIn("SHA-256 OK", contents)
+                    for secret in ["secret-loose-value","plain-internal-key","example.com","Fake Name","private-"]:
+                        self.assertNotIn(secret, contents)
+
     def test_redacts_secrets_and_all_ipv6_forms(self):
         samples = [
             "Authorization: Bearer tok_super_secret_987",

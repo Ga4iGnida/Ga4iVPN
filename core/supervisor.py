@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from . import wfp, geo_rules
 from .builders import effective_split_rules, relay_engine, build_singbox_config, build_xray_config, write_runtime_json
+from .diagnostics import log_tail
 from .netprobe import detect_physical_interface
 from .platform import (
     CREATE_NEW_PROCESS_GROUP,
@@ -174,12 +175,7 @@ class Supervisor:
                 pass
 
     def get_log_tail(self, lines: int = 80) -> list[str]:
-        if not self.log_file.exists():
-            return []
-        try:
-            return self.log_file.read_text(encoding="utf-8", errors="ignore").splitlines()[-lines:]
-        except Exception:
-            return []
+        return log_tail(self.log_file, lines)
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None

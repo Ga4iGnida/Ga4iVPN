@@ -2405,7 +2405,7 @@ async function init() {
     const res = await host.export_profile();
     if (!res.ok) return toast(res.error || "Ошибка экспорта профиля", true);
     try { await copyText(res.path); } catch {}
-    toast(`Профиль сохранён (без секретов): ${res.path}`, false, {
+    toast(`Профиль сохранён без ключей серверов. ${res.path}`, false, {
       label: "Открыть папку",
       onClick: () => void host.open_path?.(res.path),
     });
@@ -2438,8 +2438,9 @@ async function init() {
   if ($("exportDiagBtn")) $("exportDiagBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const res = await host.export_diagnostics();
     if (!res.ok) return toast(res.error || "Ошибка экспорта диагностики", true);
-    try { await copyText(res.path); } catch {}
-    toast(`Диагностика сохранена (путь скопирован): ${res.path}`, false, {
+    const copied = await copyText(res.path).catch(() => false);
+    toast((copied ? "Путь к ZIP скопирован. " : "Диагностика сохранена. ") +
+      "Проверьте архив перед отправкой. " + res.path, false, {
       label: "Открыть папку",
       onClick: () => void host.open_path?.(res.path),
     });

@@ -6,11 +6,10 @@ Hiding the window to tray keeps VPN active; quitting or killing Ga4iVPN.exe stop
 from __future__ import annotations
 
 import ctypes
-import ipaddress
 import json
 import os
 import platform
-import re
+import secrets
 import signal
 import statistics
 import subprocess
@@ -30,6 +29,7 @@ import requests
 if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
     os.environ.setdefault("GA4I_DEV", "1")
 
+from core.diagnostics import diagnostic_settings, log_tail, redact as _redact
 from core.migrate import detect_clients, extract_from_client, extract_from_text, merge_split_tun
 from core.netprobe import compute_perf_score
 from core.parsers import fetch_subscription, parse_text_or_config
@@ -377,37 +377,6 @@ def _scheduled_sub_refresh() -> None:
         _refresh_subscriptions(due, scheduled=True)
 
 
-_REDACT_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.I)
-_REDACT_VPN_URI_RE = re.compile(r"\b(?:vless|vmess|trojan|tuic|hysteria2|hy2|ss)://[^\s\"'<>]+", re.I)
-_REDACT_URL_RE = re.compile(r"\bhttps?://[^\s\"'<>]+", re.I)
-_REDACT_QUERY_SECRET_RE = re.compile(r"([?&](?:token|key|secret|password|pass|auth|pbk|sid|sni|uuid|api_key)=)[^&\s\"'<>]+", re.I)
-_REDACT_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
-_REDACT_IP_CANDIDATE_RE = re.compile(r"(?<![0-9a-zA-Z])(?:[0-9a-fA-F]*:[0-9a-fA-F:.%]*(?:[0-9a-fA-F]|::?)|(?:\d{1,3}\.){3}\d{1,3})(?![0-9a-zA-Z])")
-_REDACT_JSON_SECRET_RE = re.compile(r'("(?:password|public_key|publicKey|secret|short_id|shortId|uuid)"\s*:\s*")[^"]+"', re.I)
-_REDACT_WINUSER_RE = re.compile(r"([A-Za-z]:[/\\]Users[/\\])(?:[^/\\\"'<>:\r\n]+(?=[/\\])|[^/\\\s\"'<>:\r\n]+)", re.I)
-
-
-def _replace_ip(match: re.Match[str]) -> str:
-    raw = match.group(0)
-    base = raw.split("%", 1)[0]
-    try:
-        addr = ipaddress.ip_address(base)
-    except ValueError:
-        return raw
-    return "<ipv6>" if addr.version == 6 else "<ip>"
-
-
-def _redact(text: str) -> str:
-    text = _REDACT_BEARER_RE.sub(r"\1<redacted>", text)
-    text = _REDACT_VPN_URI_RE.sub("<vpn-uri>", text)
-    text = _REDACT_QUERY_SECRET_RE.sub(r"\1<redacted>", text)
-    text = _REDACT_JSON_SECRET_RE.sub(r'\1<redacted>"', text)
-    text = _REDACT_URL_RE.sub("<url>", text)
-    text = _REDACT_UUID_RE.sub("<uuid>", text)
-    text = _REDACT_IP_CANDIDATE_RE.sub(_replace_ip, text)
-    return _REDACT_WINUSER_RE.sub(r"\1<user>", text)
-
-
 _PROFILE_SCHEMA = "ga4ivpn-profile-v1"
 _PROFILE_TOP_KEYS = {"schema", "version", "settings", "split_tun"}
 _EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "auto_connect", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu", "ipv6_mode")
@@ -423,8 +392,9 @@ def _export_profile() -> dict[str, Any]:
     }
     out_dir = DATA_DIR / "exports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"ga4ivpn-profile-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = out_dir / f"ga4ivpn-profile-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}.json"
+    with path.open("x", encoding="utf-8") as file:
+        json.dump(profile, file, ensure_ascii=False, indent=2, allow_nan=False)
     return {"ok": True, "path": str(path), "profile": profile}
 
 
@@ -491,8 +461,9 @@ def _export_diagnostics() -> dict[str, Any]:
     out_dir = DATA_DIR / "diagnostics"
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d-%H%M%S")
-    zip_path = out_dir / f"ga4ivpn-diag-{ts}.zip"
-    s = _public_settings()
+    zip_path = out_dir / f"ga4ivpn-diag-{ts}-{secrets.token_hex(4)}.zip"
+    settings = STORE.get_settings()
+    private = (TOKEN, settings.get("clash_api_secret") or "")
     summary = {
         "version": get_current_version(),
         "os": platform.platform(),
@@ -503,15 +474,22 @@ def _export_diagnostics() -> dict[str, Any]:
         "probe_service_up": is_service_up(PROBE_URL, 0.8),
         "nodes_count": len(STORE.get_nodes()),
         "subs_count": len(STORE.get_subs()),
-        "settings": s,
+        "settings": diagnostic_settings(settings),
     }
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("summary.json", _redact(json.dumps(summary, ensure_ascii=False, indent=2)))
-        for fname in ("ga4ivpn.log", "core.log", "core.log.1", "launcher.log", "daemon-startup.log", "probe_service-startup.log"):
-            fpath = LOGS_DIR / fname
-            if fpath.is_file():
-                tail = "\n".join(fpath.read_text(encoding="utf-8", errors="ignore").splitlines()[-400:])
-                zf.writestr(f"logs/{fname}", _redact(tail))
+    logs = ("ga4ivpn.log", "core.log", "core.log.1", "launcher.log", "update.log",
+            "daemon-startup.log", "probe_service-startup.log")
+    with zip_path.open("xb") as archive:
+        try:
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("summary.json", json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
+                for name in logs:
+                    lines = log_tail(LOGS_DIR / name, 400)
+                    if lines:
+                        zf.writestr(f"logs/{name}", _redact("\n".join(lines), private, hide_hosts=True))
+        except Exception:
+            archive.close()
+            zip_path.unlink(missing_ok=True)
+            raise
     return {"ok": True, "path": str(zip_path)}
 
 
