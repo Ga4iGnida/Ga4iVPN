@@ -23,9 +23,9 @@ export interface HostClient {
   run_balancer(connect_if_idle: boolean, expected: ApiResult): Promise<ApiResult>;
   rename_group(old_name: string, new_name: string): Promise<ApiResult>;
   delete_group(name: string, expected: ApiResult, ids: string[]): Promise<ApiResult>;
-  refresh_group(name: string): Promise<ApiResult>;
-  import_input(text: string, group: string): Promise<ApiResult>;
-  refresh_subs(): Promise<ApiResult>;
+  refresh_group(name: string, expected: ApiResult): Promise<ApiResult>;
+  import_input(text: string, group: string, expected: ApiResult): Promise<ApiResult>;
+  refresh_subs(expected: ApiResult): Promise<ApiResult>;
   route_check(host: string): Promise<ApiResult>;
   save_split_tun(data: ApiResult, expected?: ApiResult): Promise<ApiResult>;
   save_settings(data: ApiResult, expected?: ApiResult): Promise<ApiResult>;

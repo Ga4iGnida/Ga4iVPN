@@ -189,6 +189,75 @@ class SubscriptionTests(DaemonHarness):
         self.env["_scheduled_sub_refresh"]()
         self.env["fetch_subscription"].assert_called_once()
 
+    def test_slow_refresh_and_both_imports_cannot_delete_a_new_sessions_server_or_relay(self):
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.trigger_balancer = Mock()
+        self.sup._connected_since_wall = 10
+        self.key = self.key.replace("example.org", "second.example")
+        self.env["extract_from_text"] = Mock(return_value={
+            "subs":[self.url], "nodes":[], "rules":{"domain_suffix":["new.example"]}})
+        old_split = self.db.get_split_tun()
+        nid = self.initial["id"]
+
+        def reconnect(url, group):
+            self.sup._session_id = "new"
+            return self.fetch(url, group)
+
+        self.env["fetch_subscription"].side_effect = reconnect
+        for relay in (False, True):
+            self.sup.active_node_id = "exit" if relay else nid
+            self.sup._active_relay_id = nid if relay else None
+            nodes = [self.initial] + ([{"id":"exit"}] if relay else [])
+            self.db.save_nodes(nodes)
+            for path, body in [("group/refresh", {"name":"North"}), ("subs/refresh", {}),
+                               ("import", {"text":self.url}), ("import/client", {"text":"fixture"})]:
+                with self.subTest(path=path, relay=relay):
+                    self.sup._session_id = "old"
+                    expected = dict(connected=True, node_id=self.sup.active_node_id, connected_since=10, session_id="old")
+                    result = self.post(path, expected=expected, **body)
+                    self.assertTrue(result.get("conflict"), result)
+                    self.assertEqual(self.db.get_nodes(), nodes)
+                    self.assertEqual(self.db.get_subs(), [self.sub])
+                    self.assertEqual(self.db.get_split_tun(), old_split)
+        self.sup._cancel_scan.assert_not_called()
+        self.sup.stop.assert_not_called()
+
+    def test_scheduled_refresh_drops_stale_data_before_contacting_the_next_provider(self):
+        self.db.save_settings({"sub_refresh_hours":1})
+        self.db.save_subs([dict(self.sub, updated_at=1), dict(self.sub, url=self.url + "2", updated_at=1)])
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.active_node_id = self.initial["id"]
+        self.key = self.key.replace("example.org", "second.example")
+
+        def reconnect(url, group):
+            self.sup._session_id = "new"
+            return self.fetch(url, group)
+
+        self.env["fetch_subscription"].side_effect = reconnect
+        self.env["_scheduled_sub_refresh"]()
+        self.env["fetch_subscription"].assert_called_once()
+        self.assertEqual(self.db.get_nodes(), [self.initial])
+        self.sup.stop.assert_not_called()
+
+    def test_game_start_while_fetching_blocks_disruptive_refresh_only_until_confirmed(self):
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.trigger_balancer = Mock()
+        self.sup.active_node_id = self.initial["id"]
+        expected = dict(connected=True, node_id=self.sup.active_node_id, session_id=self.sup._session_id,
+                        connected_since=self.sup._connected_since_wall)
+        self.env["_guardian_status"].return_value = {"reason":"game started", "game":"PoE"}
+        self.assertTrue(self.post("subs/refresh", expected=expected)["ok"])
+        self.key = self.key.replace("example.org", "second.example")
+        for info in (expected, dict(expected, game="other")):
+            self.assertTrue(self.post("subs/refresh", expected=info)["conflict"])
+            self.assertEqual(self.db.get_nodes(), [self.initial])
+        self.env["_guardian_status"].return_value = {"reason":"cannot enumerate processes", "game":""}
+        self.assertTrue(self.post("subs/refresh", expected=expected)["conflict"])
+        self.sup.stop.assert_not_called()
+        self.env["_guardian_status"].return_value = {"reason":"game started", "game":"PoE"}
+        self.assertTrue(self.post("subs/refresh", expected=dict(expected, game="PoE"))["ok"])
+        self.sup.stop.assert_called_once_with(unexpected=True)
+
     def test_slow_provider_cannot_block_watchdog_or_spawn_duplicate_jobs(self):
         started, release = threading.Event(), threading.Event()
         def hook():

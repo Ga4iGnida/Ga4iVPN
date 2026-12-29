@@ -935,6 +935,7 @@ function renderNodes() {
     const pasteBtn = element("button", "btn btn-gold", "Вставить из буфера и подключиться");
     const openImpBtn = element("button", "btn", "Открыть вкладку «Импорт»");
     pasteBtn.onclick = async () => {
+      const expected = sessionSnapshot(STATE.status);
       if (typeof navigator?.clipboard?.readText !== "function") {
         switchPanel("import");
         return toast("Вставьте ссылку вручную во вкладке «Импорт»");
@@ -947,7 +948,7 @@ function renderNodes() {
       }
       pasteBtn.disabled = true;
       try {
-        const res = await host.import_input(clip, "");
+        const res = await host.import_input(clip, "", expected);
         if (!res.ok) {
           switchPanel("import");
           $("importText").value = clip;
@@ -958,8 +959,10 @@ function renderNodes() {
         if (res.status) STATE.status = res.status;
         renderNodes();
         renderSubs();
+        if (!res.added) return toast("Новых серверов нет");
+        if (!sameSession(expected)) return toast("Серверы добавлены. Текущее подключение сохранено.");
         toast(`Добавлено ${res.added} серверов — подбираю лучший…`);
-        if (res.added > 0) await connectByProfile();
+        await connectByProfile(null, expected);
       } finally {
         pasteBtn.disabled = false;
       }
@@ -1419,12 +1422,23 @@ function renderSubs() {
   }));
 }
 
-async function refreshSubscriptions(group) {
+async function confirmCatalogChange(action) {
+  const expected = sessionSnapshot(STATE.status);
   const game = STATE.guardian?.game || STATE.status?.balancer?.game_hold;
-  if (game && STATE.status?.connected && !await confirmAction(
-      "Игра запущена. Если провайдер удалил активный сервер, обновление подписки прервёт соединение.",
-      "Обновить подписки")) return;
-  const res = group ? await host.refresh_group(group) : await host.refresh_subs();
+  if (!game || !expected.connected) return expected;
+  if (!await confirmAction(
+      "Игра запущена. Если провайдер удалил активный сервер или RU Relay, соединение прервётся.", action)) return null;
+  if (!sameSession(expected)) {
+    toast("Подключение изменилось. Повторите действие.", true);
+    return null;
+  }
+  return {...expected, game};
+}
+
+async function refreshSubscriptions(group) {
+  const expected = await confirmCatalogChange("Обновить подписки");
+  if (!expected) return;
+  const res = group ? await host.refresh_group(group, expected) : await host.refresh_subs(expected);
   if (res.nodes && res.subs) {
     connectionRevision++;
     STATE.nodes = res.nodes;
@@ -2237,7 +2251,10 @@ async function init() {
   document.getElementById("doImportBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const txt = document.getElementById("importText").value;
     const grp = document.getElementById("importGroup").value;
-    const res = await host.import_input(txt, grp);
+    const expected = STATE.subs?.length && /^https?:\/\/\S+$/i.test(txt.trim())
+      ? await confirmCatalogChange("Импортировать подписку") : sessionSnapshot(STATE.status);
+    if (!expected) return;
+    const res = await host.import_input(txt, grp, expected);
     if (!res.ok) return toast(res.error, true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
@@ -2496,7 +2513,10 @@ async function init() {
   $("downloadOnlyBtn").onclick = () => runUpdate(true);
   $("downloadUpdateBtn").onclick = () => runUpdate(false);
 
-  const applyClientImport = (res) => {
+  const importClient = async payload => {
+    const expected = STATE.subs?.length ? await confirmCatalogChange("Импортировать") : sessionSnapshot(STATE.status);
+    if (!expected) return;
+    const res = await host.import_client({...payload, expected});
     if (!res?.ok) return toast(res?.error || "Ошибка импорта", true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
@@ -2523,7 +2543,7 @@ async function init() {
       }
       box.replaceChildren(...list.map(c => {
         const b = element("button", "btn btn-gold", `Импорт из ${c.name}`, {title: c.path});
-        b.onclick = () => withBusy(b, async () => applyClientImport(await host.import_client({client: c.id})));
+        b.onclick = () => withBusy(b, () => importClient({client: c.id}));
         return b;
       }));
     } catch {}
@@ -2532,7 +2552,7 @@ async function init() {
   if ($("importClientFileBtn")) $("importClientFileBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     const picked = await host.pick_json_file();
     if (!picked.ok || !picked.text) return;
-    applyClientImport(await host.import_client({text: picked.text}));
+    await importClient({text: picked.text});
   });
   void refreshDetectedClients();
 

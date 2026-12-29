@@ -705,6 +705,24 @@ test("cancelling a refresh during the game leaves all subscriptions alone", asyn
   assert.deepEqual(calls,[]);
 });
 
+test("manual refresh confirms the exact game and connection before sending the request", async () => {
+  const {context,calls,errors} = setup(() => ({ok:true}));
+  context.STATE.status = {connected:true,node_id:"a",session_id:"before",connected_since:10};
+  context.STATE.guardian = {game:"PoE"};
+  context.confirmAction = async () => {
+    context.STATE.status.session_id = "after";
+    return true;
+  };
+  await context.refreshSubscriptions("EU");
+  assert.deepEqual(calls,[]);
+  assert.match(errors[0], /изменилось/);
+  context.confirmAction = async () => true;
+  await context.refreshSubscriptions("EU");
+  const expected = context.sessionSnapshot(context.STATE.status);
+  expected.game = "PoE";
+  assert.deepEqual(calls,[["refresh_group","EU",expected]]);
+});
+
 test("game protection distinguishes a held update from an actual balancer pause", () => {
   const {context} = setup(() => ({}));
   const fields = {};

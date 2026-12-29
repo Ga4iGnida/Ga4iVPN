@@ -314,15 +314,36 @@ def _scheduled_hold():
     return SUP._stop_watchdog.is_set() or (SUP.is_running() and bool(_guardian_status()["reason"]))
 
 
-def _refresh_subscriptions(targets, *, scheduled=False):
+def _catalog_conflict(nodes, expected):
+    """Recheck a potentially disruptive provider response under SUP.lock."""
+    if not SUP.is_running():
+        return None
+    kept = {n["id"] for n in nodes}
+    if all(not key or key in kept for key in (SUP.active_node_id, SUP._active_relay_id)):
+        return None
+    if SUP.session_changed(expected):
+        return SESSION_CHANGED
+    guardian = _guardian_status()
+    if guardian.get("reason") and not guardian.get("game"):
+        return {"ok": False, "conflict": True, "error":
+                "Не удалось проверить запущенные игры. Прежний список серверов сохранён, повторите позже."}
+    if guardian.get("game") and guardian["game"] != (expected or {}).get("game"):
+        return {"ok": False, "conflict": True, "error": (
+            "Провайдер удалил активный сервер или RU Relay. Чтобы сохранить соединение, "
+            "оставили прежний список. Повторите после выхода из игры или подтвердите обновление вручную.")}
+    return None
+
+
+def _refresh_subscriptions(targets, *, scheduled=False, expected=None):
     if not _SUB_REFRESH_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "Подписки уже обновляются"}
     try:
+        session_id = SUP._session_id
         if scheduled and _scheduled_hold():
             return None
         fetched = []
         for sub in targets:
-            if SUP._stop_watchdog.is_set():
+            if SUP._stop_watchdog.is_set() or (scheduled and session_id != SUP._session_id):
                 return None
             try:
                 _, parsed = fetch_subscription(sub["url"], group=parse_group(sub))
@@ -330,7 +351,7 @@ def _refresh_subscriptions(targets, *, scheduled=False):
             except Exception as exc:
                 fetched.append((sub, [], _subscription_error(exc)))
         with SUP.lock:
-            if SUP._stop_watchdog.is_set() or (scheduled and _scheduled_hold()):
+            if SUP._stop_watchdog.is_set() or (scheduled and (session_id != SUP._session_id or _scheduled_hold())):
                 return None
             subs = STORE.get_subs()
             by_url = {s["url"]: s for s in subs}
@@ -360,6 +381,8 @@ def _refresh_subscriptions(targets, *, scheduled=False):
                     totals[key] += target["last_diff"][key]
             if not successes and not errors:
                 return {"ok": False, "error": "Список подписок изменился во время проверки"}
+            if totals["removed"] and not scheduled and (conflict := _catalog_conflict(nodes, expected)):
+                return dict(conflict)
             _save_catalog(nodes, subs)
             if any(totals.values()):
                 SUP.sb_tag_map = {}
@@ -988,12 +1011,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 targets = [s for s in targets if s.get("name") == gname]
             if not targets:
                 return send_json(self, 400, {"ok": False, "error": "Нет подписок для обновления"})
-            result = _refresh_subscriptions(targets)
+            result = _refresh_subscriptions(targets, expected=body.get("expected"))
             if result is None:
                 return send_json(self, 503, {"ok": False, "error": "Служба завершает работу"})
             with SUP.lock:
                 result.update(nodes=_sanitized_nodes(), subs=_public_subs(), status=SUP.get_status())
-            return send_json(self, 200 if result["ok"] else 400, result)
+            return send_json(self, 409 if result.get("conflict") else 200 if result["ok"] else 400, result)
 
         if path == "/api/probe":
             node_ids = body.get("node_ids")
@@ -1052,6 +1075,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             subs.append(target)
                         nodes = STORE.get_nodes()
                         added = sync_nodes(nodes, target, parsed)
+                        if target["last_diff"]["removed"] and (conflict := _catalog_conflict(nodes, body.get("expected"))):
+                            return send_json(self, 409, conflict)
                         _save_catalog(nodes, subs)
                         if any(target["last_diff"].values()):
                             SUP.sb_tag_map = {}
@@ -1281,6 +1306,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         existing_ids.add(n["id"])
                         nodes.append(dict(n, source_id="manual"))
                         nodes_added += 1
+                if fetched and (conflict := _catalog_conflict(nodes, body.get("expected"))):
+                    return send_json(self, 409, conflict)
                 _save_catalog(nodes, subs, split_tun=split_merged if rules_added else None)
                 if rules_added and SUP.is_running() and SUP.split_affects_active(old_split, split_merged):
                     # Import never bounces the active connection just to apply new rules.

@@ -222,9 +222,11 @@ const host = {
   rename_group: (old_name: string, new_name: string) =>
     daemonCall("POST", "/api/group/rename", {old_name, new_name}, 10000),
   delete_group: (name: string, expected: Record<string, unknown>, expected_ids: string[]) => daemonCall("POST", "/api/group/delete", {name, expected, expected_ids}, 15000),
-  refresh_group: (name: string) => daemonCall("POST", "/api/group/refresh", {name}, 40000),
-  import_input: (text: string, group: string) => daemonCall("POST", "/api/import", {text, group}, 25000),
-  refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
+  refresh_group: (name: string, expected: Record<string, unknown>) =>
+    daemonCall("POST", "/api/group/refresh", {name, expected}, 40000),
+  import_input: (text: string, group: string, expected: Record<string, unknown>) =>
+    daemonCall("POST", "/api/import", {text, group, expected}, 25000),
+  refresh_subs: (expected: Record<string, unknown>) => daemonCall("POST", "/api/subs/refresh", {expected}, 40000),
   route_check: (host: string) => daemonCall("POST", "/api/route-check", {host}, 25000),
   save_split_tun: (data: Record<string,unknown>, expected?: Record<string,unknown>) =>
     daemonCall("POST", "/api/split-tun", {...data, expected}, 45000),
