@@ -5,6 +5,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -247,13 +248,21 @@ _JSON_CACHE: dict[Path, tuple[int, int, int, Any]] = {}
 class ProfileError(ValueError):
     """Do not replace an unreadable user profile with an empty default."""
 
-    def __init__(self, path: Path):
-        super().__init__(f"Проверьте файл {path}. Исходный файл оставлен на месте. "
+    def __init__(self, path: Path, reason: str = ""):
+        detail = f" {reason}." if reason else ""
+        super().__init__(f"Проверьте файл {path}.{detail} Исходный файл оставлен на месте. "
                          "Исправьте его или восстановите из резервной копии профиля.")
 
 
 def _invalid_constant(value: str) -> None:
     raise ValueError(f"Недопустимое значение JSON: {value}")
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        _invalid_constant(value)
+    return number
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -265,7 +274,7 @@ def _read_json(path: Path, default: Any) -> Any:
     with path.open(encoding="utf-8-sig") as fh:
         # Another service can atomically replace a file between stat and open.
         st = os.fstat(fh.fileno())
-        parsed = json.load(fh, parse_constant=_invalid_constant)
+        parsed = json.load(fh, parse_constant=_invalid_constant, parse_float=_finite_float)
     if not isinstance(parsed, type(default)):
         raise ProfileError(path)
     _JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(parsed))
@@ -351,10 +360,9 @@ def _validate_loopback_listen(value: Any, label: str) -> str:
     host, _, port_s = s.rpartition(":")
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError(f"{label} должен слушать только на 127.0.0.1")
-    port = int(port_s)
-    if not (1024 <= port <= 65535):
+    if not re.fullmatch(r"[0-9]{1,5}", port_s) or not 1024 <= int(port_s) <= 65535:
         raise ValueError(f"Порт {label} должен быть в диапазоне 1024..65535")
-    return f"{host}:{port}"
+    return f"{host}:{int(port_s)}"
 
 
 def _clamp_int(value: Any, lo: int, hi: int, label: str) -> int:
@@ -422,7 +430,7 @@ def _validate_settings_patch(cur: dict[str, Any], data: dict[str, Any]) -> dict[
                     nxt[ak] = av
                 elif ak == "mode":
                     if av not in ("fastest", "services", "rotate", "manual"):
-                        raise ValueError("Неверный режим балансера")
+                        raise ValueError("Неверный режим балансера (auto_switch.mode)")
                     nxt[ak] = av
                 elif ak == "game_processes":
                     if not isinstance(av, list) or len(av) > 128:
@@ -679,36 +687,33 @@ class Store:
     def get_settings(self) -> dict[str, Any]:
         base = default_settings()
         cur = load_json(SETTINGS_FILE, base)
-        if any(not isinstance(cur[key], dict) for key in ("auto_switch", "dpi", "ru_relay") if key in cur):
-            raise ProfileError(SETTINGS_FILE)
-        if any(type(cur[key]) is not bool for key in ("auto_connect", "auto_recovery", "kill_switch") if key in cur):
-            raise ProfileError(SETTINGS_FILE)
-        auto = cur.get("auto_switch", {})
-        for key in ("enabled", "perf_check", "allow_cross_engine", "user_paused", "game_mode"):
-            if key in auto and type(auto[key]) is not bool:
-                raise ProfileError(SETTINGS_FILE)
-        processes = auto.get("game_processes", list(POE_PROCESSES))
-        if (not isinstance(processes, list) or not all(isinstance(p, str) for p in processes)
-                or (auto.get("game_mode") and not processes)):
-            raise ProfileError(SETTINGS_FILE)
-        if "sub_refresh_hours" in cur:
-            try:
-                cur["sub_refresh_hours"] = _clamp_int(cur["sub_refresh_hours"], 0, 168, "sub_refresh_hours")
-            except ValueError as exc:
-                raise ProfileError(SETTINGS_FILE) from exc
         merged = {**base, **{k: v for k, v in cur.items() if k not in CORE_FILES}}
-        if isinstance(cur.get("auto_switch"), dict):
-            merged["auto_switch"] = {**base["auto_switch"], **cur["auto_switch"]}
-        if isinstance(cur.get("dpi"), dict):
-            merged["dpi"] = {**base["dpi"], **cur["dpi"]}
-        if isinstance(cur.get("ru_relay"), dict):
-            merged["ru_relay"] = {**base["ru_relay"], **cur["ru_relay"]}
-            merged["ru_relay"].pop("exit_node_id", None)
         if DEV_MODE:
             merged.update(DEV_SETTINGS)
-        if not cur.get("services"):
-            merged["services"] = base["services"]
-        return merged
+        # Share the write validators for runtime controls only. Never resolve
+        # remote URLs while reading a local profile. Keep unknown legacy fields.
+        patch = {key: merged[key] for key in (
+            "auto_connect", "auto_recovery", "kill_switch", "sub_refresh_hours", "tun_mtu",
+            "routing_profile", "ipv6_mode", "ping_timeout_sec", "clash_api_listen",
+            "local_mixed_port", "local_socks_port",
+        ) if key in cur}
+        for key in ("auto_switch", "dpi", "ru_relay"):
+            if not isinstance(merged[key], dict):
+                raise ProfileError(SETTINGS_FILE, f"{key} должен быть объектом")
+            merged[key] = {**base[key], **merged[key]}
+            patch[key] = {k: merged[key][k] for k in base[key]}
+        merged["ru_relay"].pop("exit_node_id", None)
+        services = merged["services"] or base["services"]
+        if not isinstance(services, list) or not all(
+                isinstance(s, dict) and all(isinstance(value, str) and value for value in
+                                            (s.get("id"), s.get("name"), s.get("check_url") or s.get("url")))
+                for s in services):
+            raise ProfileError(SETTINGS_FILE, "Неверный список services")
+        merged["services"] = services
+        try:
+            return _validate_settings_patch(merged, patch)
+        except ValueError as exc:
+            raise ProfileError(SETTINGS_FILE, str(exc)) from exc
 
     def save_settings(self, data: dict[str, Any]) -> dict[str, Any]:
         with self.lock:

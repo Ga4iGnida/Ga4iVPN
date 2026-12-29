@@ -63,6 +63,52 @@ class StoreRecoveryTests(unittest.TestCase):
         self.assertEqual(self.db.get_prefs()["fighter"], 0)
         self.assertIs(self.db.get_prefs()["sound"], True)
 
+    def test_invalid_runtime_fields_fail_before_startup_without_rewriting(self):
+        for field, values in [
+            ("interval_sec", {"auto_switch":{"interval_sec":"broken"}}),
+            ("auto_switch.mode", {"auto_switch":{"mode":"invalid"}}),
+            ("max_jitter_ms", {"auto_switch":{"max_jitter_ms":None}}),
+            ("min_speed_mbps", {"auto_switch":{"min_speed_mbps":False}}),
+            ("require_services", {"auto_switch":{"require_services":"gpt"}}),
+            ("chain_mtu", {"ru_relay":{"chain_mtu":65536}}),
+            ("routing_profile", {"routing_profile":"bogus"}),
+            ("services", {"services":[None]}),
+            ("ipv6_mode", {"ipv6_mode":"sometimes"}),
+            ("clash_api_listen", {"clash_api_listen":"127.0.0.1:bad"}),
+            ("портов", {"local_mixed_port":17778}),
+        ]:
+            with self.subTest(field=field):
+                store.save_json(store.SETTINGS_FILE, values)
+                before = store.SETTINGS_FILE.read_bytes()
+                with self.assertRaises(store.ProfileError) as caught:
+                    self.db.initialize_profile()
+                self.assertIn(field, str(caught.exception))
+                self.assertEqual(store.SETTINGS_FILE.read_bytes(), before)
+
+    def test_legacy_fields_survive_read_and_save_without_dns(self):
+        store.save_json(store.SETTINGS_FILE, {
+            "auto_switch":{"interval_sec":"45", "min_speed_mbps":"0.75", "legacy_extra":7},
+            "ru_relay":{"exit_node_id":"unused", "chain_mtu":"1400"},
+            "services":[{"id":"gpt", "name":"Test", "url":"https://provider.test/test"}],
+            "old_option":True, "srs_base_url":"https://provider.test"})
+        with patch("socket.getaddrinfo", side_effect=AssertionError("unexpected network access")):
+            self.db.initialize_profile()
+            updated = self.db.save_settings({"auto_connect":True})
+        self.assertEqual(updated["auto_switch"]["interval_sec"], 45)
+        self.assertEqual(updated["auto_switch"]["min_speed_mbps"], .75)
+        self.assertEqual(updated["auto_switch"]["legacy_extra"], 7)
+        self.assertEqual(updated["services"][0]["url"], "https://provider.test/test")
+        self.assertTrue(updated["old_option"])
+        self.assertNotIn("exit_node_id", updated["ru_relay"])
+        self.assertEqual(updated["ru_relay"]["chain_mtu"], 1400)
+
+    def test_exponent_overflow_is_also_invalid_json_for_the_profile(self):
+        content = b'{"ping_timeout_sec":1e999}'
+        store.SETTINGS_FILE.write_bytes(content)
+        with self.assertRaises(store.ProfileError):
+            self.db.get_settings()
+        self.assertEqual(store.SETTINGS_FILE.read_bytes(), content)
+
     def test_profile_initialization_is_idempotent_for_legacy_partial_settings(self):
         store.save_json(store.SETTINGS_FILE, {"auto_connect": False, "tun_mtu": 1450})
         self.db.initialize_profile()
