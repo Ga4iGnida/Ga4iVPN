@@ -33,7 +33,7 @@ const calls = [];
 const mockHost = {
   arcade_preferences:async () => ({intro_seen:true,sound:false,linked:true}),
   arcade_save:async () => true,
-  arcade_voice:async () => false,
+  arcade_voice:async (_, cue) => cue === "stop",
   arcade_volume:() => {},
   get_bootstrap:async () => structuredClone(sample),
   get_status:async () => structuredClone(sample),

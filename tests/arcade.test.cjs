@@ -43,6 +43,37 @@ test("fighter change alone does not force a scan", () => {
   assert.deepEqual(calls, [["set_balancer_mode", "services", undefined, false]]);
 });
 
+test("mute cancels a late voice immediately while preference writes stay ordered", async () => {
+  const {context, errors} = setup();
+  const calls = [];
+  let releaseSound, releaseSave;
+  const sound = new Promise(resolve => { releaseSound = resolve; });
+  const saving = new Promise(resolve => { releaseSave = resolve; });
+  context.mock = {
+    arcade_voice: (_, cue) => { calls.push(cue); return cue === "stop" ? true : sound; },
+    arcade_save: (index, enabled) => { calls.push([index,enabled]); return enabled ? saving : true; },
+  };
+  vm.runInContext("host=mock; fighter=1; saveArcade()", context);
+  const loading = context.playCue("van","select");
+  await Promise.resolve();
+  const muted = vm.runInContext("soundOn=false; saveArcade()", context);
+  await context.playCue("","stop");
+  assert.deepEqual(calls, ["select", [1,true], "stop"]);
+  releaseSound(false);
+  releaseSave(true);
+  await Promise.all([muted,loading]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(calls.at(-1), [1,false]);
+});
+
+test("a missing active voice is reported and the next cue still works", async () => {
+  const {context, errors, calls} = setup(() => calls.length > 1);
+  await context.playCue("van","select");
+  await context.playCue("billy","probe");
+  assert.deepEqual(errors,["Не удалось воспроизвести реплику"]);
+  assert.equal(calls.length,2);
+});
+
 test("saving RU Relay refreshes the header and keeps both hop metrics", async () => {
   const status = {routing_profile:"ru_relay", connected:true, node_id:"a",
     relay_probe:{http204_ms:12}, active_probe:{http204_ms:70, jitter_ms:3}};

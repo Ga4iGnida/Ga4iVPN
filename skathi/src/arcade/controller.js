@@ -25,7 +25,8 @@ const fighters = [
 let fighter = 0, soundOn = true, linked = true, compactMode = false, volume = 100, lastVolume = 100, introSeen = false;
 let selectedMode = "fastest";
 let fullLine = "", voiceCue = "", typeTimer, talkTimer;
-let voiceQueue = Promise.resolve();
+let preferenceQueue = Promise.resolve();
+let voiceRevision = 0;
 let _confirmResolve = null;
 let _confirmFocus = null;
 let _pollTick = 0;
@@ -102,16 +103,23 @@ async function withBusy(btn, fn) {
   }
 }
 
-function sendArcade(method, ...args) {
-  // Preserve order even on rapid F2 / mute key presses while preferences are being saved.
-  voiceQueue = voiceQueue.then(async () => {
-    const ok = await host[method](...args);
-    if (!ok) throw new Error(method);
-  }).catch(() => toast(method === "arcade_voice" ? "Не удалось воспроизвести реплику" : "Не удалось сохранить настройки бойца", true));
-  return voiceQueue;
-}
 function saveArcade() {
-  sendArcade("arcade_save", fighter, soundOn, linked, compactMode, volume, introSeen);
+  const prefs = [fighter, soundOn, linked, compactMode, volume, introSeen];
+  preferenceQueue = preferenceQueue.then(async () => {
+    if (!await host.arcade_save(...prefs)) throw new Error("arcade_save");
+  }).catch(() => toast("Не удалось сохранить настройки бойца", true));
+  return preferenceQueue;
+}
+async function playCue(actor, cue) {
+  // The audio host cancels pending decodes as soon as it gets a newer cue or stop.
+  const current = ++voiceRevision;
+  try {
+    if (await host.arcade_voice(actor, cue)) return;
+  } catch {}
+  if (current === voiceRevision && cue !== "stop") {
+    $("dialogue")?.classList.remove("speaking");
+    toast("Не удалось воспроизвести реплику", true);
+  }
 }
 function applyCompact() {
   $("hero")?.classList.toggle("compact", compactMode);
@@ -284,7 +292,7 @@ async function toggleMainConnection() {
 function stopSpeech() {
   clearTimeout(talkTimer);
   $("dialogue").classList.remove("speaking");
-  sendArcade("arcade_voice", "", "stop");
+  void playCue("", "stop");
 }
 function finishLine() {
   clearTimeout(typeTimer);
@@ -303,7 +311,7 @@ function line(text, cue = "") {
   const actor = fighters[fighter].name.toLowerCase();
   const dur = cue ? (sharedVoiceTimes[cue] || voiceTimes[actor]?.[cue] || 0) : 0;
   if (cue && soundOn && !compactMode && dur) {
-    sendArcade("arcade_voice", actor, cue);
+    void playCue(actor, cue);
     box.classList.add("speaking");
     talkTimer = setTimeout(() => box.classList.remove("speaking"), dur);
   }

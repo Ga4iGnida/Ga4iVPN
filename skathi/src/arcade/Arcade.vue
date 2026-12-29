@@ -734,7 +734,9 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #hero.compact .deck{grid-template-columns:minmax(0,1fr) clamp(186px,24vw,300px);--size:clamp(88px,15vh,106px)}
 #hero.compact #fighter,#hero.compact #dialogue,#hero.compact #selectFighter,#hero.compact .sound-wrap,#hero.compact .vents{display:none}
 #hero.compact #activeNodeName,#hero.compact .state,#hero.compact .keys button,#hero.compact .btn-gold,#hero.compact #home,#hero.compact .panel-top{font-family:"Segoe UI",sans-serif;font-style:normal}
-#hero.compact .happ-row.selected{background:#2563eb;color:#f8fafc}
+#hero.compact .happ-row.selected{background:#163450;color:#dbeafe}
+#hero.compact .happ-row.selected:hover{background:#1d4466}
+#hero.compact .selected .row-name{color:#f3f8ff}
 #hero.compact #connectBtn,#hero.compact .btn-gold{color:#0b1220;background:#60a5fa;box-shadow:inset 1px 1px #93c5fd,inset -1px -2px #2563eb,0 2px #0f172a}
 #hero.compact.connected #connectBtn{color:#f8fafc;background:#dc2626;box-shadow:inset 1px 1px #f87171,inset -1px -2px #991b1b,0 2px #0f172a}
 .conn-bar{margin:8px 0;gap:6px}
