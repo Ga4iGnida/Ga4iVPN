@@ -179,6 +179,63 @@ class SubscriptionTests(DaemonHarness):
 
 
 class SessionTests(DaemonHarness):
+    def test_imported_rules_are_deferred_until_an_explicit_apply(self):
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.reload_active = Mock(return_value={"ok":True})
+        self.env["extract_from_text"] = Mock(return_value={
+            "subs":[], "nodes":[], "rules":{"domain_suffix":["new.example"]}})
+        result = self.post("import/client", text="fixture")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["rules_added"], 1)
+        self.assertTrue(result["status"]["split_pending"])
+        self.sup.reload_active.assert_not_called()
+        self.sup._cancel_scan.assert_not_called()
+        self.assertTrue(self.post("split-tun", **result["split_tun"])["reloaded"])
+        self.sup.reload_active.assert_called_once()
+
+    def test_client_import_rejects_bad_rules_before_saving_nodes(self):
+        self.env["extract_from_text"] = Mock(return_value={
+            "subs":[], "nodes":[{"id":"new"}], "rules":{"ip_cidr":["invalid"]}})
+        self.assertFalse(self.post("import/client", text="fixture")["ok"])
+        self.assertEqual(self.db.get_nodes(), [self.initial])
+        self.assertEqual(self.db.get_subs(), [self.sub])
+
+    def test_inactive_rules_save_without_bouncing_full_tunnel_or_relay(self):
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.reload_active = Mock(return_value={"ok":True})
+        for index, (profile, mode) in enumerate([("ru_exit","full_tunnel"),
+                                                ("ru_relay","full_tunnel"), ("ru_relay","ru_direct_relay")]):
+            self.sup._active_profile, self.sup._active_split_mode = profile, mode
+            domains = [f"example{index}.org"]
+            result = self.post("split-tun", domain_suffix=domains)
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["reloaded"])
+            self.assertEqual(self.db.get_split_tun()["domain_suffix"], domains)
+        self.sup.reload_active.assert_not_called()
+        self.assertTrue(self.post("split-tun", proxy_override_domains=["example.net"])["reloaded"])
+        self.sup._active_split_mode = "custom_split"
+        self.assertTrue(self.post("split-tun", enabled=False)["reloaded"])
+        self.assertFalse(self.post("split-tun", enabled=False, domain_suffix=["example.net"])["reloaded"])
+        self.assertEqual(self.sup.reload_active.call_count, 2)
+
+    def test_settings_from_a_stale_connection_do_not_reload_or_write(self):
+        old = self.db.get_settings()
+        split = self.db.get_split_tun()
+        self.sup.reload_active = Mock()
+        expected = {"connected":False, "session_id":"previous"}
+        for path, body in [("settings", {"ipv6_mode":"off"}), ("split-tun", {"enabled":False}),
+                           ("config/import", {"schema":"ga4ivpn-profile-v1", "settings":{"tun_mtu":1400}})]:
+            self.assertTrue(self.post(path, expected=expected, **body)["conflict"])
+        self.assertEqual(self.db.get_settings(), old)
+        self.assertEqual(self.db.get_split_tun(), split)
+        self.sup.reload_active.assert_not_called()
+
+    def test_fractional_integer_settings_are_rejected_without_truncation(self):
+        before = self.db.get_settings()
+        for patch in [{"sub_refresh_hours":0.1}, {"auto_switch":{"interval_sec":55.5}}, {"tun_mtu":1399.7}]:
+            self.assertFalse(self.post("settings", **patch)["ok"])
+        self.assertEqual(self.db.get_settings(), before)
+
     def test_noop_settings_and_profile_updates_never_restart_a_running_tunnel(self):
         self.sup.is_running = Mock(return_value=True)
         self.sup.reload_active = Mock(return_value={"ok": True})

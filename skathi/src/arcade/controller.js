@@ -823,6 +823,7 @@ function renderHero() {
     : STATE.guardian?.game && bal.game_mode === false && bal.enabled
       ? "Смена сервера разрешена. Включите игровой режим и сохраните параметры."
       : "Во время игры остаются лёгкие проверки и восстановление при потере связи.";
+  renderSplitHint();
   renderBalancerHistory(bal.history);
   $("checkFiveBtn").disabled = !STATE.daemonUp || !st.node_id || !!_probeTimer || empty;
   if ($("updateBadge") && !updateChecked && !lastUpdateUrl) {
@@ -1241,29 +1242,117 @@ function renderSplitPresetChips() {
   }));
 }
 
-function renderSplitTun() {
-  renderGeo();
-  renderRoutingMode();
+const splitLists = {
+  geosites:"stGeosites", geoips:"stGeoips", domain_suffix:"stDomains", ip_cidr:"stIps",
+  process_name:"stProcs", process_path:"stProcPaths", proxy_override_domains:"stOverride"
+};
+let splitSaving = false;
+
+function renderSplitHint() {
+  const hint = $("splitSaveHint");
+  if (!hint) return;
+  const st = STATE.status || {};
+  const profile = st.routing_profile || STATE.settings?.routing_profile;
+  const mode = st.split_mode || STATE.settings?.ru_relay?.split_mode;
+  hint.textContent = st.kill_switch || st.kill_switch_active || STATE.settings?.kill_switch ?
+    "Kill Switch приостановил исключения Split-TUN." :
+    profile === "ru_exit" || (profile === "ru_relay" && mode === "full_tunnel") ?
+    "Сейчас включён полный туннель. Правила сохранятся на будущее." :
+    st.split_pending ? "Импортированы новые правила. Нажмите «Сохранить Split-TUN» для перезапуска или дождитесь следующего подключения." :
+    profile === "ru_relay" && mode === "ru_direct_relay" ? "В этом режиме действуют только исключения для VPN и стандартные правила RU." :
+    st.connected ? "Изменение действующих правил перезапустит подключение." : "Правила вступят в силу при подключении.";
+}
+
+function countryDraft() {
+  return [...document.querySelectorAll("#countryChips .chip.active")].map(c => c.dataset.cc);
+}
+
+function showCountries(codes) {
+  const selected = new Set(codes);
+  const known = new Map((STATE.country_presets || []).map(c => [c.code, c.label]));
+  for (const code of selected) if (!known.has(code)) known.set(code, code.toUpperCase());
+  $("countryChips").replaceChildren(...Array.from(known, ([code, label]) => {
+    const active = selected.has(code);
+    const chip = element("button", active ? "chip active" : "chip", label, {"data-cc":code, "aria-pressed":active});
+    chip.onclick = () => chip.setAttribute("aria-pressed", String(chip.classList.toggle("active")));
+    return chip;
+  }));
+}
+
+function renderSplitRules() {
   const st = STATE.split_tun || {};
   presetDraft = new Set(st.presets || []);
   routeDraft = [...(st.route_overrides || [])];
-  document.getElementById("stEnabled").checked = st.enabled !== false;
-  document.getElementById("stMode").value = st.mode || "blacklist";
-  document.getElementById("stGeosites").value = arrToLines(st.geosites);
-  document.getElementById("stGeoips").value = arrToLines(st.geoips);
-  document.getElementById("stDomains").value = arrToLines(st.domain_suffix);
-  document.getElementById("stIps").value = arrToLines(st.ip_cidr);
-  document.getElementById("stProcs").value = arrToLines(st.process_name);
-  document.getElementById("stProcPaths").value = arrToLines(st.process_path);
-  document.getElementById("stOverride").value = arrToLines(st.proxy_override_domains);
-
-  const selected = new Set(st.countries || []);
-  const wrap = document.getElementById("countryChips");
-  wrap.replaceChildren(...(STATE.country_presets || []).map(c =>
-    element("button", selected.has(c.code) ? "chip active" : "chip", c.label, {"data-cc":c.code})));
-  wrap.querySelectorAll(".chip").forEach(btn => { btn.onclick = () => btn.classList.toggle("active"); });
+  $("stEnabled").checked = st.enabled !== false;
+  $("stMode").value = st.mode || "blacklist";
+  for (const [key, id] of Object.entries(splitLists)) $(id).value = arrToLines(st[key]);
+  showCountries(st.countries);
   renderSplitPresetChips();
-  if ($("stMode")) $("stMode").onchange = renderSplitPresetChips;
+  renderSplitHint();
+}
+
+function renderSplitTun() {
+  renderGeo();
+  renderRoutingMode();
+  renderSplitRules();
+}
+
+function splitPayload() {
+  const data = {...STATE.split_tun, enabled:$("stEnabled").checked, mode:$("stMode").value,
+    countries:countryDraft(), presets:[...presetDraft], route_overrides:[...routeDraft]};
+  for (const [key, id] of Object.entries(splitLists)) data[key] = linesToArr($(id).value);
+  return data;
+}
+
+function mergeImportedRules(next) {
+  // A client import only adds rules. Keep any unrelated edits in the open form.
+  const before = STATE.split_tun || {};
+  const added = key => (next[key] || []).filter(v => !(before[key] || []).includes(v));
+  for (const [key, id] of Object.entries(splitLists)) {
+    const additions = added(key);
+    if (additions.length) $(id).value = arrToLines([...new Set([...linesToArr($(id).value), ...additions])]);
+  }
+  if (added("countries").length) showCountries([...countryDraft(), ...added("countries")]);
+  STATE.split_tun = next;
+  renderSplitHint();
+}
+
+function acceptConfigStatus(res) {
+  if (!res.status) return;
+  connectionRevision++;
+  STATE.status = res.status;
+  renderHero();
+}
+
+async function commitSplit(payload, quick = false) {
+  if (splitSaving) return toast("Дождитесь сохранения предыдущего правила");
+  splitSaving = true;
+  const before = STATE.split_tun;
+  const expected = sessionSnapshot(STATE.status);
+  try {
+    if (!await confirmGameChange(quick ? "Применить правило" : "Применить Split-TUN")) return;
+    if (STATE.split_tun !== before) return toast("Правила изменились. Проверьте их перед сохранением.", true);
+    const res = await host.save_split_tun(payload, expected);
+    if (!res?.ok) return toast(res?.error || "Не удалось сохранить правила", true);
+    const formUnchanged = !quick && JSON.stringify(splitPayload()) === JSON.stringify(payload);
+    STATE.split_tun = res.split_tun;
+    acceptConfigStatus(res);
+    if (quick) {
+      // Only a single override was applied. Do not lose edits to other fields
+      // or re-insert overrides that the user removed in the Split-TUN form.
+      const removed = (before.route_overrides || []).filter(r => !routeDraft.includes(r));
+      routeDraft = (res.split_tun.route_overrides || []).filter(rule => !removed.some(previous =>
+        previous.kind === rule.kind && previous.value === rule.value && previous.target === rule.target));
+      renderSplitPresetChips();
+    } else if (formUnchanged) {
+      renderSplitRules();
+    }
+    return res;
+  } catch {
+    toast("Не удалось подтвердить сохранение правил. Проверьте журнал.", true);
+  } finally {
+    splitSaving = false;
+  }
 }
 
 function subscriptionDiff(diff) {
@@ -1762,11 +1851,8 @@ async function applyConnRule(row, action) {
   const rules = (cur.route_overrides || []).filter(r => r.kind !== kind || r.value.toLowerCase() !== value.toLowerCase());
   const next = {...cur, route_overrides: [...rules, {kind, value, target}]};
   const label = value + (target === "proxy" ? " → VPN" : " → в обход");
-  if (!await confirmGameChange("Применить правило")) return;
-  const res = await host.save_split_tun(next);
-  if (!res?.ok) return toast(res?.error || "Не удалось сохранить правило", true);
-  STATE.split_tun = res.split_tun;
-  renderSplitTun();
+  const res = await commitSplit(next, true);
+  if (!res) return;
   toast(res.reloaded ? `${label} (применено)` : label);
   setTimeout(() => void refreshConnections(), 800);
 }
@@ -2154,34 +2240,17 @@ async function init() {
     if (value === routeHost.value) result.textContent = res.ok ? res.lines.join("\n") : res.error || "Ошибка проверки";
   });
 
-  document.getElementById("saveSplitBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
-    const countries = [...document.querySelectorAll("#countryChips .chip.active")].map(c => c.dataset.cc);
-    const payload = {
-      enabled: document.getElementById("stEnabled").checked,
-      mode: document.getElementById("stMode").value,
-      countries,
-      presets: [...presetDraft],
-      route_overrides: routeDraft,
-      geosites: linesToArr(document.getElementById("stGeosites").value),
-      geoips: linesToArr(document.getElementById("stGeoips").value),
-      domain_suffix: linesToArr(document.getElementById("stDomains").value),
-      ip_cidr: linesToArr(document.getElementById("stIps").value),
-      process_name: linesToArr(document.getElementById("stProcs").value),
-      process_path: linesToArr(document.getElementById("stProcPaths").value),
-      process_path_regex: STATE.split_tun.process_path_regex || [],
-      proxy_override_domains: linesToArr(document.getElementById("stOverride").value),
-    };
-    if (!await confirmGameChange("Применить Split-TUN")) return;
-    const res = await host.save_split_tun(payload);
-    if (!res.ok) return toast(res.error || "Не удалось сохранить правила", true);
-    if (res.ok) {
-      STATE.split_tun = res.split_tun;
-      toast(res.reloaded ? "Split-TUN сохранён и применён ♂" : "Split-TUN сохранён");
-    }
+  $("saveSplitBtn").onclick = e => withBusy(e.currentTarget, async () => {
+    const res = await commitSplit(splitPayload());
+    if (res) toast(res.reloaded ? "Split-TUN сохранён и применён ♂" : "Split-TUN сохранён");
   });
 
   if ($("saveSubScheduleBtn")) $("saveSubScheduleBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
-    const hrs = Math.min(168, Math.max(0, Math.round(Number($("subRefreshHours").value) || 0)));
+    const hrs = numberInRange($("subRefreshHours"));
+    if (hrs === null) {
+      $("subRefreshHours").focus();
+      return toast("Укажите целое число часов от 0 до 168. Ноль выключает обновление.", true);
+    }
     const res = await host.save_settings({ sub_refresh_hours: hrs });
     if (!res.ok) return toast(res.error || "Ошибка сохранения расписания", true);
     STATE.settings = res.settings;
@@ -2255,12 +2324,13 @@ async function init() {
         e.target.value = prev;
         return;
       }
-      const res = await host.save_settings({ipv6_mode: want});
+      const res = await host.save_settings({ipv6_mode: want}, sessionSnapshot(STATE.status));
       if (!res.ok || res.settings?.ipv6_mode !== want) {
         e.target.value = prev;
         return toast(res.error || "Не удалось сохранить режим IPv6", true);
       }
       STATE.settings = res.settings;
+      acceptConfigStatus(res);
       toast(res.reloaded ? "Режим IPv6 сохранён и применён" : "Режим IPv6 сохранён");
     } finally {
       e.target.disabled = false;
@@ -2293,16 +2363,20 @@ async function init() {
     if (profile === "ru_relay" && !relayId) {
       return toast("В режиме RU Relay выберите промежуточный сервер", true);
     }
-    const mtu = Math.min(9000, Math.max(1280, Math.round(Number($("relayChainMtu").value) || 1400)));
+    const mtu = numberInRange($("relayChainMtu"));
+    if (profile === "ru_relay" && mtu === null) {
+      $("relayChainMtu").focus();
+      return toast("MTU цепочки должен быть целым числом от 1280 до 9000", true);
+    }
     if (!await confirmGameChange("Применить маршрутизацию")) return;
     const res = await host.save_settings({
       routing_profile: profile,
-      ru_relay: {
+      ...(profile === "ru_relay" && {ru_relay: {
         relay_node_id: relayId,
         split_mode: $("relaySplitMode").value || "full_tunnel",
         chain_mtu: mtu,
-      },
-    });
+      }}),
+    }, sessionSnapshot(STATE.status));
     if (!res.ok) return toast(res.error || "Не удалось сохранить режим маршрутизации", true);
     STATE.settings = res.settings;
     if (res.status) STATE.status = res.status;
@@ -2320,9 +2394,10 @@ async function init() {
         length: $("dpiLength").value.trim() || "100-200",
         interval: $("dpiInterval").value.trim() || "10-20",
       },
-    });
+    }, sessionSnapshot(STATE.status));
     if (!res.ok) return toast(res.error || "Ошибка сохранения DPI-профиля", true);
     STATE.settings = res.settings;
+    acceptConfigStatus(res);
     toast(res.reloaded ? "DPI-профиль сохранён и применён" : "DPI-профиль сохранён");
   });
 
@@ -2350,12 +2425,13 @@ async function init() {
     if (tuningSaving) return toast("Дождитесь сохранения параметров балансера");
     if (tuningDirty && !await confirmAction("Импорт заменит несохранённые правки балансера. Продолжить?", "Импортировать")) return;
     if (!await confirmGameChange("Применить профиль")) return;
-    const res = await host.import_profile(parsed);
+    const res = await host.import_profile(parsed, sessionSnapshot(STATE.status));
     if (!res.ok) return toast(res.error || "Ошибка импорта профиля", true);
     if (res.settings) STATE.settings = res.settings;
     if (res.split_tun) STATE.split_tun = res.split_tun;
+    acceptConfigStatus(res);
     renderAuto();
-    renderSplitTun();
+    if (parsed.split_tun) renderSplitRules();
     toast(res.reloaded ? "Профиль импортирован и применён" : "Профиль импортирован");
   });
 
@@ -2376,11 +2452,10 @@ async function init() {
     if (!res?.ok) return toast(res?.error || "Ошибка импорта", true);
     STATE.nodes = res.nodes;
     STATE.subs = res.subs;
-    if (res.split_tun) STATE.split_tun = res.split_tun;
+    if (res.split_tun && res.rules_added) mergeImportedRules(res.split_tun);
     if (res.status) STATE.status = res.status;
     renderNodes();
     renderSubs();
-    renderSplitTun();
     const parts = [];
     if (res.subs_added) parts.push(`подписок +${res.subs_added}`);
     if (res.nodes_added) parts.push(`серверов +${res.nodes_added}`);

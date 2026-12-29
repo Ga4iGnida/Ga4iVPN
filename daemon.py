@@ -235,13 +235,13 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
     return merged_out
 
 
-def _save_catalog(nodes, subs=None):
+def _save_catalog(nodes, subs=None, *, split_tun=None):
     """Advance the UI revision only after a successful write under SUP.lock."""
     global _CATALOG_REVISION
     if subs is None:
         STORE.save_nodes(nodes)
     else:
-        STORE.save_catalog(nodes, subs)
+        STORE.save_catalog(nodes, subs, split_tun=split_tun)
     _CATALOG_REVISION += 1
 
 
@@ -471,7 +471,8 @@ def _validate_and_import_profile(body: dict[str, Any]) -> tuple[int, dict[str, A
         reloaded = False
         requested = STORE.get_settings()
         changed_core = any(requested.get(k) != prev_settings.get(k) for k in ("dpi", "tun_mtu", "ipv6_mode"))
-        if SUP.is_running() and (changed_core or split_changed):
+        apply_split = has_split and (SUP.split_pending or SUP.split_affects_active(prev_split, raw_split))
+        if SUP.is_running() and (changed_core or apply_split):
             res = SUP.reload_active()
             reloaded = bool(res.get("ok"))
             if not reloaded:
@@ -1105,23 +1106,32 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/split-tun":
             with SUP.lock:
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
+                body.pop("expected", None)
                 prev_split = STORE.get_split_tun()
                 try:
-                    saved = STORE.save_split_tun(body)
+                    saved = STORE.normalize_split_tun(body)
+                    if saved != prev_split:
+                        STORE.save_split_tun(saved)
                 except ValueError as exc:
                     return send_json(self, 400, {"ok": False, "error": str(exc)})
                 reloaded = False
-                if saved != prev_split and SUP.is_running():
+                if SUP.is_running() and (SUP.split_pending or SUP.split_affects_active(prev_split, saved)):
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))
                     if not reloaded:
                         STORE.save_split_tun(prev_split)
                         return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить Split-TUN"})
-            return send_json(self, 200, {"ok": True, "split_tun": saved, "reloaded": reloaded})
+                result = {"ok": True, "split_tun": saved, "reloaded": reloaded, "status": SUP.get_status()}
+            return send_json(self, 200, result)
 
         if path == "/api/settings":
             reloaded = False
             with SUP.lock:
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
+                body.pop("expected", None)
                 prev_settings = STORE.get_settings()
                 try:
                     SUP.save_settings(body)
@@ -1129,7 +1139,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 400, {"ok": False, "error": str(exc)})
                 core_keys = ("dpi", "tun_mtu", "ipv6_mode", "routing_profile", "ru_relay")
                 requested = STORE.get_settings()
-                if any(k in body and requested.get(k) != prev_settings.get(k) for k in core_keys) and SUP.is_running():
+                changed = {k for k in core_keys if k in body and requested.get(k) != prev_settings.get(k)}
+                if requested["routing_profile"] != "ru_relay":
+                    changed.discard("ru_relay")
+                if changed and SUP.is_running():
                     res = SUP.reload_active()
                     reloaded = bool(res.get("ok"))
                     if not reloaded:
@@ -1224,8 +1237,19 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     errors.append(_subscription_error(exc))
 
             with SUP.lock:
+                # Check all imported rules before persisting a partial server catalog.
+                old_split = STORE.get_split_tun()
+                split_merged, rules_added = merge_split_tun(old_split, extracted["rules"])
+                if rules_added:
+                    try:
+                        split_merged = STORE.normalize_split_tun(split_merged)
+                    except ValueError as exc:
+                        return send_json(self, 400, {"ok": False, "error": str(exc)})
+                    rules_added = sum(len(split_merged[key]) - len(old_split[key]) for key in old_split
+                                      if isinstance(old_split[key], list))
                 subs = STORE.get_subs()
                 nodes = STORE.get_nodes()
+                previous_nodes = list(nodes)
                 for surl, parsed in fetched:
                     target = next((s for s in subs if s.get("url") == surl), None)
                     if target != existing_subs.get(surl):
@@ -1246,12 +1270,13 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         existing_ids.add(n["id"])
                         nodes.append(dict(n, source_id="manual"))
                         nodes_added += 1
-                _save_catalog(nodes, subs)
-                split_merged, rules_added = merge_split_tun(STORE.get_split_tun(), extracted["rules"])
-                if rules_added:
-                    STORE.save_split_tun(split_merged)
-                SUP.sb_tag_map = {}
-                _reconcile_after_sub_sync(nodes)
+                _save_catalog(nodes, subs, split_tun=split_merged if rules_added else None)
+                if rules_added and SUP.is_running() and SUP.split_affects_active(old_split, split_merged):
+                    # Import never bounces the active connection just to apply new rules.
+                    SUP.split_pending = True
+                if nodes != previous_nodes:
+                    SUP.sb_tag_map = {}
+                    _reconcile_after_sub_sync(nodes)
                 return send_json(
                     self,
                     200,
@@ -1297,7 +1322,13 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200 if res.get("ok") else 400, res)
 
         if path == "/api/config/import":
-            code, payload = _validate_and_import_profile(body)
+            with SUP.lock:
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
+                body.pop("expected", None)
+                code, payload = _validate_and_import_profile(body)
+                if payload.get("ok"):
+                    payload["status"] = SUP.get_status()
             return send_json(self, code, payload)
 
         if path == "/api/client/watch":

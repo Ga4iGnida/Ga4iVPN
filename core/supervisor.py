@@ -89,6 +89,7 @@ class Supervisor:
         self._geo_next = 0.0
         self._geo_thread = None
         self._active_profile = "ru_direct"
+        self.split_pending = False
         self._active_relay_id: str | None = None
         self._active_split_mode = "full_tunnel"
         self._active_selector_tag = "Imported"
@@ -259,6 +260,7 @@ class Supervisor:
                 "node_group": (node.get("group") or "Imported") if node else "",
                 "node_protocol": (node.get("protocol") or "") if node else "",
                 "routing_profile": profile,
+                "split_pending": running and self.split_pending,
                 "split_mode": split_mode,
                 "relay_node_id": relay_id if profile == "ru_relay" else None,
                 "relay_node_name": (relay_node.get("name") or relay_id) if (profile == "ru_relay" and relay_node) else "",
@@ -465,6 +467,7 @@ class Supervisor:
             # Fast path: already running sing-box with identical routing profile/relay and switching Exit!
             if (
                 not force_cold
+                and not self.split_pending
                 and (not protected or (self.guard.active and relay_id))
                 and self.is_running()
                 and self.active_engine == "sing-box"
@@ -727,6 +730,7 @@ class Supervisor:
             self.active_node_id = node["id"]
             self.connection_source = source
             self._active_profile = routing_profile
+            self.split_pending = False
             self._active_relay_id = relay_id
             self._active_split_mode = split_mode
             self._active_selector_tag = selector_tag
@@ -1009,6 +1013,7 @@ class Supervisor:
             self.sb_tag_map = {}
             if not silent:
                 self._active_profile = self.store.get_settings().get("routing_profile") or "ru_direct"
+                self.split_pending = False
                 self._active_relay_id = None
                 self._active_selector_tag = "Imported"
                 self._relay_status = "idle"
@@ -1036,6 +1041,17 @@ class Supervisor:
             if route is not self._geo_route or not self.is_running():
                 raise ValueError("Подключение изменилось, повторите проверку")
         return lines
+
+    def split_affects_active(self, before: dict, after: dict) -> bool:
+        """Only restart for changes the running route builder actually uses."""
+        if before == after or self.guard.active or self.store.get_settings().get("kill_switch"):
+            return False
+
+        def active(split):
+            rules = effective_split_rules(split, self._active_profile, self._active_split_mode)
+            return rules if rules.get("enabled", True) else None
+
+        return active(before) != active(after)
 
     def reload_active(self, *, source: str = "reload") -> dict[str, Any]:
         with self.lock:

@@ -49,6 +49,11 @@ const mockHost = {
     }
     return structuredClone(sample);
   },
+  save_split_tun:async (draft, expected) => {
+    calls.push({draft, expected});
+    sample.split_tun = structuredClone(draft);
+    return structuredClone(sample);
+  },
   import_input:async () => {
     nodes.push({...nodes[0],id:"new",name:"Хельсинки",group:"Импорт",role:"relay"});
     sample.catalog_revision++;

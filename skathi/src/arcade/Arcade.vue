@@ -218,7 +218,7 @@
 
           <div class="row">
             <button class="btn btn-gold" id="saveSplitBtn">Сохранить Split-TUN</button>
-            <span class="hint">При сохранении активное подключение перезапустится.</span>
+            <span class="hint" id="splitSaveHint" role="status"></span>
           </div>
         </div>
         <div class="card">

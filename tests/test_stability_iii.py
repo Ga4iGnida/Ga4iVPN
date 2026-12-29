@@ -13,8 +13,10 @@ from core.supervisor import Supervisor
 
 class StabilityIII(unittest.TestCase):
     def test_roundtrip_preserves_manual_rules(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(store, "SPLIT_TUN_FILE", Path(tmp) / "rules.json"):
-            db = store.Store.__new__(store.Store)
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                store, DATA_DIR=Path(tmp), LOGS_DIR=Path(tmp)/"logs", RUNTIME_DIR=Path(tmp)/"runtime",
+                SPLIT_TUN_FILE=Path(tmp)/"rules.json"):
+            db = store.Store()
             base = dict(process_name=["Telegram.exe"], domain_suffix=["steamcommunity.com"])
             saved = db.save_split_tun(dict(**base, presets=["steam", "telegram", "steam"], route_overrides=[
                 dict(kind="domain", target="direct", value="SITE.RU"),
@@ -29,8 +31,8 @@ class StabilityIII(unittest.TestCase):
             self.assertEqual(db.save_split_tun(saved), {**store.default_split_tun(), **base})
 
     def test_invalid_quick_rules_do_not_write(self):
-        db = store.Store.__new__(store.Store)
-        with patch.object(store, "save_json") as save:
+        with patch.object(store, "ensure_dirs"), patch.object(store, "save_json") as save:
+            db = store.Store()
             for kind, value in [("ip", "::/0"), ("process", "regexp:.*exe"), ("process", "../x.exe"),
                                 ("domain", "*.ru"), ("suffix", "ru")]:
                 with self.assertRaises(ValueError):

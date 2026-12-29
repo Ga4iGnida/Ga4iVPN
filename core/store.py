@@ -358,7 +358,7 @@ def _validate_loopback_listen(value: Any, label: str) -> str:
 
 
 def _clamp_int(value: Any, lo: int, hi: int, label: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         raise ValueError(f"Неверное число для {label}")
     try:
         n = int(value)
@@ -595,29 +595,44 @@ class Store:
         old = load_json(self._catalog_backup, {})
         nodes = _records(self._catalog_backup, "id", old.get("nodes"))
         subs = _records(self._catalog_backup, "url", old.get("subs"))
+        try:
+            rules = self.normalize_split_tun(old["split_tun"]) if "split_tun" in old else None
+        except ValueError as exc:
+            raise ProfileError(self._catalog_backup) from exc
         save_json(NODES_FILE, nodes)
         save_json(SUBS_FILE, subs)
+        if rules is not None:
+            save_json(SPLIT_TUN_FILE, rules)
         self._finish_catalog()
 
-    def save_catalog(self, nodes: list[dict[str, Any]], subs: list[dict[str, Any]]) -> None:
-        """Commit nodes and subscription ownership together, even across a crash."""
+    def save_catalog(self, nodes: list[dict[str, Any]], subs: list[dict[str, Any]],
+                     *, split_tun: dict[str, Any] | None = None) -> None:
+        """Commit a subscription refresh or client import, even across a crash."""
         with self.lock:
             if self._catalog_backup.exists():
                 raise RuntimeError("Незавершённое обновление подписок. Перезапустите клиент для восстановления.")
             _records(NODES_FILE, "id", nodes)
             _records(SUBS_FILE, "url", subs)
-            old_nodes, old_subs = self.get_nodes(), self.get_subs()
-            if nodes == old_nodes:
-                if subs != old_subs:
-                    self.save_subs(subs)
+            old = {"nodes": self.get_nodes(), "subs": self.get_subs()}
+            writes = []
+            if nodes != old["nodes"]:
+                writes.append((NODES_FILE, nodes))
+            if subs != old["subs"]:
+                writes.append((SUBS_FILE, subs))
+            if split_tun is not None:
+                rules = self.normalize_split_tun(split_tun)
+                previous = self.get_split_tun()
+                if rules != previous:
+                    old["split_tun"] = previous
+                    writes.append((SPLIT_TUN_FILE, rules))
+            if len(writes) < 2:
+                for path, data in writes:
+                    save_json(path, data)
                 return
-            if subs == old_subs:
-                self.save_nodes(nodes)
-                return
-            save_json(self._catalog_backup, {"nodes": old_nodes, "subs": old_subs})
+            save_json(self._catalog_backup, old)
             try:
-                save_json(NODES_FILE, nodes)
-                save_json(SUBS_FILE, subs)
+                for path, data in writes:
+                    save_json(path, data)
                 self._finish_catalog()
             except Exception:
                 self._recover_catalog()
@@ -813,7 +828,10 @@ class Store:
 
     def save_split_tun(self, data: dict[str, Any]) -> dict[str, Any]:
         cur = self.normalize_split_tun(data)
-        save_json(SPLIT_TUN_FILE, cur)
+        with self.lock:
+            if self._catalog_backup.exists():
+                raise ProfileError(self._catalog_backup)
+            save_json(SPLIT_TUN_FILE, cur)
         return cur
 
     def get_state(self) -> dict[str, Any]:

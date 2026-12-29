@@ -27,10 +27,10 @@ export interface HostClient {
   import_input(text: string, group: string): Promise<ApiResult>;
   refresh_subs(): Promise<ApiResult>;
   route_check(host: string): Promise<ApiResult>;
-  save_split_tun(data: Record<string, unknown>): Promise<ApiResult>;
-  save_settings(data: Record<string, unknown>): Promise<ApiResult>;
+  save_split_tun(data: ApiResult, expected?: ApiResult): Promise<ApiResult>;
+  save_settings(data: ApiResult, expected?: ApiResult): Promise<ApiResult>;
   export_profile(): Promise<ApiResult>;
-  import_profile(data: Record<string, unknown>): Promise<ApiResult>;
+  import_profile(data: ApiResult, expected?: ApiResult): Promise<ApiResult>;
   set_autostart(enabled: boolean): Promise<ApiResult>;
   open_path(path: string): Promise<ApiResult>;
   is_window_hidden(): boolean;

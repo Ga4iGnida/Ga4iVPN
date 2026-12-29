@@ -143,3 +143,23 @@ class StoreRecoveryTests(unittest.TestCase):
         with self.assertRaises(store.ProfileError):
             self.db.initialize_profile()
         self.assertEqual(self.db.get_nodes(), [{"id":"kept"}])
+
+    def test_interrupted_client_import_recovers_nodes_subscriptions_and_rules(self):
+        before = self.db.save_split_tun({"domain_suffix":["old.example"]})
+        with patch.object(self.db, "_finish_catalog", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.db.save_catalog([{"id":"new"}], [{"url":"https://provider.test/new"}],
+                                 split_tun={"domain_suffix":["new.example"]})
+        self.assertEqual(self.db.get_split_tun()["domain_suffix"], ["new.example"])
+        with self.assertRaises(store.ProfileError):
+            self.db.save_split_tun({})
+        self.db.initialize_profile()
+        self.assertEqual(self.db.get_nodes(), [])
+        self.assertEqual(self.db.get_subs(), [])
+        self.assertEqual(self.db.get_split_tun(), before)
+
+    def test_invalid_rule_backup_does_not_replace_catalog(self):
+        self.db.save_nodes([{"id":"kept"}])
+        self.db._catalog_backup.write_text('{"nodes":[],"subs":[],"split_tun":{"mode":"bad"}}')
+        with self.assertRaises(store.ProfileError):
+            self.db.initialize_profile()
+        self.assertEqual(self.db.get_nodes(), [{"id":"kept"}])

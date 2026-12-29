@@ -224,10 +224,13 @@ const host = {
   import_input: (text: string, group: string) => daemonCall("POST", "/api/import", {text, group}, 25000),
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),
   route_check: (host: string) => daemonCall("POST", "/api/route-check", {host}, 25000),
-  save_split_tun: (data: Record<string,unknown>) => daemonCall("POST", "/api/split-tun", data, 20000),
-  save_settings: (data: Record<string,unknown>) => daemonCall("POST", "/api/settings", data, 45000),
+  save_split_tun: (data: Record<string,unknown>, expected?: Record<string,unknown>) =>
+    daemonCall("POST", "/api/split-tun", {...data, expected}, 45000),
+  save_settings: (data: Record<string,unknown>, expected?: Record<string,unknown>) =>
+    daemonCall("POST", "/api/settings", {...data, expected}, 45000),
   export_profile: () => daemonCall("GET", "/api/config/export", undefined, 10000),
-  import_profile: (data: Record<string,unknown>) => daemonCall("POST", "/api/config/import", data, 20000),
+  import_profile: (data: Record<string,unknown>, expected?: Record<string,unknown>) =>
+    daemonCall("POST", "/api/config/import", {...data, expected}, 45000),
   set_autostart: (enabled: boolean) => daemonCall("POST", "/api/autostart", { enabled }, 5000),
   open_path: (path: string) => daemonCall("POST", "/api/open-path", { path }, 5000),
   is_window_hidden: () => windowHidden,

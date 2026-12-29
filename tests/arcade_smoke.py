@@ -75,6 +75,29 @@ def check_settings(page, screenshots):
     assert page.evaluate("qa.calls.length") == 1
 
 
+def check_routes(page):
+    page.click("[data-open=split]")
+    page.fill("#stDomains", "draft.example")
+    page.select_option("#routingProfile", "ru_relay")
+    page.fill("#relayChainMtu", "1280")
+    page.evaluate("applyConnRule({host:'first.example'},'direct')")
+    assert page.evaluate("qa.calls.at(-1).draft.domain_suffix") == ["example.org"]
+    assert page.evaluate("qa.calls.at(-1).expected.session_id") == "fixture"
+    assert page.input_value("#stDomains") == "draft.example"
+    page.locator("#routeOverrides .chip").first.click()
+    page.evaluate("applyConnRule({host:'second.example'},'proxy')")
+    assert "first.example" not in page.inner_text("#routeOverrides")
+    assert "second.example" in page.inner_text("#routeOverrides")
+    assert page.input_value("#relayChainMtu") == "1280"
+    page.evaluate("""() => mergeImportedRules({...STATE.split_tun,
+        domain_suffix:['example.org', 'import.example'], countries:['de']})""")
+    assert page.input_value("#stDomains") == "draft.example\nimport.example"
+    page.click("#saveSplitBtn")
+    assert page.evaluate("qa.calls.at(-1).draft.countries") == ["de"]
+    assert len(page.evaluate("qa.calls.at(-1).draft.route_overrides")) == 1
+    assert page.input_value("#routingProfile") == "ru_relay"
+
+
 def check_catalog(page):
     page.keyboard.press("Control+f")
     page.locator(".toggle-group").first.click()
@@ -143,6 +166,7 @@ def main():
             assert page.evaluate("document.fonts.check('16px Russo') && document.fonts.check('10px Arcade')")
             check_layout(page, args.screenshots)
             check_settings(page, args.screenshots)
+            check_routes(page)
             check_catalog(page)
             assert not errors, errors
             print("Offline Arcade checks passed at 760, 980, 1200 and 2560 px")
