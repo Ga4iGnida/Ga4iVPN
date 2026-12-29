@@ -180,6 +180,8 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
             prev = updated.get(nid, {})
             if prev.get("via_relay_id") != res.get("via_relay_id"):
                 prev = {}
+                hist.pop(nid, None)
+                stats.pop(nid, None)
             merged = dict(res)
             if keep_services_on_quick and not res.get("services") and prev.get("services"):
                 merged["services"] = prev["services"]
@@ -608,8 +610,10 @@ def _auto_probe(node_id: str, session: str) -> None:
                 if (SUP._stop_watchdog.is_set() or SUP._session_id != session
                         or SUP.active_node_id != node_id or not SUP.is_running()):
                     return
-                auto = STORE.get_settings()["auto_switch"]
-                last = SUP.last_probe_map.get(node_id, {})
+                settings = STORE.get_settings()
+                auto = settings["auto_switch"]
+                last = SUP.probe_for_route(node_id, settings.get("routing_profile"),
+                                           (settings.get("ru_relay") or {}).get("relay_node_id"))
             game = SUP._game(auto)
             checked = last.get("checked_at")
             fresh = isinstance(checked, (int, float)) and 0 <= time.time() - checked < 30
@@ -640,7 +644,10 @@ SUP.external_probe_fn = lambda node_ids, full_services, perf_check=False: run_pr
 
 
 def _sanitized_nodes() -> list[dict[str, Any]]:
-    return [sanitize_node(n, SUP.last_probe_map.get(n["id"], {})) for n in STORE.get_nodes()]
+    settings = STORE.get_settings()
+    profile = settings.get("routing_profile")
+    relay = (settings.get("ru_relay") or {}).get("relay_node_id")
+    return [sanitize_node(n, SUP.probe_for_route(n["id"], profile, relay)) for n in STORE.get_nodes()]
 
 
 def _public_settings() -> dict[str, Any]:
@@ -1160,12 +1167,17 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             SUP._chain_error = res.get("error") or "Ошибка запуска RU Relay"
                             SUP._relay_status = "error"
                             SUP._emit_status()
+                            return send_json(self, 400, {"ok": False, "error": SUP._chain_error,
+                                "settings": _public_settings(), "status": SUP.get_status(), "nodes": _sanitized_nodes()})
                         else:
                             SUP.save_settings({k: prev_settings[k] for k in core_keys if k in prev_settings})
                         return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить настройки ядра"})
             if int(body.get("sub_refresh_hours") or 0) > 0:
                 SUP.start_background_balancer()
-            return send_json(self, 200, {"ok": True, "settings": _public_settings(), "reloaded": reloaded, "status": SUP.get_status()})
+            result = {"ok": True, "settings": _public_settings(), "reloaded": reloaded, "status": SUP.get_status()}
+            if changed.intersection(("routing_profile", "ru_relay")):
+                result["nodes"] = _sanitized_nodes()
+            return send_json(self, 200, result)
 
         if path == "/api/autostart":
             enabled = body.get("enabled")

@@ -740,9 +740,9 @@ function renderHero() {
   const blocked = STATE.daemonUp && !online && st.kill_switch_active;
   $("liveState").classList.toggle("ready", !!(STATE.daemonUp && !blocked && (dev || tunReady)));
   $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : blocked ? "Сеть заблокирована" : dev ? "DEV Proxy" : tunReady ? "TUN доступен" : "Нет прав для TUN";
-  const selected = STATE.nodes.find(n => n.id === st.node_id) || (!online && STATE.nodes[0]);
   const name = $("activeNodeName");
   const isRelayMode = st.routing_profile === "ru_relay";
+  const selected = STATE.nodes.find(n => n.id === st.node_id) || (!online && !isRelayMode && STATE.nodes[0]);
   const displayNodeName = (n) => {
     if (!n) return "";
     const nm = n.name || n.id || "Без имени";
@@ -755,7 +755,7 @@ function renderHero() {
   } else if (isRelayMode) {
     const rNode = STATE.nodes.find(n => n.id === st.relay_node_id);
     const rName = rNode ? displayNodeName(rNode) : (st.relay_node_name || "не выбран");
-    const eName = selected ? displayNodeName(selected) : (st.node_name || "выберите Exit");
+    const eName = selected ? displayNodeName(selected) : (st.node_id && st.node_name || "выберите Exit");
     name.textContent = `${rName} → ${eName}`;
   } else {
     name.textContent = selected ? displayNodeName(selected) : (st.node_name || "Выберите сервер");
@@ -2404,11 +2404,17 @@ async function init() {
         chain_mtu: mtu,
       }}),
     }, sessionSnapshot(STATE.status));
+    if (res.settings) {
+      connectionRevision++;
+      STATE.settings = res.settings;
+      if (res.status) STATE.status = res.status;
+      renderRoutingMode();
+      if (res.nodes) {
+        STATE.nodes = res.nodes;
+        renderNodes();
+      } else renderHero();
+    }
     if (!res.ok) return toast(res.error || "Не удалось сохранить режим маршрутизации", true);
-    STATE.settings = res.settings;
-    if (res.status) STATE.status = res.status;
-    renderRoutingMode();
-    renderHero();
     toast(res.reloaded ? "Режим маршрутизации сохранён и применён" : "Режим маршрутизации сохранён");
   });
 

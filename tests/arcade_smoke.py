@@ -142,10 +142,11 @@ def check_warnings(page, screenshots):
     page.evaluate("""async () => {
         qa.sample.ok = true;
         Object.assign(qa.sample.status, {kill_switch:false,kill_switch_active:false,
-            chain_error:'<bad> ' + 'x'.repeat(500)});
+            node_id:null,relay_node_id:'node0',chain_error:'<bad> ' + 'x'.repeat(500)});
         await pollStatus();
     }""")
     assert "RU Relay · <bad>" in alert.inner_text()
+    assert page.inner_text("#activeNodeName") == "Хельсинки → выберите Exit"
     assert not alert.locator("bad").count()
     assert alert.bounding_box()["width"] <= 760
     alert.click()

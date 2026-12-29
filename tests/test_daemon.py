@@ -180,6 +180,24 @@ class SubscriptionTests(DaemonHarness):
 
 
 class CachedSelectionTests(DaemonHarness):
+    def test_route_changes_do_not_mix_latency_availability_or_service_results(self):
+        nid = self.initial["id"]
+        nodes = [dict(self.initial, id="relay", role="relay"), self.initial]
+        self.db.save_nodes(nodes)
+        self.env["_merge_probes"]({nid:{"http204_ok":True, "http204_ms":20,
+                                         "services":[{"id":"gpt", "ok":True}]}})
+        result = self.post("settings", routing_profile="ru_relay", ru_relay={"relay_node_id":"relay"})
+        self.assertEqual(result["status"]["node_id"], nid)
+        self.assertEqual(result["status"]["active_probe"], {})
+        self.assertEqual(result["nodes"][1]["probe"], {})
+        self.assertEqual(supervisor.Supervisor(self.db).get_status()["active_probe"], {})
+        sample = self.env["_merge_probes"]({nid:{"http204_ok":True, "http204_ms":110, "via_relay_id":"relay"}})[nid]
+        self.assertNotIn("services", sample)
+        self.assertEqual(sample["stability"]["avg_ms_24h"], 110)
+        self.assertEqual(sample["stability"]["samples_24h"], 1)
+        self.assertEqual(self.env["_sanitized_nodes"]()[1]["probe"]["http204_ms"], 110)
+        self.assertEqual(self.post("settings", routing_profile="ru_direct")["nodes"][1]["probe"], {})
+
     def test_idle_probes_and_subscription_writes_preserve_saved_choice_until_removal(self):
         chosen = self.initial["id"]
         nodes = [dict(self.initial, id="first", source_id="manual"), self.initial]

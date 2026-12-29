@@ -190,6 +190,32 @@ class RelayTests(unittest.TestCase):
         self.sup._run_probe = Mock()
         self.sup._balance_once(self.sup._generation, True, True)
         self.sup._run_probe.assert_not_called()
+        status = self.sup.get_status()
+        self.assertIsNone(status["node_id"])
+        self.assertIn("Exit", status["chain_error"])
+        self.assertFalse(self.sup.start(source="startup")["ok"])
+        self.sup._spawn_core.assert_not_called()
+
+    def test_idle_choice_and_startup_skip_relay_and_honor_exit_labels(self):
+        self.sup._selected_node_id = "r"
+        self.assertEqual(self.sup.get_status()["node_id"], "e")
+        self.other["role"] = "exit"
+        self.assertEqual(self.sup.get_status()["node_id"], "other")
+        self.sup._spawn_core.return_value = {"ok": True}
+        self.assertTrue(self.sup.start(source="startup")["ok"])
+        self.assertEqual(self.sup.active_node_id, "other")
+        self.assertEqual(self.sup._active_relay_id, "r")
+
+    def test_missing_relay_has_no_suggested_direct_node_and_recovers_on_reselection(self):
+        self.settings["ru_relay"]["relay_node_id"] = "gone"
+        self.assertIsNone(self.sup.get_status()["node_id"])
+        self.assertFalse(self.sup.start()["ok"])
+        self.sup._spawn_core.assert_not_called()
+        self.sup._chain_error = "Old failed connection"
+        self.sup.save_settings({"ru_relay":{"relay_node_id":"r"}})
+        status = self.sup.get_status()
+        self.assertEqual(status["chain_error"], "")
+        self.assertEqual(status["node_id"], "e")
 
     def test_removed_relay_cancels_pending_recovery(self):
         self.online()

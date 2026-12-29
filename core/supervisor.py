@@ -49,6 +49,16 @@ def _safe_log_text(text: str) -> str:
     return _SENSITIVE_LOG.sub("[скрыто]", text.replace("\r", " ").replace("\n", " "))
 
 
+def _relay_exits(nodes, relay, required_engine=None):
+    marked = any(n.get("role") == "exit" for n in nodes)
+    for node in nodes:
+        if node.get("role") == "relay" or (marked and node.get("role") != "exit"):
+            continue
+        engine = relay_engine(relay, node)
+        if engine and (not required_engine or engine == required_engine):
+            yield node
+
+
 class Supervisor:
     """Single-TUN dual-core supervisor managing sing-box.exe and xray.exe."""
 
@@ -237,23 +247,46 @@ class Supervisor:
         commit = self._committing
         return commit[1] if commit else self.get_status()
 
+    def probe_for_route(self, node_id, profile, relay_id):
+        sample = self.last_probe_map.get(node_id, {})
+        if profile == "ru_relay":
+            return sample if relay_id and sample.get("via_relay_id") == relay_id else {}
+        return {} if sample.get("via_relay_id") else sample
+
+    def _offline_choice(self, nodes, settings):
+        """One choice for the disconnected display, tray and unattended startup."""
+        if not nodes:
+            return None, ""
+        if settings.get("routing_profile") == "ru_relay":
+            rid = (settings.get("ru_relay") or {}).get("relay_node_id")
+            relay = next((n for n in nodes if n["id"] == rid), None)
+            if not relay:
+                return None, "Выберите промежуточный сервер RU Relay"
+            nodes = list(_relay_exits(nodes, relay))
+            if not nodes:
+                return None, "Нет совместимого Exit. Проверьте роли серверов и поддержку общего ядра"
+        selected = self.active_node_id or self._selected_node_id
+        return next((n for n in nodes if n["id"] == selected), nodes[0]), ""
+
     def get_status(self) -> dict[str, Any]:
         with self.lock:
             running = self.is_running()
             nodes = self.store.get_nodes()
-            node = next((n for n in nodes if n["id"] == self.active_node_id), None)
-            if not node and not running:
-                node = next((n for n in nodes if n["id"] == self._selected_node_id), None)
-            if not node and not running and nodes:
-                node = nodes[0]
+            settings = self.store.get_settings()
+            issue = ""
+            if running:
+                node = next((n for n in nodes if n["id"] == self.active_node_id), None)
+            else:
+                node, issue = self._offline_choice(nodes, settings)
             node_id = node.get("id") if node else (self.active_node_id if running else None)
             node_name = self._node_label(node, nodes) if node else ("Удалённый сервер" if running else "Нет нод")
-            active_probe = dict(self.last_probe_map.get(node_id, {})) if node_id else {}
-            settings = self.store.get_settings()
+            if issue:
+                node_name = "Выберите Exit"
             auto = settings.get("auto_switch") or {}
             profile = self._active_profile if running else (settings.get("routing_profile") or "ru_direct")
             rr = settings.get("ru_relay") or {}
             relay_id = self._active_relay_id if running else rr.get("relay_node_id")
+            active_probe = dict(self.probe_for_route(node_id, profile, relay_id)) if node_id else {}
             relay_node = next((n for n in nodes if n["id"] == relay_id), None) if relay_id else None
             split_mode = self._active_split_mode if running else (rr.get("split_mode") or "full_tunnel")
             return {
@@ -280,7 +313,7 @@ class Supervisor:
                 "relay_node_name": (relay_node.get("name") or relay_id) if (profile == "ru_relay" and relay_node) else "",
                 "relay_status": self._relay_status if profile == "ru_relay" else "idle",
                 "exit_status": self._exit_status if profile == "ru_relay" else "idle",
-                "chain_error": self._chain_error if profile == "ru_relay" else "",
+                "chain_error": (self._chain_error or issue) if profile == "ru_relay" else "",
                 "relay_probe": dict(self.last_relay_probe) if profile == "ru_relay" else {},
                 "status_msg": self.last_status_msg,
                 "is_admin": is_admin(),
@@ -424,14 +457,17 @@ class Supervisor:
 
             if self._stop_watchdog.is_set():
                 return {"ok": False, "error": "Демон завершает работу"}
-            if not node_id:
-                selected = self._selected_node_id
-                node_id = selected if any(n["id"] == selected for n in nodes) else nodes[0]["id"]
-            node = next((n for n in nodes if n["id"] == node_id), None)
-            if not node:
-                return {"ok": False, "error": "Сервер больше не доступен"}
-
             settings = self.store.get_settings()
+            if node_id:
+                node = next((n for n in nodes if n["id"] == node_id), None)
+                if not node:
+                    return {"ok": False, "error": "Сервер больше не доступен"}
+            else:
+                node, issue = self._offline_choice(nodes, settings)
+                if not node:
+                    return {"ok": False, "error": issue}
+                node_id = node["id"]
+
             routing_profile = settings.get("routing_profile") or "ru_direct"
             rr = settings.get("ru_relay") or {}
             protected = self.guard.active or settings.get("kill_switch") is True
@@ -1172,7 +1208,9 @@ class Supervisor:
                 self._release_guard()
             if changed.intersection(("routing_profile", "ru_relay")):
                 self.last_relay_probe = {}
-                self.last_probe_map = {}
+                if not self.is_running():
+                    self._chain_error = ""
+                    self._relay_status = self._exit_status = "idle"
             if "auto_switch" in changed:
                 if after["auto_switch"].get("enabled"):
                     self._ensure_watchdog()
@@ -1583,14 +1621,8 @@ class Supervisor:
             if is_relay_mode:
                 nodes = self.store.get_nodes()
                 relay_obj = next((n for n in nodes if n["id"] == relay_id_now), None)
-                explicit = any(n.get("role") == "exit" for n in nodes)
-                scan = []
-                for n in nodes:
-                    if n.get("role") == "relay" or (explicit and n.get("role") != "exit"):
-                        continue
-                    engine = relay_engine(relay_obj, n)
-                    if engine and (not nid or auto.get("allow_cross_engine", True) or engine == self.active_engine):
-                        scan.append(n)
+                required = self.active_engine if nid and not auto.get("allow_cross_engine", True) else None
+                scan = list(_relay_exits(nodes, relay_obj, required))
             else:
                 scan = [n for n in self.store.get_nodes()
                         if not nid or auto.get("allow_cross_engine", True) or n.get("engine") == self.active_engine]
