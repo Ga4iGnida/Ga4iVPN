@@ -265,6 +265,29 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def _check_json_tree(value: Any, depth: int = 0) -> None:
+    # json.loads can decode much deeper inputs than deepcopy (the profile cache).
+    if depth > 128:
+        raise ValueError("Слишком много уровней вложенности JSON")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str):
+                key.encode("utf-8")
+            _check_json_tree(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_json_tree(item, depth + 1)
+    elif isinstance(value, str):
+        # A valid escaped UTF-16 pair is already a single character after loads.
+        value.encode("utf-8")
+
+
+def parse_json(text: str) -> Any:
+    data = json.loads(text, parse_constant=_invalid_constant, parse_float=_finite_float)
+    _check_json_tree(data)
+    return data
+
+
 def _read_json(path: Path, default: Any) -> Any:
     st = path.stat()
     sig = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -274,7 +297,7 @@ def _read_json(path: Path, default: Any) -> Any:
     with path.open(encoding="utf-8-sig") as fh:
         # Another service can atomically replace a file between stat and open.
         st = os.fstat(fh.fileno())
-        parsed = json.load(fh, parse_constant=_invalid_constant, parse_float=_finite_float)
+        parsed = parse_json(fh.read())
     if not isinstance(parsed, type(default)):
         raise ProfileError(path)
     _JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(parsed))
@@ -317,6 +340,7 @@ def load_json(path: Path, default: Any) -> Any:
 
 def save_json(path: Path, data: Any, *, create: bool = False) -> None:
     with _STORE_LOCK:
+        _check_json_tree(data)
         ensure_dirs()
         fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
         tmp = Path(tmp_name)

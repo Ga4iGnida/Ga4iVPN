@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from .store import DAEMON_PORT, PROBE_PORT, DATA_DIR, ensure_dirs
+from .store import DAEMON_PORT, PROBE_PORT, DATA_DIR, ensure_dirs, parse_json
 
 DAEMON_HOST = "127.0.0.1"
 PROBE_HOST = "127.0.0.1"
@@ -91,7 +91,7 @@ def host_ok(host_header: str | None, port: int) -> bool:
 
 
 def auth_ok(header: str | None, token: str) -> bool:
-    if not header or not token:
+    if not header or not token or not header.isascii() or not token.isascii():
         return False
     return hmac.compare_digest(header, f"Bearer {token}")
 
@@ -109,18 +109,23 @@ def send_json(handler: BaseHTTPRequestHandler, code: int, payload: dict[str, Any
 
 
 def read_json_body(handler: BaseHTTPRequestHandler, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
-    raw_len = handler.headers.get("Content-Length", "0")
+    raw_len = handler.headers.get("Content-Length", "0").strip()
+    if not raw_len.isascii() or not raw_len.isdigit():
+        raise ValueError("Некорректный Content-Length")
     try:
-        ln = int(raw_len or "0")
+        ln = int(raw_len)
     except ValueError as exc:
         raise ValueError("Некорректный Content-Length") from exc
-    if ln < 0 or ln > max_bytes:
+    if ln > max_bytes:
         raise ValueError("Слишком большой запрос")
     if ln == 0:
         return {}
+    raw = handler.rfile.read(ln)
+    if len(raw) != ln:
+        raise ValueError("Получен неполный запрос")
     try:
-        data = json.loads(handler.rfile.read(ln).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = parse_json(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise ValueError("Некорректный JSON") from exc
     if not isinstance(data, dict):
         raise ValueError("Ожидался JSON-объект")

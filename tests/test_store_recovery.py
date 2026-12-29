@@ -128,7 +128,7 @@ class StoreRecoveryTests(unittest.TestCase):
         os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
         os.replace(replacement, store.NODES_FILE)
         self.assertEqual(self.db.get_nodes()[0]["id"], "b")
-        with patch.object(store.json, "load", side_effect=AssertionError("unexpected cache miss")):
+        with patch.object(store, "parse_json", side_effect=AssertionError("unexpected cache miss")):
             self.assertEqual(self.db.get_nodes()[0]["id"], "b")
 
     def test_simultaneous_first_write_keeps_the_existing_profile(self):
@@ -140,6 +140,18 @@ class StoreRecoveryTests(unittest.TestCase):
             self.assertTrue(self.db.get_settings()["kill_switch"])
         self.assertTrue(self.db.get_settings()["kill_switch"])
         self.assertFalse(list(self.root.glob("*.tmp")))
+
+    def test_invalid_unicode_or_deep_json_does_not_replace_a_valid_catalog(self):
+        self.db.save_nodes([{"id":"keep"}])
+        before = store.NODES_FILE.read_bytes()
+        nested = {}
+        for _ in range(160):
+            nested = {"next":nested}
+        for bad in (nested, {"\udfff":0}, {"name":"\ud800"}):
+            with self.assertRaises(ValueError):
+                self.db.save_nodes([{"id":"broken", **bad}])
+            self.assertEqual(store.NODES_FILE.read_bytes(), before)
+            self.assertEqual(self.db.get_nodes(), [{"id":"keep"}])
 
     def test_nonfinite_json_does_not_replace_a_valid_profile(self):
         self.db.save_nodes([{"id":"a"}])
