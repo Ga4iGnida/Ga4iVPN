@@ -212,6 +212,7 @@ class BalancerTests(unittest.TestCase):
         self.sup._balance_once(self.sup._generation, True, False)
         self.sup.start.assert_not_called()
         self.assertEqual(self.sup._game_hold, "Game.exe")
+        self.sup._run_probe.assert_called_once_with(list("abcd"), full_services=False, perf_check=False)
 
     @patch("core.supervisor.running_game", return_value="Game.exe")
     def test_game_allows_recovery_after_confirmed_loss(self, game):
@@ -264,7 +265,7 @@ class BalancerTests(unittest.TestCase):
         self.assertFalse(sup.get_status()["balancer"]["compare_after_game"])
         self.assertEqual(sup._last_compare_ts, 345)
 
-    @patch("core.supervisor.running_game", side_effect=["", "Game.exe"])
+    @patch("core.supervisor.running_game", side_effect=["", "", "Game.exe"])
     def test_late_game_restores_the_original_deadline(self, game):
         self.online()
         self.auto.update(game_mode=True)
@@ -276,6 +277,7 @@ class BalancerTests(unittest.TestCase):
             self.assertTrue(self.sup._comparison_due(self.auto))
             self.assertEqual(self.sup._game_hold, "Game.exe")
         self.sup.start.assert_not_called()
+        self.assertTrue(self.sup._run_probe.call_args.kwargs["perf_check"])
 
     def test_saving_unchanged_parameters_keeps_active_scan(self):
         self.online()
@@ -292,6 +294,77 @@ class BalancerTests(unittest.TestCase):
         name = Path(sys.executable).name
         self.assertEqual(running_game([name.upper()]).lower(), name.lower())
         self.assertIsNone(running_game(["ga4i-no-such-game-2.13.3.exe"]))
+
+    @patch("core.supervisor.time.monotonic", return_value=300)
+    def test_billy_retries_an_interrupted_comparison_on_the_next_health_check(self, clock):
+        self.online()
+        self.auto.update(interval_sec=45, compare_interval_sec=300)
+        sup = self.sup
+        samples = [{"a":probe(300)}, {"b":probe(80)}, {"a":probe(300), "b":probe(80)}]
+        for stage in range(len(samples)):
+            with self.subTest(stage=stage):
+                clock.return_value = 300
+                sup._last_balance_mono = 300
+                sup._last_compare_ts = 0
+                sup.start = Mock(return_value={"ok":True})
+                sup._run_probe = Mock(side_effect=samples[:stage] + [None] + samples)
+                self.tick()
+                sup.start.assert_not_called()
+                self.assertEqual(sup._consecutive_fails, 0)
+                self.assertEqual(sup._last_compare_ts, 0)
+                self.assertIn("Служба замеров", sup._balancer_last_action)
+                self.assertIsNone(sup._scan)
+                for now in range(305, 345, 5):
+                    clock.return_value = now
+                    self.assertEqual(sup._balancer_schedule(self.auto, True),
+                                     dict(check_in_sec=345-now, compare_in_sec=345-now))
+                clock.return_value = 345
+                self.tick()
+                sup.start.assert_called_once_with("b", source="balancer.fastest")
+                self.assertEqual(sup._last_compare_ts, 345)
+
+    @patch("core.supervisor.time.monotonic", return_value=300)
+    def test_warning_on_the_deadline_does_not_skip_the_next_comparison(self, clock):
+        self.online()
+        self.auto.update(interval_sec=45, compare_interval_sec=300, fail_threshold=2)
+        sup = self.sup
+        sup._last_balance_mono = 300
+        sup._last_compare_ts = 0
+        sup.start = Mock(return_value={"ok":True})
+        sup._run_probe = Mock(side_effect=[{"a":probe(510)}, {"a":probe(300)}, {"b":probe(80)},
+                                           {"a":probe(300), "b":probe(80)}])
+        self.tick()
+        sup.start.assert_not_called()
+        self.assertEqual(sup._consecutive_fails, 1)
+        self.assertEqual(sup._comparison_wake(self.auto, 305), 40)
+        clock.return_value = 345
+        self.tick()
+        sup.start.assert_called_once_with("b", source="balancer.fastest")
+
+    @patch("core.supervisor.time.monotonic", return_value=300)
+    def test_empty_probe_response_is_not_a_server_outage_and_failed_confirmation_can_retry(self, clock):
+        self.online()
+        self.auto.update(interval_sec=45, compare_interval_sec=300)
+        sup = self.sup
+        sup._last_balance_mono = 300
+        sup._last_compare_ts = 0
+        sup.start = Mock()
+        sup.external_probe_fn = Mock(return_value={"ok":True, "results":{}})
+        self.tick()
+        self.assertEqual(sup._consecutive_fails, 0)
+        self.assertEqual(sup._comparison_wake(self.auto, 305), 40)
+        clock.return_value = 345
+        sup._run_probe = Mock(side_effect=[{"a":probe(126)}, {"b":probe(106)},
+                                           {"a":probe(126), "b":probe(106)}, None])
+        self.tick()
+        sup.start.assert_not_called()
+        self.assertIn("не подтверждено", sup._balancer_last_action)
+        self.assertEqual(sup._comparison_wake(self.auto, 350), 40)
+        sup._session_id = "new"
+        sup._generation += 1
+        sup._last_compare_ts = 349
+        sup._probe_unavailable(sup._generation - 1, 0)
+        self.assertEqual(sup._last_compare_ts, 349)
 
     def test_compare_healthy_nodes_only_on_deadline(self):
         self.online()

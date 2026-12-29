@@ -240,10 +240,7 @@ class Supervisor:
         if self._balancer_state in ("checking", "switching"):
             return schedule
         now = time.monotonic()
-        try:
-            interval = max(15, int(auto.get("interval_sec", 45)))
-        except (TypeError, ValueError, OverflowError):
-            interval = 45
+        interval = self._check_interval(auto)
         check = 0 if self._deep_check_due or self._balancer_force else self._last_balance_mono + interval - now
         comparison = self._comparison_wake(auto, now)
         if comparison is not None:
@@ -1296,7 +1293,10 @@ class Supervisor:
             res = self.external_probe_fn(node_ids, full_services)
         if not isinstance(res, dict) or res.get("ok") is False:
             return None
-        return res.get("results") or {}
+        results = res.get("results")
+        if not isinstance(results, dict) or (node_ids and not results):
+            return None
+        return results
 
     def _is_degraded(self, p: dict[str, Any], auto: dict[str, Any]) -> tuple[bool, str]:
         ms = p.get("http204_ms")
@@ -1538,10 +1538,7 @@ class Supervisor:
                 self._log("Настройки снова доступны, фоновые проверки возобновлены")
                 profile_error = False
             auto = settings.get("auto_switch") or {}
-            try:
-                interval = min(threading.TIMEOUT_MAX, max(15, int(auto.get("interval_sec", 45))))
-            except (TypeError, ValueError, OverflowError):
-                interval = 45
+            interval = self._check_interval(auto)
             sub_hours = int(settings.get("sub_refresh_hours") or 0)
             wait_sec = 5.0 if (self._should_be_connected or sub_hours > 0) else interval
             woke = self._balancer_wake.wait(min(wait_sec, interval))
@@ -1588,6 +1585,13 @@ class Supervisor:
                         self._emit_status()
 
     @staticmethod
+    def _check_interval(auto: dict[str, Any]) -> float:
+        try:
+            return min(threading.TIMEOUT_MAX, max(15, int(auto.get("interval_sec", 45))))
+        except (TypeError, ValueError, OverflowError):
+            return 45
+
+    @staticmethod
     def _compare_interval(auto: dict[str, Any]) -> int:
         value = auto.get("compare_interval_sec")
         return value if isinstance(value, int) and 60 <= value <= 3600 else 300
@@ -1602,14 +1606,27 @@ class Supervisor:
         return remaining is not None and remaining <= 0
 
     def _comparison_wake(self, auto: dict[str, Any], now: float) -> float | None:
-        """A deferred comparison is still due, but wakes only once during a game.
+        """A postponed search must not wake on every 5-second recovery tick."""
+        remaining = self._comparison_remaining(auto, now)
+        if remaining is not None and self._last_balance_mono >= self._last_compare_ts + self._compare_interval(auto):
+            if self._game_hold:
+                return None
+            if self._balancer_state == "degraded":
+                return self._last_balance_mono + self._check_interval(auto) - now
+        return remaining
 
-        After the first light check at that deadline, wait for the next regular
-        health check. Otherwise every 5-second recovery tick would probe the VPN.
-        """
-        if self._game_hold and self._last_balance_mono >= self._last_compare_ts + self._compare_interval(auto):
-            return None
-        return self._comparison_remaining(auto, now)
+    def _probe_unavailable(self, generation: int, previous_compare: float, *, confirming=False) -> None:
+        with self.lock:
+            if generation != self._generation:
+                return
+            # A local service failure is neither a failed VPN server nor a
+            # completed comparison. Retry overdue work on the next health check.
+            self._last_compare_ts = previous_compare
+            self._last_balance_mono = time.monotonic()
+            self._balancer_state = "degraded"
+            note = " · переключение не подтверждено" if confirming else ""
+            self._set_balancer_action("Служба замеров недоступна" + note, record=True)
+            self._emit_status()
 
     def _balance_once(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         try:
@@ -1681,12 +1698,7 @@ class Supervisor:
             # Recheck a failed deep sample on the next tick to respect fail_threshold.
             current_map = self._run_probe([nid], full_services=deep, perf_check=deep and perf)
             if current_map is None:
-                with self.lock:
-                    if generation == self._generation:
-                        self._balancer_state = "degraded"
-                        self._set_balancer_action("Служба замеров недоступна", record=True)
-                        self._emit_status()
-                return
+                return self._probe_unavailable(generation, previous_compare)
             current = current_map.get(nid, {})
             policy = auto if deep else {**auto, "mode": "fastest"}
             bad, reason = self._is_degraded(current, policy)
@@ -1709,6 +1721,8 @@ class Supervisor:
                     due = mode == "rotate" or compare
                 cause = reason if bad else "ротация" if mode == "rotate" else "плановый поиск"
                 if not ready or not due:
+                    if compare and not due:
+                        self._last_compare_ts = previous_compare
                     self._balancer_last_run = int(time.time())
                     self._balancer_state = "degraded" if bad else "ok"
                     text = self._metric(current)
@@ -1737,13 +1751,16 @@ class Supervisor:
         if current is not None and results is not None:
             results = {**results, nid: current}
         if results is None:
+            return self._probe_unavailable(generation, previous_compare)
+        initial_204 = results
+        # A game can start while the cheap pass is running. Stop before any
+        # service checks or speed downloads, unless the active route is down.
+        if nid and (nid not in results or results[nid].get("http204_ok")) and (game := self._game(auto)):
             with self.lock:
                 if generation == self._generation:
-                    self._balancer_state = "degraded"
-                    self._set_balancer_action("Служба замеров недоступна", record=True)
-                    self._emit_status()
+                    self._last_compare_ts = previous_compare
+                    self._hold_game(game, results.get(nid, {}))
             return
-        initial_204 = results
         light = {**auto, "mode": "fastest"}
         eligible = [n for n in scan if not self._is_degraded(results.get(n["id"], {}), light)[0]]
         pick_auto = auto
@@ -1767,12 +1784,7 @@ class Supervisor:
             baseline = nid if any(n["id"] == nid for n in scan) else None
             results = self._fastest_rounds(eligible, initial_204, baseline, pick_auto, generation)
             if results is None:
-                with self.lock:
-                    if generation == self._generation:
-                        self._balancer_state = "degraded"
-                        self._set_balancer_action("Служба замеров недоступна", record=True)
-                        self._emit_status()
-                return
+                return self._probe_unavailable(generation, previous_compare)
         else:
             eligible.sort(key=lambda n: results[n["id"]]["http204_ms"])
         if mode != "fastest" and (mode == "services" or perf):
@@ -1787,12 +1799,7 @@ class Supervisor:
                     self._scan.update(stage="final", count=len(batch))
                 batch_res = self._run_probe(batch, full_services=mode == "services", perf_check=perf)
                 if batch_res is None:
-                    with self.lock:
-                        if generation == self._generation:
-                            self._balancer_state = "degraded"
-                            self._set_balancer_action("Служба замеров недоступна", record=True)
-                            self._emit_status()
-                    return
+                    return self._probe_unavailable(generation, previous_compare)
                 measured.update(batch_res)
                 good_ids = [key for key, p in measured.items() if not self._is_degraded(p, pick_auto)[0]]
                 if (
@@ -1827,7 +1834,9 @@ class Supervisor:
                     with self.lock:
                         if generation != self._generation:
                             return
-                    pair = self._run_probe([nid, best["id"]], full_services=False, perf_check=False) or {}
+                    pair = self._run_probe([nid, best["id"]], full_services=False, perf_check=False)
+                    if pair is None:
+                        return self._probe_unavailable(generation, previous_compare, confirming=True)
                     baseline, challenger = pair.get(nid, {}), pair.get(best["id"], {})
                     decision += f" · подтверждение {self._metric(baseline)} → {self._metric(challenger)}"
                     if (not baseline.get("http204_ok") or not isinstance(baseline.get("http204_ms"), int)
