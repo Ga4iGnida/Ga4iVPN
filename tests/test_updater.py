@@ -126,7 +126,8 @@ class UpdateTests(unittest.TestCase):
                 patch.object(logging, "basicConfig"), patch.object(Path, "write_text", fail_index), \
                 self.assertRaisesRegex(OSError, "disk full"):
             updater.main()
-        self.launch.assert_called_once_with(self.dst, self.data)
+        # main() expands short Windows paths such as RUNNER~1.
+        self.launch.assert_called_once_with(self.dst.resolve(), self.data.resolve())
         self.assertEqual(updater.version(self.dst), "2.9.2")
         self.assertFalse(list((self.data / "backups").glob("*/changes.json")))
 
