@@ -174,7 +174,7 @@ jobs:
           print("Unpacked runtime and version files verified:", v)
           '@ | & "$root\runtime\python.exe" -
           & "$root\runtime\python.exe" -c "import runpy,unittest,sys; cases=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for f in ('test_relay_wire.py','test_wfp.py','test_geo.py') for c in runpy.run_path('tests/'+f).values() if isinstance(c,type) and issubclass(c,unittest.TestCase)); r=unittest.TextTestRunner(verbosity=2).run(cases); sys.exit(not r.wasSuccessful() or bool(r.skipped) or not r.testsRun)"
-          foreach ($old in '2.9.2','2.9.3') {
+          foreach ($old in '2.9.2','2.9.3','2.13.9') {
             $name = "Ga4iVPN-$old-win-x64.zip"
             $previous = Join-Path $env:RUNNER_TEMP $name
             Invoke-WebRequest "https://github.com/Ga4iGnida/Ga4iVPN/releases/download/v$old/$name" -OutFile $previous

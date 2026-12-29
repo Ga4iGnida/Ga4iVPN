@@ -9,30 +9,36 @@ import tempfile
 import urllib.request
 from zipfile import ZipFile, ZIP_DEFLATED
 
-if len(sys.argv) != 3:
-    raise SystemExit("Usage: python packaging/portable.py <cache_dir> <skathi_release_dir>")
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = Path(sys.argv[1]).resolve()
 LOCK = json.loads(Path(__file__).with_name("portable.lock.json").read_text())
 VERSION = json.loads((ROOT / "skathi/sk.config.json").read_text())["version"]
 NAME = f"Ga4iVPN-{VERSION}-win-x64"
 
 
-def fetch(name, spec):
-    path = CACHE / name
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def fetch(cache, name, spec):
+    """Populate cache entries only after a complete, verified download."""
+    path = cache / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
+    if path.is_file() and digest(path) == spec["sha256"]:
+        return
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / path.name
         if "url" in spec:
-            with urllib.request.urlopen(spec["url"], timeout=60) as resp, path.open("wb") as out:
+            with urllib.request.urlopen(spec["url"], timeout=60) as resp, candidate.open("xb") as out:
                 shutil.copyfileobj(resp, out)
         else:
             subprocess.run([sys.executable, "-m", "pip", "download", "--no-deps",
                             "--platform", "win_amd64", "--python-version", "3.14",
-                            "--abi", "cp314", "--only-binary=:all:", "-d", str(path.parent),
+                            "--abi", "cp314", "--only-binary=:all:", "-d", tmp,
                             spec["package"]], check=True)
-    with path.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != spec["sha256"]:
+        if not candidate.is_file() or digest(candidate) != spec["sha256"]:
             raise ValueError(f"Digest mismatch: {name}")
+        candidate.replace(path)
 
 
 def _safe_extract(archive: ZipFile, dest: Path) -> None:
@@ -44,8 +50,7 @@ def _safe_extract(archive: ZipFile, dest: Path) -> None:
     archive.extractall(root)
 
 
-def assemble(root):
-    release_dir = Path(sys.argv[2]).resolve()
+def copy_application(root, release_dir):
     for name in ("Ga4iVPN.exe", "icu.skpk"):
         if not (release_dir / name).is_file():
             raise SystemExit(f"Missing release file: {release_dir / name}")
@@ -53,11 +58,8 @@ def assemble(root):
     exe_mtime = (release_dir / "Ga4iVPN.exe").stat().st_mtime
     if exe_mtime + 2 < src_latest:
         raise SystemExit("Ga4iVPN.exe is older than skathi/src; run `bun run publish` first.")
-    runtime = root / "runtime"
-    deps = root / "deps"
     gui = root / "skathi/dist/release"
     gui.mkdir(parents=True)
-    deps.mkdir()
     for name in ("Ga4iVPN.exe", "icu.skpk"):
         shutil.copyfile(release_dir / name, gui / name)
     for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md", "README.en.md", "LICENSE",
@@ -75,9 +77,15 @@ def assemble(root):
     (root / "core/geo").mkdir()
     for name in ["sha256.json", "SOURCES.md", *(tag + ".srs" for tag in json.loads((geo / "sha256.json").read_text()))]:
         shutil.copyfile(geo / name, root / "core/geo" / name)
+
+
+def copy_dependencies(root, cache):
+    runtime = root / "runtime"
+    deps = root / "deps"
     runtime.mkdir()
+    deps.mkdir()
     for name in LOCK:
-        source = CACHE / name
+        source = cache / name
         if name == "py314.zip" or name.endswith(".whl"):
             with ZipFile(source) as archive:
                 _safe_extract(archive, runtime)
@@ -99,23 +107,39 @@ def assemble(root):
     (runtime / "python314._pth").write_text("python314.zip\n.\n..\n", encoding="ascii")
 
 
-for name, spec in LOCK.items():
-    fetch(name, spec)
-target = CACHE / (NAME + ".zip")
-with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
-    root = Path(tmp) / NAME
-    assemble(root)
-    manifest = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
-            with path.open("rb") as stream:
-                manifest[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+def write_bundle(root, target):
+    """Stage ZIP and checksum next to each other before replacing either output."""
+    manifest = {file.relative_to(root).as_posix():digest(file)
+                for file in sorted(root.rglob("*")) if file.is_file() and file != root / "manifest.json"}
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    with ZipFile(target, "w", ZIP_DEFLATED, compresslevel=6) as out:
-        for file in sorted(root.rglob("*")):
-            if file.is_file():
-                out.write(file, file.relative_to(tmp))
-with target.open("rb") as stream:
-    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-target.with_suffix(".zip.sha256").write_text(f"{digest}  {target.name}\n", encoding="ascii")
-print(target, digest)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        archive = Path(tmp) / target.name
+        with ZipFile(archive, "x", ZIP_DEFLATED, compresslevel=6) as out:
+            for file in sorted(root.rglob("*")):
+                if file.is_file():
+                    out.write(file, file.relative_to(root.parent))
+        sha256 = digest(archive)
+        checksum = archive.with_suffix(".zip.sha256")
+        checksum.write_text(f"{sha256}  {target.name}\n", encoding="ascii")
+        archive.replace(target)
+        checksum.replace(target.with_suffix(".zip.sha256"))
+    return sha256
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("Usage: python packaging/portable.py <cache_dir> <skathi_release_dir>")
+    cache = Path(sys.argv[1]).resolve()
+    release_dir = Path(sys.argv[2]).resolve()
+    for name, spec in LOCK.items():
+        fetch(cache, name, spec)
+    target = cache / (NAME + ".zip")
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        root = Path(tmp) / NAME
+        copy_application(root, release_dir)
+        copy_dependencies(root, cache)
+        print(target, write_bundle(root, target))
+
+
+if __name__ == "__main__":
+    main()

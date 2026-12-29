@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -20,7 +21,9 @@ CONFIG = "skathi/sk.config.json"
 GUI = "skathi/dist/release/Ga4iVPN.exe"
 REQUIRED = {CONFIG, GUI, "skathi/dist/release/icu.skpk", "runtime/pythonw.exe",
             "runtime/python.exe", "launcher.py", "daemon.py", "core/updater.py",
-            "core/updates.py", "start.bat"}
+            "core/updates.py", "core/store.py", "core/rpc.py", "core/supervisor.py",
+            "probe_service.py", "deps/sing-box.exe", "deps/xray.exe", "start.bat"}
+PROFILE_FILES = ("settings.json", "nodes.json", "subscriptions.json", "split-tun.json", "arcade.json", "state.json")
 SOURCE = Path(__file__).resolve().parents[1]
 
 
@@ -38,7 +41,7 @@ def version(root):
 
 def checked(root, name):
     parts = name.split("/")
-    if parts[0].lower() in {"data", ".git"}:
+    if parts[0].lower() in {"data", "data-dev", ".git"}:
         raise ValueError(name)
     path = root
     for part in parts:
@@ -51,13 +54,22 @@ def checked(root, name):
 
 
 def verify_release(root):
-    files = json.loads((root / "manifest.json").read_text("utf-8"))
-    if not REQUIRED.issubset(files) or "manifest.json" in files:
+    def unique_files(entries):
+        names = {name.casefold() for name, _ in entries}
+        if "manifest.json" in names or len(names) != len(entries):
+            raise ValueError("Повторяющийся файл в манифесте")
+        return dict(entries)
+
+    manifest = checked(root, "manifest.json")
+    files = json.loads(manifest.read_text("utf-8"), object_pairs_hook=unique_files)
+    if not isinstance(files, dict) or not REQUIRED.issubset(files):
         raise ValueError("Неполный комплект обновления")
     for name, expected in files.items():
+        if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise ValueError(f"Некорректная контрольная сумма: {name}")
         if digest(checked(root, name)) != expected:
             raise ValueError(f"Контрольная сумма не совпала: {name}")
-    files["manifest.json"] = digest(root / "manifest.json")
+    files["manifest.json"] = digest(manifest)
     return files
 
 
@@ -153,15 +165,35 @@ def launch(dst, data, expected=None):
         raise RuntimeError(f"Ошибка запуска ({code}), см. launcher.log")
 
 
+def restore_profile(data, backup, originals):
+    """Keep edits from the failed first launch before restoring the pre-update profile."""
+    failures = []
+    for name, expected in originals.items():
+        try:
+            target = checked(data, name)
+            if target.is_file():
+                current = digest(target)
+                if current == expected:
+                    continue
+                replace(target, backup / "failed-profile" / name, current)
+            replace(backup / "profile" / name, target, expected)
+        except Exception:
+            failures.append(name)
+            logging.exception("Profile restore failed: %s", name)
+    return failures
+
+
 def install(src, dst, data, files, backup):
     report("[2/5] Резервное копирование")
     backup.mkdir(parents=True, exist_ok=False)
     logging.info("Backup: %s", backup)
     shortcuts(dst, backup, "save")
-    for name in ("settings.json", "nodes.json", "subscriptions.json", "split-tun.json", "arcade.json", "state.json"):
-        source = data / name
-        if source.is_file() and not source.is_symlink():
-            replace(source, backup / "profile" / name, digest(source))
+    originals = {}
+    for name in PROFILE_FILES:
+        source = checked(data, name)
+        if source.is_file():
+            originals[name] = digest(source)
+            replace(source, backup / "profile" / name, originals[name])
     old = {}
     for name, expected in files.items():
         target = checked(dst, name)
@@ -174,6 +206,7 @@ def install(src, dst, data, files, backup):
     (backup / "changes.json").write_text(json.dumps(old, indent=2), encoding="utf-8")
     report(f"[3/5] Установка · изменено файлов: {len(old)}")
     applied = []
+    tried_launch = False
     try:
         for name in old:
             replace(src / name, checked(dst, name), files[name])
@@ -184,6 +217,7 @@ def install(src, dst, data, files, backup):
                 raise RuntimeError(f"Не прошла проверка: {name}")
         shortcuts(dst, backup, "repair")
         report("[5/5] Проверка окна, службы и версии")
+        tried_launch = True
         launch(dst, data, version(src))
     except Exception:
         logging.exception("Install failed")
@@ -199,6 +233,8 @@ def install(src, dst, data, files, backup):
             except Exception:
                 failures.append(name)
                 logging.exception("Restore failed: %s", name)
+        if tried_launch:
+            failures.extend(restore_profile(data, backup, originals))
         shortcuts(dst, backup, "restore")
         if failures:
             raise RuntimeError(f"Не удалось восстановить {failures}. Резервная копия: {backup}")
@@ -226,6 +262,8 @@ def main():
     if not raw:
         raise ValueError("Папка не выбрана")
     dst = Path(raw).resolve(strict=True)
+    if (dst / ".git").exists():
+        raise ValueError("Папка разработки обновляется через Git. Выберите папку Portable.")
     if dst.is_relative_to(SOURCE) or SOURCE.is_relative_to(dst) or not (dst / GUI).is_file():
         raise ValueError("Укажите отдельную папку установленной Ga4iVPN")
     if args.data:
@@ -244,9 +282,9 @@ def main():
         pass
     if shutil.disk_usage(dst).free < 2 * sum((SOURCE / name).stat().st_size for name in files):
         raise OSError("Недостаточно места для резервной копии и установки")
-    if not args.auto and tuple(map(int, version(dst).split("."))) >= tuple(map(int, version(SOURCE).split("."))):
+    if tuple(map(int, version(dst).split("."))) >= tuple(map(int, version(SOURCE).split("."))):
         raise ValueError("Установлена та же или более новая версия")
-    backup = data / "backups" / time.strftime("update-%Y%m%d-%H%M%S")
+    backup = data / "backups" / (time.strftime("update-%Y%m%d-%H%M%S-") + secrets.token_hex(4))
     if args.auto:
         (SOURCE.parent / "ready").touch()
         deadline = time.monotonic() + 55

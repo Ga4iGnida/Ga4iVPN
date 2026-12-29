@@ -10,7 +10,8 @@ from core import updates
 
 class DownloadTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "downloads"
+        self.root.mkdir()
         self.data = b"release archive bytes"
         self.sha = hashlib.sha256(self.data).hexdigest()
         self.path = self.root / "Ga4iVPN-9.8.7-win-x64.zip"
@@ -127,3 +128,39 @@ class DownloadTests(unittest.TestCase):
             self.assertFalse(self.download()["ok"])
         self.assertEqual(updates.get_update_progress()["state"], "error")
         self.assertTrue(updates.begin_download())
+
+    def test_worker_that_exits_after_signalling_ready_cannot_trigger_shutdown(self):
+        self.path.write_bytes(self.data)
+        updates.refresh_cached_update(self.info, self.root)
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage/"ready").touch()
+        with patch.object(updates.tempfile, "mkdtemp", return_value=str(stage)), \
+             patch.object(updates, "_extract", return_value=stage / "test"), \
+             patch.object(updates.subprocess, "Popen") as spawn, \
+             patch.object(updates, "get_current_version", return_value="9.8.6"):
+            spawn.return_value.poll.return_value = 1
+            result = updates.install_update_and_restart(self.path, self.sha, downloads_dir=self.root)
+        self.assertFalse(result["ok"])
+        self.assertIn("завершился",result["error"])
+        self.assertFalse((stage/"go").exists())
+        self.assertTrue(updates.begin_download())
+
+    def test_game_hold_remains_retryable_even_if_worker_cannot_be_terminated(self):
+        self.path.write_bytes(self.data)
+        updates.refresh_cached_update(self.info, self.root)
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage/"ready").touch()
+        with patch.object(updates.tempfile, "mkdtemp", return_value=str(stage)), \
+             patch.object(updates, "_extract", return_value=stage / "test"), \
+             patch.object(updates.subprocess, "Popen") as spawn, \
+             patch.object(updates, "get_current_version", return_value="9.8.6"):
+            spawn.return_value.poll.return_value = None
+            spawn.return_value.terminate.side_effect = PermissionError("locked")
+            result = updates.install_update_and_restart(self.path, self.sha, downloads_dir=self.root,
+                                                        hold_reason=MagicMock(side_effect=["","PoE"]))
+        self.assertTrue(result["deferred"])
+        self.assertFalse((stage/"go").exists())
+        self.assertTrue((stage/"ready").exists())
+        self.assertEqual(updates.get_update_progress()["state"], "ready")

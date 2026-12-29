@@ -369,18 +369,37 @@ def _extract(archive, stage, expected, version):
         with zipfile.ZipFile(stream) as zf:
             if sum(item.file_size for item in zf.infolist()) > 1024**3:
                 raise ValueError("Слишком большой архив")
+            members = set()
             for item in zf.infolist():
                 if not item.filename.startswith(prefix):
                     raise ValueError("Неверная структура архива")
-                path = checked(stage / prefix, item.filename[len(prefix):])
+                relative = item.filename[len(prefix):]
+                members.add(relative)
+                path = checked(stage / prefix, relative)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(item) as src, path.open("xb") as dst:
                     shutil.copyfileobj(src, dst)
     root = stage / prefix
-    verify_release(root)
+    if members != set(verify_release(root)):
+        raise ValueError("Состав архива не совпадает с манифестом")
     if json.loads((root / "skathi/sk.config.json").read_text("utf-8"))["version"] != version:
         raise ValueError("Версия архива не совпадает с релизом")
     return root
+
+
+def _discard_stage(stage, proc):
+    """Cancel before the go signal. A busy worker must not block a future retry."""
+    if proc:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            # The worker times out if the daemon never writes 'go'. Its runtime
+            # may still be locked, so leave this staging directory alone.
+            return
+    if stage:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def install_update_and_restart(zip_path: Path, expected_sha256: str, *, downloads_dir: Path,
@@ -419,19 +438,15 @@ def install_update_and_restart(zip_path: Path, expected_sha256: str, *, download
             time.sleep(.1)
         # A game may have launched while the verified package was being staged.
         if hold_reason and (reason := hold_reason()):
-            proc.terminate()
-            proc.wait(timeout=5)
-            shutil.rmtree(stage, ignore_errors=True)
+            _discard_stage(stage, proc)
             _set_progress(state="ready", error="")
             return {"ok": False, "deferred": True, "reason": reason}
+        if proc.poll() is not None:
+            raise RuntimeError("Установщик завершился до начала обновления. См. data/logs/update.log")
         (stage / "go").touch()
         return {"ok": True, "restarting": True}
     except Exception as exc:
-        if proc and proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=5)
-        if stage:
-            shutil.rmtree(stage, ignore_errors=True)
+        _discard_stage(stage, proc)
         try:
             log = downloads_dir.parent / "logs/update.log"
             log.parent.mkdir(exist_ok=True, parents=True)

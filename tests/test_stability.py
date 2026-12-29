@@ -755,6 +755,7 @@ class BalancerTests(unittest.TestCase):
                 (path / "ready").touch()
                 return path
             extract.return_value = root / "test"
+            spawn.return_value.poll.return_value = None
             with patch.object(updates.tempfile, "mkdtemp", side_effect=stage):
                 hold = Mock(side_effect=["", "Game.exe", "", ""])
                 def apply():

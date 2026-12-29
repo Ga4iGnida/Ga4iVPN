@@ -1,0 +1,2 @@
+# Optional offline UI test runner. Never included in the portable client.
+playwright==1.65.2

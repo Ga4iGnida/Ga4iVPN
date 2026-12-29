@@ -56,6 +56,52 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.links.call_args.args[-1], "restore")
         self.assertEqual(self.keep.read_bytes(), b"untouched")
 
+    def test_failed_migration_restores_originals_and_keeps_changed_profile_for_review(self):
+        catalog = self.data / "nodes.json"
+        catalog.write_bytes(b"old-catalog")
+        unrelated = self.data / "notes.txt"
+        unrelated.write_bytes(b"private")
+
+        def launch(dst, data, expected=None):
+            if expected:
+                self.keep.write_bytes(b"changed by new launcher")
+                catalog.unlink()
+                raise RuntimeError("unhealthy after migration")
+            self.assertEqual(self.keep.read_bytes(), b"untouched")
+            self.assertEqual(catalog.read_bytes(), b"old-catalog")
+
+        self.launch.side_effect = launch
+        with self.assertLogs(level=logging.ERROR), self.assertRaisesRegex(RuntimeError, "восстановлена"):
+            self.install()
+        self.assertEqual((self.backup / "failed-profile/settings.json").read_bytes(), b"changed by new launcher")
+        self.assertEqual(unrelated.read_bytes(), b"private")
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_damaged_profile_backup_never_overwrites_the_only_remaining_copy(self):
+        def launch(*args):
+            self.keep.write_bytes(b"new")
+            (self.backup / "profile/settings.json").write_bytes(b"not the original")
+            raise RuntimeError("failed")
+
+        self.launch.side_effect = launch
+        with self.assertLogs(level=logging.ERROR), self.assertRaisesRegex(RuntimeError, "settings.json"):
+            self.install()
+        self.assertEqual(self.keep.read_bytes(), b"new")
+        self.launch.assert_called_once()
+
+    def test_manifest_rejects_case_collisions_and_invalid_entries(self):
+        manifest = self.src / "manifest.json"
+        original = json.loads(manifest.read_text())
+        for extra in [{"Launcher.py":original["launcher.py"]}, {"MANIFEST.JSON":"a"*64},
+                      {"core/store.py":None}, {"missing":"bad"}]:
+            with self.subTest(extra=extra):
+                manifest.write_text(json.dumps({**original, **extra}))
+                with self.assertRaises(ValueError):
+                    updater.verify_release(self.src)
+        manifest.write_text(json.dumps(original)[:-1] + ', "launcher.py":"' + original["launcher.py"] + '"}')
+        with self.assertRaisesRegex(ValueError, "Повторяющийся"):
+            updater.verify_release(self.src)
+
     def test_mid_copy_failure(self):
         (self.src / updater.GUI).write_bytes(b"damaged")
         with self.assertLogs(level=logging.ERROR), self.assertRaisesRegex(RuntimeError, "восстановлена"):
@@ -94,6 +140,15 @@ class UpdateTests(unittest.TestCase):
             result = updates.check_for_update("2.9.3")
         self.assertEqual(result["asset_url"], prefix+name)
         self.assertEqual(result["sha256_url"], prefix+name+".sha256")
+
+    def test_zip_with_an_unlisted_file_is_rejected(self):
+        path = self.data / "extra.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in self.files:
+                archive.write(self.src / name, "Ga4iVPN-2.9.3-win-x64/" + name)
+            archive.writestr("Ga4iVPN-2.9.3-win-x64/unlisted.txt", "unexpected")
+        with self.assertRaisesRegex(ValueError, "Состав архива"):
+            updates._extract(path, self.data / "stage", updater.digest(path), "2.9.3")
 
     def test_version_ignores_git(self):
         with patch.object(updates, "SK_CONFIG", self.src / updater.CONFIG), \

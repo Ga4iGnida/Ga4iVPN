@@ -88,6 +88,18 @@ jobs:
       - name: Run Node tests
         run: node --test tests/arcade.test.cjs
 
+      - name: Exercise the offline Arcade UI at four window sizes
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --only-binary=:all: -r tests/requirements-ui.txt
+          if (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") {
+            python tests/arcade_smoke.py --channel msedge
+          } else {
+            python -m playwright install --only-shell chromium
+            python tests/arcade_smoke.py
+          }
+
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
