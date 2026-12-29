@@ -17,7 +17,9 @@ const now = Math.floor(Date.now()/1000);
 const sample = {
   ok:true, version:"2.13.9", nodes, subs:[], logs:["Служба готова", "Проверка соединения пройдена"],
   split_tun:{enabled:true,mode:"blacklist",domain_suffix:["example.org"]}, catalog_revision:0,
-  settings:{services, auto_switch:auto, routing_profile:"ru_direct",ru_relay:{relay_node_id:"node1",chain_mtu:1400}},
+  settings:{services, auto_switch:auto, routing_profile:"ru_direct",ru_relay:{relay_node_id:"node1",chain_mtu:1400},
+    sing_box_path:"C:\\Demo\\Ga4iVPN\\deps\\sing-box.exe",xray_path:"C:\\Demo\\Ga4iVPN\\deps\\xray.exe",
+    tun_interface:"ga4ivpn-tun"},
   guardian:{}, probe_service_up:true,
   status:{
     node_id:nodes[0].id, node_name:nodes[0].name, connected:true, engine:"sing-box", is_admin:true,

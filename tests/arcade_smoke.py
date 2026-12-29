@@ -189,6 +189,62 @@ def check_routes(page):
     assert page.input_value("#routingProfile") == "ru_relay"
 
 
+def check_update_flow(page, screenshots):
+    page.reload()
+    assert page.evaluate("window.ready")
+    page.set_viewport_size(dict(width=760, height=560))
+    page.evaluate("""async () => {
+        const latest = "2.13.10";
+        const game = "Path of Exile 2 (PathOfExile2.exe)";
+        qa.sample.guardian = {game,reason:"Установка отложена до выхода из игры · " + game};
+        qa.sample.status.balancer.game_hold = game;
+        Object.assign(qa.mockHost, {
+            check_update:async () => ({ok:true,current:qa.sample.version,latest,available:true,
+                asset_url:'fixture',sha256_url:'checksum',guardian:qa.sample.guardian}),
+            download_update:async version => {qa.calls.push({download:version}); return {ok:true}},
+            get_update_progress:async () => {
+                qa.sample.guardian.ready_version = latest;
+                return {progress:{state:'ready',version:latest}};
+            },
+            apply_update:async (version, expected) => {
+                qa.calls.push({apply:version,session:expected.session_id});
+                return {ok:true};
+            },
+            quit_for_update:() => qa.calls.push("quit")
+        });
+        await pollStatus();
+    }""")
+    page.click("[data-open=auto]")
+    page.click("[data-settings=updateCard]")
+    page.click("#checkUpdateBtn")
+    assert page.locator("#downloadUpdateBtn").is_hidden()
+    page.click("#downloadOnlyBtn")
+    page.wait_for_function("() => !updating && qa.sample.guardian.ready_version")
+    assert page.evaluate("qa.calls") == [{"download":"2.13.10"}]
+    assert "SHA-256" in page.inner_text("#packageStatus")
+    assert page.locator("#downloadUpdateBtn").is_hidden()
+    page.click("[data-open=nodes]")
+    assert "отложено" in page.inner_text("#watchUpdate")
+    page.click("#watchUpdate")
+    assert page.locator("#updateCard").is_visible()
+    if screenshots:
+        page.set_viewport_size(dict(width=980, height=720))
+        page.mouse.move(1, 1)
+        page.evaluate("document.activeElement?.blur(); $('toast').classList.add('hidden')")
+        page.screenshot(path=screenshots / "guardian.png")
+    page.evaluate("""async () => {
+        qa.sample.guardian = {ready_version:"2.13.10"};
+        qa.sample.status.balancer.game_hold = "";
+        await pollStatus();
+    }""")
+    assert page.evaluate("qa.calls") == [{"download":"2.13.10"}]
+    assert page.inner_text("#downloadUpdateBtn") == "Установить и перезапустить"
+    page.click("#downloadUpdateBtn")
+    page.wait_for_function("() => qa.calls.includes('quit')")
+    assert page.evaluate("qa.calls") == [
+        {"download":"2.13.10"}, {"apply":"2.13.10", "session":"fixture"}, "quit"]
+
+
 def check_catalog(page):
     page.keyboard.press("Control+f")
     page.locator(".toggle-group").first.click()
@@ -263,6 +319,7 @@ def main():
             check_warnings(page, args.screenshots)
             check_routes(page)
             check_catalog(page)
+            check_update_flow(page, args.screenshots)
             assert not errors, errors
             print("Offline Arcade checks passed at 760, 980, 1200 and 2560 px")
         finally:

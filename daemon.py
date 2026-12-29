@@ -705,8 +705,13 @@ def _guardian_status() -> dict[str, str]:
     return {"game": game, "reason": f"Установка отложена до выхода из игры · {game}" if game else ""}
 
 
-def _update_hold_reason() -> str:
-    return _guardian_status()["reason"]
+def _update_hold_reason(expected: dict[str, Any] | None = None) -> str:
+    reason = _guardian_status()["reason"]
+    if not reason and expected is not None:
+        with SUP.lock:
+            if SUP.session_changed(expected):
+                return "Подключение изменилось. Подтвердите установку ещё раз."
+    return reason
 
 
 def _update_state() -> dict[str, str]:
@@ -1318,7 +1323,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 str(prog["sha256"]),
                 downloads_dir=DATA_DIR / "downloads",
                 requested_version=str(body.get("version") or ""),
-                hold_reason=_update_hold_reason,
+                hold_reason=lambda: _update_hold_reason(body.get("expected")),
             )
             if res.get("deferred"):
                 SUP._log("Обновление · " + res["reason"])

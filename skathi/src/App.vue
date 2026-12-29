@@ -240,7 +240,8 @@ const host = {
   check_update: (force = false) => daemonCall("GET", force ? "/api/update?force=1" : "/api/update", undefined, 12000),
   download_update: (version?: string) => daemonCall("POST", "/api/update/download", { version }, 10000),
   get_update_progress: () => daemonCall("GET", "/api/update/progress", undefined, 4000),
-  apply_update: (version?: string) => daemonCall("POST", "/api/update/apply", { version }, 110000),
+  apply_update: (version: string, expected: Record<string, unknown>) =>
+    daemonCall("POST", "/api/update/apply", {version, expected}, 110000),
   detect_clients: () => daemonCall("GET", "/api/import/clients", undefined, 5000),
   import_client: (payload: Record<string, unknown>) => daemonCall("POST", "/api/import/client", payload, 45000),
   quit_for_update: () => { app.quit(); },

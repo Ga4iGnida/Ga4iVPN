@@ -497,6 +497,23 @@ test("download-only remains safe when the game closes mid-download or is absent"
   }
 });
 
+test("reconnecting to the same server mid-download requires a new install click", async () => {
+  const {context, fields, calls} = updateClient();
+  context.STATE.status = {connected:true,node_id:"same",connected_since:42,session_id:"first"};
+  await context.checkUpdate();
+  const task = context.runUpdate(false);
+  context.STATE.status.session_id = "second";
+  await task;
+  assert.deepEqual(calls, [["download","2.13.9"]]);
+  assert.equal(fields.downloadUpdateBtn.textContent, "Установить и перезапустить");
+  context.api.apply_update = async (_, expected) => {
+    calls.push(["install",expected.session_id]);
+    return {ok:true};
+  };
+  await context.runUpdate(false);
+  assert.deepEqual(calls, [["download","2.13.9"],["install","second"],["quit"]]);
+});
+
 test("daemon hold during staging never quits the client", async () => {
   const {context,fields,calls} = updateClient({ready_version:"2.13.9"});
   context.api.apply_update = async () => ({ok:false,deferred:true,reason:"Game running"});

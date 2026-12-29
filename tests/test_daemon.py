@@ -358,6 +358,22 @@ class QueuedProbeTests(unittest.TestCase):
 
 
 class SessionTests(DaemonHarness):
+    def test_change_during_installer_preparation_holds_the_package_without_shutdown(self):
+        expected = {"connected":False, "session_id":self.sup._session_id}
+        self.env["get_update_progress"] = lambda: {"state":"ready", "path":"fixture.zip", "sha256":"verified"}
+        self.env["_shutdown_all"] = Mock()
+
+        def staging(*args, hold_reason, **kwargs):
+            self.assertEqual(hold_reason(), "")
+            self.sup._session_id = "new-session"
+            return {"ok":False, "deferred":True, "reason":hold_reason()}
+
+        self.env["install_update_and_restart"] = staging
+        result = self.post("update/apply", expected=expected)
+        self.assertIn("Подключение изменилось", result["reason"])
+        self.env["_shutdown_all"].assert_not_called()
+        self.sup.stop.assert_not_called()
+
     def test_imported_rules_are_deferred_until_an_explicit_apply(self):
         self.sup.is_running = Mock(return_value=True)
         self.sup.reload_active = Mock(return_value={"ok":True})

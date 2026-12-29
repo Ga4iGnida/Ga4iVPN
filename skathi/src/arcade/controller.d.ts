@@ -38,7 +38,7 @@ export interface HostClient {
   check_update(force?: boolean): Promise<ApiResult>;
   download_update(version?: string): Promise<ApiResult>;
   get_update_progress(): Promise<ApiResult>;
-  apply_update(version?: string): Promise<ApiResult>;
+  apply_update(version: string, expected: ApiResult): Promise<ApiResult>;
   detect_clients(): Promise<ApiResult>;
   import_client(payload: Record<string, unknown>): Promise<ApiResult>;
   quit_for_update(): void;

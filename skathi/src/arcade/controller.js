@@ -1702,6 +1702,7 @@ async function runUpdate(deferInstall) {
   const target = ready || latestVersion;
   if (!target || (!ready && !canDownload)) return;
   if (!deferInstall && STATE.guardian?.reason) return toast(STATE.guardian.reason);
+  const expected = sessionSnapshot(STATE.status);
   const controls = ["checkUpdateBtn", "downloadOnlyBtn", "downloadUpdateBtn", "updateBadge"].map($).filter(Boolean);
   const bar = $("updateProgress");
   const status = $("updateStatus");
@@ -1750,10 +1751,13 @@ async function runUpdate(deferInstall) {
     if (deferInstall || STATE.guardian?.reason) {
       return toast("Пакет " + target + " проверен. Для установки потребуется отдельное нажатие.");
     }
+    if (!sameSession(expected)) {
+      return toast("Пакет готов. Подключение изменилось, подтвердите установку ещё раз.");
+    }
     show("Распаковка и проверка установщика…", 100);
-    const applied = await host.apply_update(target);
+    const applied = await host.apply_update(target, expected);
     if (applied?.deferred) {
-      STATE.guardian = {...STATE.guardian, reason: applied.reason};
+      STATE.guardian = {...STATE.guardian, ready_version: target, reason: applied.reason};
       return toast(applied.reason);
     }
     if (!applied?.ok) throw new Error(applied?.error || "Ошибка установки");
