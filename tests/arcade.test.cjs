@@ -217,14 +217,11 @@ test("game hold shows the matched process and leaves VPN connected", () => {
 });
 
 test("game preferences save names without triggering a network scan", async () => {
-  const {context, calls} = setup(() => ({ok:true,settings:{auto_switch:{enabled:true,mode:"fastest"}}}));
-  const fields = {asGames:{value:"Game.exe\r\n\n PathOfExile.exe "},asGameMode:{checked:true}};
-  context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
-  context.document.querySelectorAll = () => [];
-  const start = code.indexOf('document.getElementById("saveAutoBtn").onclick');
-  const end = code.indexOf('document.getElementById("runBalancerBtn").onclick',start);
-  vm.runInContext("withBusy = (_, fn) => fn();" + code.slice(start,end),context);
-  await fields.saveAutoBtn.onclick({});
+  const {context, calls, fields} = automationUI(() => ({ok:true,settings:{auto_switch:{enabled:true,mode:"fastest"}}}));
+  context.renderAuto();
+  fields.asGames.value = "Game.exe\r\n\n PathOfExile.exe ";
+  fields.asGameMode.checked = true;
+  await context.saveAutoOptions();
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "save_settings");
   const auto = calls[0][1].auto_switch;
@@ -237,13 +234,85 @@ test("game preferences save names without triggering a network scan", async () =
 function automationUI(reply, enabled = false) {
   const ui = setup(reply);
   const fields = {reqSvcChips:{replaceChildren(){}, querySelectorAll:()=>[]}};
-  ui.context.document.getElementById = id => id === "hero" ? null : fields[id] ??= {classList:{toggle(){}}};
+  const view = fs.readFileSync(require.resolve("../skathi/src/arcade/Arcade.vue"),"utf8");
+  ui.context.document.getElementById = id => {
+    if (id === "hero") return null;
+    if (!fields[id]) {
+      const match = view.match(new RegExp('id="' + id + '"[^>]+min="([0-9.]+)" max="([0-9.]+)"'));
+      fields[id] = {classList:{toggle(){}}, closest:()=>({firstChild:{textContent:id}}),
+        setAttribute(name,val){this[name] = val;},focus(){fields.focused=id;},
+        min:match?.[1], max:match?.[2]};
+    }
+    return fields[id];
+  };
+  ui.context.document.querySelector = () => ({classList:{toggle(){}}});
   const auto = {mode:"fastest", enabled};
   ui.context.STATE.settings.auto_switch = {...auto};
   ui.context.STATE.status = {connected:true, balancer:auto};
   ui.context.showAutomation(auto);
   return {...ui,fields};
 }
+
+test("numeric and game errors focus the exact field and never save silently", async () => {
+  const {context,calls,fields} = automationUI();
+  context.renderAuto();
+  for (const [id,val] of [["asInterval",""],["asCooldown","-1"],["asInterval","14"],["asFailCount","1.5"],
+                         ["asMinSpeed","1001"],["asGames","C:\\PoE.exe"],["asGames",""]]) {
+    context.resetAutoOptions();
+    fields.asGameMode.checked = true;
+    fields.asGames.value = "PoE.exe";
+    fields[id].value = val;
+    fields.focused = "";
+    assert.equal(await context.saveAutoOptions(),false);
+    assert.equal(fields.focused,id);
+    assert.equal(fields[id]["aria-invalid"],"true");
+  }
+  assert.equal(calls.length,0);
+});
+
+test("valid zero thresholds survive saves, reverting preserves enabled and mode", async () => {
+  const {context,calls,fields} = automationUI(() => ({ok:true, settings:{
+    auto_switch:{cooldown_sec:0,min_speed_mbps:0,enabled:false,mode:"rotate"}
+  }}),true);
+  context.renderAuto();
+  fields.asCooldown.value = fields.asMinSpeed.value = "0";
+  assert.equal(await context.saveAutoOptions(),true);
+  assert.equal(calls[0][1].auto_switch.cooldown_sec,0);
+  assert.equal(calls[0][1].auto_switch.min_speed_mbps,0);
+  fields.asCooldown.value = "19";
+  context.resetAutoOptions();
+  assert.equal(fields.asCooldown.value,"0");
+  assert.equal(fields.asEnabled.checked,true);
+  assert.equal(fields.asMode.value,"fastest");
+  assert.equal(fields.saveAutoBtn.disabled,true);
+});
+
+test("slow saves retain newer edits and prevent duplicate requests", async () => {
+  let reply;
+  const {context,calls,fields} = automationUI(() => new Promise(resolve => {reply = resolve;}));
+  context.renderAuto();
+  fields.asInterval.value = "30";
+  const request = context.saveAutoOptions();
+  assert.equal(await context.saveAutoOptions(),false);
+  fields.asInterval.value = "65";
+  reply({ok:true,settings:{auto_switch:{interval_sec:30}}});
+  assert.equal(await request,false);
+  assert.equal(calls.length,1);
+  assert.equal(fields.asInterval.value,"65");
+  assert.equal(fields.saveAutoBtn.disabled,false);
+  context.resetAutoOptions();
+  assert.equal(fields.asInterval.value,"30");
+});
+
+test("offline settings save leaves the draft intact and retryable", async () => {
+  const {context,fields,errors} = automationUI(() => { throw Error("offline"); });
+  context.renderAuto();
+  fields.asInterval.value = "59";
+  assert.equal(await context.saveAutoOptions(),false);
+  assert.equal(fields.asInterval.value,"59");
+  assert.equal(fields.saveAutoBtn.disabled,false);
+  assert.match(errors[0], /Нет ответа/);
+});
 
 test("initial settings render keeps live game hold and clock state", () => {
   const {context, fields} = automationUI(null, true);

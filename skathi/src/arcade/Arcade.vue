@@ -253,17 +253,22 @@
       <!-- TAB: AUTO-SWITCH -->
       <section class="tab" id="tab-auto">
         <div class="card" id="balanceDeck">
-          <div class="row balanceHead">
-            <h2>Фоновый балансер</h2>
-            <label id="autoSwitch" class="switch" title="Применяется сразу">
-              <input type="checkbox" id="asEnabled" aria-label="Фоновый балансер" />
-              <b id="autoCaption">Выкл</b>
-            </label>
-            <span id="autoNotice" role="status"></span>
-            <div class="row balanceActions">
-              <button class="btn btn-gold" id="saveAutoBtn" title="Включение и выбор режима применяются сразу">Сохранить параметры</button>
-              <button class="btn" id="runBalancerBtn">Проверить сейчас</button>
+          <div class="balanceBar">
+            <div class="row balanceHead">
+              <h2>Фоновый балансер</h2>
+              <label id="autoSwitch" class="switch" title="Применяется сразу">
+                <input type="checkbox" id="asEnabled" aria-label="Фоновый балансер" />
+                <b id="autoCaption">Выкл</b>
+              </label>
+              <span id="autoNotice" role="status"></span>
+              <span class="hidden" id="autoDraft" role="status"></span>
+              <div class="row balanceActions">
+                <button class="btn hidden" id="revertAutoBtn" title="Отменить правки параметров балансера">Отменить</button>
+                <button class="btn btn-gold" id="saveAutoBtn" aria-keyshortcuts="Control+S">Сохранить <span>параметры</span><kbd>Ctrl+S</kbd></button>
+                <button class="btn" id="runBalancerBtn">Проверить сейчас</button>
+              </div>
             </div>
+            <div id="autoDraftMessage" role="alert"></div>
           </div>
           <div class="balanceReadout">
             <div class="row">
@@ -777,8 +782,16 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 }
 #balanceDeck{gap:8px}
 #balanceDeck h2{font:19px Russo,sans-serif}
+.balanceBar{position:sticky;top:-16px;z-index:2;background:var(--screen);box-shadow:0 6px var(--screen)}
 .balanceHead{gap:10px 14px}
 .balanceActions{margin-left:auto;gap:8px;flex-wrap:nowrap}
+#autoDraft{font-size:13px;color:var(--blue)}
+#autoDraftMessage:not(:empty){margin-top:6px;color:var(--red);font-size:13px}
+#saveAutoBtn kbd,.balanceBar.editing #saveAutoBtn span,.balanceBar.editing #autoNotice{display:none}
+.balanceBar.editing #saveAutoBtn kbd{display:inline;margin-left:4px}
+#balanceDeck [aria-invalid=true]{border-color:var(--red);outline-color:var(--red)}
+#balanceDeck input,#balanceDeck textarea{scroll-margin-block:102px 10px}
+#settingsNav [data-settings=balanceDeck].changed::after{content:" ●";color:var(--blue)}
 #autoSwitch{padding:6px 12px 6px 9px;min-width:94px;background:#303339;border:1px solid #676a70;box-shadow:inset 0 -2px #1a1c20;border-radius:3px}
 #autoSwitch:hover{border-color:var(--blue)}
 #autoSwitch input{height:20px;width:20px;accent-color:var(--green)}
@@ -811,6 +824,8 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #balanceDeck .bal-hist-row:first-child{color:var(--white)}
 @media(max-width:940px){
  .balanceActions{margin-left:0}
+ .balanceBar.editing .balanceActions{margin-left:auto}
+ .balanceBar.editing #autoDraft,.balanceBar.editing #saveAutoBtn kbd{display:none}
  .balanceColumns{grid-template-columns:minmax(0,1fr);gap:12px}
  .balanceSide{padding:10px 0 0;border-left:0;border-top:1px solid var(--border)}
  .tuneGrid{column-gap:24px}

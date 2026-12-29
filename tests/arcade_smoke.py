@@ -38,6 +38,43 @@ def check_layout(page, screenshots):
     page.set_viewport_size(dict(width=980, height=720))
 
 
+def check_settings(page, screenshots):
+    page.click("[data-open=auto]")
+    initial_y = page.locator("#asMaxPing").bounding_box()["y"]
+    page.locator("#asInterval").fill("")
+    assert "15" in page.inner_text("#autoDraftMessage")
+    page.keyboard.press("Control+s")
+    assert page.evaluate("qa.calls.length") == 0
+    assert page.locator("#asInterval").get_attribute("aria-invalid") == "true"
+    page.fill("#asInterval", "60")
+    page.click("#reqSvcChips [data-sid=steam]")
+    assert page.locator("#asMaxPing").bounding_box()["y"] == initial_y
+    page.click("[data-settings=generalDeck]")
+    page.click("[data-settings=balanceDeck]")
+    page.evaluate("pollStatus()")
+    assert page.input_value("#asInterval") == "60"
+    if screenshots:
+        page.screenshot(path=screenshots / "balance-draft.png")
+    page.click("#runBalancerBtn")
+    assert page.locator("#confirmCancelBtn").evaluate("btn => btn === document.activeElement")
+    page.keyboard.press("Escape")
+    assert page.evaluate("qa.calls.length") == 0
+    page.keyboard.press("Control+s")
+    assert page.evaluate("qa.calls.length") == 1
+    assert page.evaluate("qa.calls[0].auto_switch.interval_sec") == 60
+    assert "steam" in page.evaluate("qa.calls[0].auto_switch.require_services")
+    assert page.locator("#autoDraft").is_hidden()
+    page.fill("#asInterval", "42")
+    page.click("#revertAutoBtn")
+    assert page.input_value("#asInterval") == "60"
+    page.fill("#asGames", "C:\\Games\\PathOfExile.exe")
+    page.keyboard.press("Control+s")
+    assert page.locator("#asGames").get_attribute("aria-invalid") == "true"
+    page.click("#revertAutoBtn")
+    assert page.input_value("#asGames").startswith("PathOfExile.exe")
+    assert page.evaluate("qa.calls.length") == 1
+
+
 def check_catalog(page):
     page.keyboard.press("Control+f")
     page.locator(".toggle-group").first.click()
@@ -105,6 +142,7 @@ def main():
             assert page.evaluate("window.ready"), errors
             assert page.evaluate("document.fonts.check('16px Russo') && document.fonts.check('10px Arcade')")
             check_layout(page, args.screenshots)
+            check_settings(page, args.screenshots)
             check_catalog(page)
             assert not errors, errors
             print("Offline Arcade checks passed at 760, 980, 1200 and 2560 px")
