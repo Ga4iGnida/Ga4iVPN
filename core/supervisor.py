@@ -128,14 +128,33 @@ class Supervisor:
         self.on_sub_refresh_hook: Callable[[], None] | None = None
         self.external_probe_fn: Callable[..., dict[str, Any]] | None = None
 
-        # Load cached probes & stability history
+        # The daemon is the sole writer. Keep the saved choice separate from
+        # the live core, including after a fresh start with no active VPN.
         state = self.store.get_state()
+        selected = state.get("selected_node_id")
+        self._selected_node_id = selected if isinstance(selected, str) else None
         if isinstance(state.get("last_probe"), dict):
-            self.last_probe_map = state["last_probe"]
+            for nid, sample in state["last_probe"].items():
+                if not isinstance(sample, dict):
+                    continue
+                services = sample.get("services") or []
+                if not isinstance(services, list) or not all(isinstance(s, dict) for s in services):
+                    sample.pop("services", None)
+                    sample.pop("service_avg_ms", None)
+                stability = sample.get("stability")
+                if not isinstance(stability, dict) or type(stability.get("samples", 0)) is not int:
+                    sample.pop("stability", None)
+                for key in ("http204_ms", "ttfb_ms", "jitter_ms", "speed_mbps", "checked_at"):
+                    if sample.get(key) is not None and type(sample[key]) not in (int, float):
+                        sample.pop(key)
+                self.last_probe_map[nid] = sample
         if isinstance(state.get("probe_history"), dict):
-            self.probe_history = state["probe_history"]
+            self.probe_history = {
+                nid: [s for s in history[-10:] if isinstance(s, dict) and type(s.get("ok")) is bool]
+                for nid, history in state["probe_history"].items() if isinstance(history, list)}
         if isinstance(state.get("probe_stats"), dict):
-            self.probe_stats = state["probe_stats"]
+            self.probe_stats = {nid: buckets[-168:] for nid, buckets in state["probe_stats"].items()
+                                if isinstance(buckets, list)}
 
     def _cleanup_orphan_core(self) -> None:
         """Only the process that owns the exclusive daemon socket may reap a core."""
@@ -224,8 +243,7 @@ class Supervisor:
             nodes = self.store.get_nodes()
             node = next((n for n in nodes if n["id"] == self.active_node_id), None)
             if not node and not running:
-                sel = self.store.get_state().get("selected_node_id")
-                node = next((n for n in nodes if n["id"] == sel), None)
+                node = next((n for n in nodes if n["id"] == self._selected_node_id), None)
             if not node and not running and nodes:
                 node = nodes[0]
             node_id = node.get("id") if node else (self.active_node_id if running else None)
@@ -407,7 +425,7 @@ class Supervisor:
             if self._stop_watchdog.is_set():
                 return {"ok": False, "error": "Демон завершает работу"}
             if not node_id:
-                selected = self.store.get_state().get("selected_node_id")
+                selected = self._selected_node_id
                 node_id = selected if any(n["id"] == selected for n in nodes) else nodes[0]["id"]
             node = next((n for n in nodes if n["id"] == node_id), None)
             if not node:
@@ -1058,7 +1076,9 @@ class Supervisor:
     def _save_state(self, *, connected: bool, node_id: str | None, engine: str | None) -> None:
         st = self.store.get_state()
         st["connected"] = connected
-        st["selected_node_id"] = node_id
+        if connected and node_id:
+            self._selected_node_id = node_id
+        st["selected_node_id"] = self._selected_node_id
         st["active_engine"] = engine
         st["last_probe"] = self.last_probe_map
         st["probe_history"] = self.probe_history

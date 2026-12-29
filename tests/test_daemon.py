@@ -179,6 +179,44 @@ class SubscriptionTests(DaemonHarness):
             self.sup._sub_thread.join(2)
 
 
+class CachedSelectionTests(DaemonHarness):
+    def test_idle_probes_and_subscription_writes_preserve_saved_choice_until_removal(self):
+        chosen = self.initial["id"]
+        nodes = [dict(self.initial, id="first", source_id="manual"), self.initial]
+        self.db.save_nodes(nodes)
+        self.db.save_state({"selected_node_id":chosen, "extra":"keep"})
+        sup = self.env["SUP"] = supervisor.Supervisor(self.db)
+        with patch.object(self.db, "get_state", side_effect=AssertionError("reloaded history")):
+            for _ in range(3):
+                self.assertEqual(sup.get_status()["node_id"], chosen)
+        self.env["_merge_probes"]({"first":{"http204_ok":True, "http204_ms":20}})
+        self.env["_reconcile_after_sub_sync"](nodes)
+        self.assertEqual(self.db.get_state()["selected_node_id"], chosen)
+        self.assertEqual(self.db.get_state()["extra"], "keep")
+        self.assertEqual(supervisor.Supervisor(self.db).get_status()["node_id"], chosen)
+        self.db.save_nodes(nodes[:1])
+        self.env["_reconcile_after_sub_sync"](nodes[:1])
+        self.assertIsNone(self.db.get_state()["selected_node_id"])
+        self.assertEqual(sup.get_status()["node_id"], "first")
+
+    def test_bad_cache_entries_do_not_break_later_probes_or_erase_valid_history(self):
+        nid = self.initial["id"]
+        hour = int(time.time()) // 3600
+        self.db.save_state({
+            "last_probe": {"bad":None, nid:{"services":[None],"stability":"bad","ttfb_ms":"wrong","http204_ms":22}},
+            "probe_history": {nid:[None, "bad", {"ok":True, "ms":20}]},
+            "probe_stats": {nid:[None, {"h":hour+1, "ok":5}, {"h":hour, "fail":"broken"},
+                                {"h":hour, "ok":1, "ms_sum":20}]},
+        })
+        sup = self.env["SUP"] = supervisor.Supervisor(self.db)
+        self.assertEqual(sup.get_status()["active_probe"], {"http204_ms":22})
+        merged = self.env["_merge_probes"]({nid:{"http204_ok":True, "http204_ms":30}})
+        stability = merged[nid]["stability"]
+        self.assertEqual(stability["samples"], 2)
+        self.assertEqual(stability["samples_24h"], 2)
+        self.assertEqual(stability["avg_ms_24h"], 25)
+
+
 class ProbeSessionTests(DaemonHarness):
     def setUp(self):
         super().setUp()

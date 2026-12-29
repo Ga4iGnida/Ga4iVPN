@@ -131,7 +131,9 @@ def _watch_client_pid(pid: int, server: ExclusiveThreadingHTTPServer) -> bool:
 
 def _update_hourly_stats(buckets: list[dict[str, int]], *, ok: bool, ms: int | None, ts: int) -> tuple[list[dict[str, int]], dict[str, Any]]:
     hour = ts // 3600
-    out = [dict(b) for b in buckets if isinstance(b, dict) and isinstance(b.get("h"), int) and hour - b["h"] < 168]
+    out = [dict(b) for b in buckets if isinstance(b, dict) and type(b.get("h")) is int
+           and 0 <= hour - b["h"] < 168
+           and all(type(b.get(k, 0)) is int and b.get(k, 0) >= 0 for k in ("ok", "fail", "ms_sum"))]
     if out and out[-1]["h"] == hour:
         cur = out[-1]
     else:
@@ -251,6 +253,8 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
     """
     SUP._cancel_scan()
     valid_ids = {n["id"] for n in nodes}
+    if SUP._selected_node_id not in valid_ids:
+        SUP._selected_node_id = None
     SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k in valid_ids}
     SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k in valid_ids}
     SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k in valid_ids}
@@ -265,6 +269,8 @@ def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
         if settings.get("routing_profile") == "ru_relay":
             SUP._log("Selected RU Relay was removed by subscription refresh; stopping tunnel (fail-closed).")
             SUP.stop(unexpected=True)
+            if SUP.active_node_id not in valid_ids:
+                SUP.active_node_id = None
             SUP._chain_error = "Выбранный RU Relay удалён обновлением подписки"
             SUP._relay_status = "error"
             SUP._save_state(connected=False, node_id=SUP.active_node_id, engine=None)
