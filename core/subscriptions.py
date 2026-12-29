@@ -3,6 +3,28 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
+from .diagnostics import redact
+
+
+def _number(value):
+    """Counters and Unix seconds from older profiles may be stored as text."""
+    try:
+        n = int(value)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+    return n if 0 < n <= 253402300799 else 0  # Through year 9999.
+
+
+def _history(sub):
+    events = sub.get("history")
+    if not isinstance(events, list):
+        return []
+    return [row for row in events[-5:] if isinstance(row, dict)]
+
+
+def _diff(row):
+    return {key: _number(row.get(key)) for key in ("added", "removed", "updated")}
+
 
 def parse_group(sub):
     # The parser includes the original group name in the node ID. A display
@@ -12,10 +34,10 @@ def parse_group(sub):
 
 def _record_result(sub, diff, error):
     now = int(time.time())
-    history = list(sub.get("history") or [])
+    history = _history(sub)
     history.append({"ts": now, **diff, "error": error})
     sub.update(history=history[-5:], last_error=error, last_attempt=now,
-               refresh_seq=sub.get("refresh_seq", 0) + 1)
+               refresh_seq=_number(sub.get("refresh_seq")) + 1)
     if not error:
         sub.update(updated_at=now, last_diff=diff)
 
@@ -25,16 +47,18 @@ def record_error(sub, message):
 
 
 def refresh_due(sub, hours, now):
-    if hours <= 0 or now - float(sub.get("updated_at") or 0) < hours * 3600:
+    updated = _number(sub.get("updated_at"))
+    if hours <= 0 or (updated and 0 <= now - updated < hours * 3600):
         return False
     failures = 0
-    for event in reversed(sub.get("history") or []):
+    for event in reversed(_history(sub)):
         if not event.get("error"):
             break
         failures += 1
-    if failures and sub.get("last_attempt"):
+    attempted = _number(sub.get("last_attempt"))
+    if failures and attempted:
         retry = min(3600, 300 * 2 ** min(4, failures - 1))
-        if now - float(sub.get("last_attempt") or 0) < retry:
+        if 0 <= now - attempted < retry:
             return False
     return True
 
@@ -42,7 +66,7 @@ def refresh_due(sub, hours, now):
 def public_subscription(sub):
     """Only UI metadata. The provider may put a token in the URL path itself."""
     try:
-        parsed = urlsplit(sub["url"])
+        parsed = urlsplit(sub.get("url") or "")
         domain = parsed.hostname or ""
         if ":" in domain:
             domain = "[" + domain + "]"
@@ -53,14 +77,16 @@ def public_subscription(sub):
         origin = ""
     # Older builds saved unfiltered network exceptions, including full URLs.
     history = [
-        {**{k: row.get(k, 0) for k in ("ts", "added", "removed", "updated")}, "failed": bool(row.get("error"))}
-        for row in (sub.get("history") or [])[-5:] if isinstance(row, dict)
+        {"ts": ts, **_diff(row), "failed": bool(row.get("error"))}
+        for row in _history(sub) if (ts := _number(row.get("ts")))
     ]
     error = sub.get("last_error", "")
-    if error and not sub.get("refresh_seq"):
-        error = "Не удалось обновить подписку"
-    return dict(name=sub.get("name", ""), origin=origin, count=sub.get("count", 0),
-                updated_at=sub.get("updated_at", 0), last_diff=sub.get("last_diff"),
+    if error:
+        error = (redact(error)[:200] if isinstance(error, str) and _number(sub.get("refresh_seq"))
+                 else "Не удалось обновить подписку")
+    diff = sub.get("last_diff")
+    return dict(name=sub.get("name", ""), origin=origin, count=_number(sub.get("count")),
+                updated_at=_number(sub.get("updated_at")), last_diff=_diff(diff) if isinstance(diff, dict) else None,
                 last_error=error, history=history)
 
 

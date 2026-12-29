@@ -135,6 +135,33 @@ class SubscriptionTests(DaemonHarness):
         for private in ["hidden","pass","secret-path","very-private"]:
             self.assertNotIn(private, json.dumps(public))
 
+    def test_partial_subscription_history_does_not_block_the_scheduler_or_expose_raw_fields(self):
+        old = dict(self.sub, updated_at="broken", refresh_seq="7", last_attempt={"ts":3},
+                   count="2", last_diff={"added":"1", "extra":self.url}, last_error=self.url,
+                   history=[None, "bad", {"ts":9, "error":self.url, "added":self.url}, {"ts":self.url}])
+        self.db.save_subs([old])
+        public = self.env["_public_subs"]()[0]
+        self.assertNotIn("secret-path", json.dumps(public))
+        self.assertEqual(public["updated_at"], 0)
+        self.assertEqual(public["count"], 2)
+        self.assertEqual(public["last_diff"], dict(added=1, removed=0, updated=0))
+        self.assertEqual(public["history"], [dict(ts=9, added=0, removed=0, updated=0, failed=True)])
+        self.db.save_settings({"sub_refresh_hours":1})
+        self.env["_scheduled_sub_refresh"]()
+        saved = self.db.get_subs()[0]
+        self.assertEqual(saved["refresh_seq"], 8)
+        self.assertEqual(saved["last_error"], "")
+        self.assertEqual(self.db.get_nodes(), [self.initial])
+
+    def test_clock_rollback_and_invalid_optional_metadata_cannot_disable_refresh(self):
+        sub = dict(self.sub, updated_at=20000, last_attempt=20000, history=[{"error":"timeout"}])
+        self.assertTrue(subscriptions.refresh_due(sub, 1, 10000))
+        self.assertFalse(subscriptions.refresh_due(sub, 0, 10000))
+        sub.update(history={"bad":1}, refresh_seq="not an integer")
+        subscriptions.record_error(sub, "timeout")
+        self.assertEqual(sub["refresh_seq"], 1)
+        self.assertEqual(len(sub["history"]), 1)
+
     def test_refresh_backoff_and_history_limit(self):
         sub = self.sub
         sub["updated_at"] = 1
