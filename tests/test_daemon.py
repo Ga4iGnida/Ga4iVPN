@@ -450,9 +450,13 @@ class SessionTests(DaemonHarness):
                          dict(connected=True, node_id="current", connected_since=300, session_id="earlier"),
                          dict(connected=True, node_id="old", connected_since=300),
                          dict(connected=True, node_id="current", connected_since=200)]:
-            for path in ["toggle","shutdown","connect"]:
+            for path in ["toggle","shutdown","connect","disconnect","balancer/run","balancer/mode"]:
                 result = self.post(path, expected=expected)
                 self.assertTrue(result["conflict"])
+            self.assertTrue(self.post("balancer/group", group="North", expected=expected)["conflict"])
+        self.assertIsNone(self.sup._scan)
+        self.sup._cancel_scan.assert_not_called()
+        self.assertFalse(self.db.get_settings()["auto_switch"]["enabled"])
         self.sup.start.assert_not_called()
         self.sup.stop.assert_not_called()
         self.env["_shutdown_all"].assert_not_called()

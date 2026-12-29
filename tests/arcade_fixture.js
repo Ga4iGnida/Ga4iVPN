@@ -41,6 +41,10 @@ const mockHost = {
   get_logs:async () => [...sample.logs],
   is_window_hidden:() => false,
   check_update:async () => ({ok:true,current:sample.version,available:false}),
+  run_balancer:async (connect, expected) => {
+    calls.push({connect, expected});
+    return structuredClone(sample);
+  },
   save_settings:async patch => {
     calls.push(structuredClone(patch));
     if (patch.auto_switch) {

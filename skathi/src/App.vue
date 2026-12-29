@@ -212,11 +212,13 @@ const host = {
     daemonCall("POST", "/api/probe", { node_ids:[id], full_services:true, perf_check:true }, 60000),
   probe_group: (node_ids: string[], full_services: boolean) =>
     daemonCall("POST", "/api/probe", { node_ids, full_services, perf_check:false }, 120000),
-  set_balancer_mode: (mode: string, enabled?: boolean, trigger = false) =>
-    daemonCall("POST", "/api/balancer/mode", {mode, enabled, trigger}, 5000),
+  set_balancer_mode: (mode: string, enabled?: boolean, trigger = false, expected?: Record<string, unknown>) =>
+    daemonCall("POST", "/api/balancer/mode", {mode, enabled, trigger, expected}, 5000),
   cancel_search: (id: number) => daemonCall("POST", "/api/balancer/cancel", {id}, 5000),
-  search_group: (group: string) => daemonCall("POST", "/api/balancer/group", {group}, 5000),
-  run_balancer: (connect_if_idle = true) => daemonCall("POST", "/api/balancer/run", {connect_if_idle}, 5000),
+  search_group: (group: string, expected: Record<string, unknown>) =>
+    daemonCall("POST", "/api/balancer/group", {group, expected}, 5000),
+  run_balancer: (connect_if_idle: boolean, expected: Record<string, unknown>) =>
+    daemonCall("POST", "/api/balancer/run", {connect_if_idle, expected}, 5000),
   rename_group: (old_name: string, new_name: string) =>
     daemonCall("POST", "/api/group/rename", {old_name, new_name}, 10000),
   delete_group: (name: string, expected: Record<string, unknown>, expected_ids: string[]) => daemonCall("POST", "/api/group/delete", {name, expected, expected_ids}, 15000),

@@ -17,10 +17,10 @@ export interface HostClient {
   probe_all(full_services: boolean, perf_check: boolean): Promise<ApiResult>;
   probe_node(id: string): Promise<ApiResult>;
   probe_group(node_ids: string[], full_services: boolean): Promise<ApiResult>;
-  set_balancer_mode(mode: string, enabled?: boolean, trigger?: boolean): Promise<ApiResult>;
+  set_balancer_mode(mode: string, enabled?: boolean, trigger?: boolean, expected?: ApiResult): Promise<ApiResult>;
   cancel_search(id: number): Promise<ApiResult>;
-  search_group(group: string): Promise<ApiResult>;
-  run_balancer(connect_if_idle?: boolean): Promise<ApiResult>;
+  search_group(group: string, expected: ApiResult): Promise<ApiResult>;
+  run_balancer(connect_if_idle: boolean, expected: ApiResult): Promise<ApiResult>;
   rename_group(old_name: string, new_name: string): Promise<ApiResult>;
   delete_group(name: string, expected: ApiResult, ids: string[]): Promise<ApiResult>;
   refresh_group(name: string): Promise<ApiResult>;

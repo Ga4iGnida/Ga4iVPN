@@ -175,6 +175,12 @@ function showAutomation(auto) {
     box.disabled = autoSaving || manual || !STATE.daemonUp || !!modeChange;
   }
   const toggle = $("autoSwitch");
+  if ($("runBalancerBtn")) {
+    const connected = !!STATE.status?.connected;
+    $("runBalancerBtn").textContent = connected ? "Проверить сейчас" : "Автоподбор";
+    $("runBalancerBtn").title = connected ? "Проверить серверы и при необходимости переключиться" :
+      "Найти сервер и подключиться к нему";
+  }
   toggle?.classList?.toggle("on", on && !autoSaving);
   toggle?.classList?.toggle("busy", autoSaving);
   if ($("autoCaption")) $("autoCaption").textContent = autoSaving ? "…" : on ? "Вкл" : "Выкл";
@@ -424,7 +430,7 @@ async function initArcade() {
   };
 }
 
-async function connectByProfile(group = null) {
+async function connectByProfile(group = null, expected = sessionSnapshot(STATE.status)) {
   if (pending || !STATE.daemonUp) return;
   const mode = group === null ? activeMode() : "fastest";
   const modeIdx = modeIndex(mode);
@@ -437,7 +443,7 @@ async function connectByProfile(group = null) {
   try {
     connectionRevision++;
     // Only the daemon sees the fresh probe results.
-    const res = group === null ? await host.set_balancer_mode(mode, true, true) : await host.search_group(group);
+    const res = group === null ? await host.set_balancer_mode(mode, true, true, expected) : await host.search_group(group, expected);
     if (!res?.ok) return toast(res?.error || "Ошибка балансера", true);
     if (res.settings && STATE.settings) STATE.settings.auto_switch = res.settings;
     if (res.status) STATE.status = res.status;
@@ -548,13 +554,17 @@ export function sessionSnapshot(status) {
     session_id: status?.session_id};
 }
 
+function sameSession(expected) {
+  const current = sessionSnapshot(STATE.status);
+  return STATE.daemonUp && !pending && current.connected === expected.connected && current.node_id === expected.node_id &&
+    current.connected_since === expected.connected_since && current.session_id === expected.session_id;
+}
+
 async function confirmGameChange(action) {
   if (!STATE.status?.connected || !(STATE.guardian?.game || STATE.status.balancer?.game_hold)) return true;
   const expected = sessionSnapshot(STATE.status), revision = connectionRevision;
   if (!await confirmAction("Игра запущена. Соединение с игровым сервером может прерваться. " + action + "?", action)) return false;
-  return !pending && STATE.daemonUp && revision === connectionRevision && !!STATE.status?.connected &&
-    STATE.status.node_id === expected.node_id && STATE.status.connected_since === expected.connected_since &&
-    STATE.status.session_id === expected.session_id;
+  return revision === connectionRevision && sameSession(expected);
 }
 
 async function changeConnection(id) {
@@ -1994,12 +2004,12 @@ async function requestGroupConnection(group) {
   if (!STATE.daemonUp) return toast("Нет связи со службой VPN", true);
   if (pending) return toast(pending);
   if (STATE.status?.balancer?.search) return toast("Поиск уже идёт");
-  const revision = connectionRevision, node = STATE.status?.node_id;
+  const revision = connectionRevision, expected = sessionSnapshot(STATE.status);
   if (STATE.status?.connected && !await confirmAction(
     "Сравнить серверы группы «" + group + "» и подключиться к лучшему? При смене сервера связь может прерваться.",
     "Сравнить и подключиться")) return;
-  if (revision !== connectionRevision || node !== STATE.status?.node_id || STATE.status?.balancer?.search) return;
-  await connectByProfile(group);
+  if (revision !== connectionRevision || !sameSession(expected) || STATE.status?.balancer?.search) return;
+  await connectByProfile(group, expected);
 }
 
 function openGroupMenu(x, y, groupName) {
@@ -2531,12 +2541,16 @@ async function init() {
   $("runBalancerBtn").onclick = (e) => withBusy(e.currentTarget, async () => {
     if (tuningSaving) return;
     if (activeMode() === "manual") return toast("Выберите автоматический режим для проверки");
+    const expected = sessionSnapshot(STATE.status);
     if (tuningDirty) {
       if (!await confirmAction("Проверить серверы с новыми параметрами балансера?", "Сохранить и проверить")) return;
       if (!await saveAutoOptions()) return;
     }
+    if (!sameSession(expected)) return toast("Подключение изменилось. Повторите проверку.", true);
+    if (STATE.guardian?.game && !STATE.status?.balancer?.game_mode &&
+        !await confirmGameChange("Запустить подбор сервера")) return;
     connectionRevision++;
-    const res = await host.run_balancer(true);
+    const res = await host.run_balancer(true, expected);
     if (!res.ok) return toast(res.error || "Не удалось запустить балансер", true);
     if (res.status) {
       connectionRevision++;

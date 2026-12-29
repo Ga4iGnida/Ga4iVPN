@@ -50,7 +50,7 @@ from core.rpc import (
 )
 from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store, POE_PROCESSES
 from core.subscriptions import parse_group, public_subscription, record_error, refresh_due, sync_nodes
-from core.supervisor import Supervisor
+from core.supervisor import SESSION_CHANGED, Supervisor
 from core.updates import (
     begin_download,
     check_for_update,
@@ -725,23 +725,6 @@ def _download_update(version: str) -> None:
             SUP._log(f"Обновление {result['version']} · SHA-256 OK · {reason}")
 
 
-def _session_changed(body: dict[str, Any]) -> bool:
-    """Reject stale UI commands under SUP.lock. Older clients omit the snapshot."""
-    expected = body.get("expected")
-    if expected is None:
-        return False
-    running = SUP.is_running()
-    if not isinstance(expected, dict) or expected.get("connected") is not running:
-        return True
-    if "session_id" in expected and expected["session_id"] != SUP._session_id:
-        return True
-    return running and (expected.get("node_id") != SUP.active_node_id or
-                        expected.get("connected_since") != SUP._connected_since_wall)
-
-
-_SESSION_CHANGED = {"ok": False, "conflict": True, "error": "Подключение уже изменилось. Повторите действие."}
-
-
 class DaemonHandler(BaseHTTPRequestHandler):
     timeout = 30
 
@@ -863,8 +846,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
             nid = body.get("node_id")
             source = "ui.server" if body.get("source") == "ui.server" else "api"
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 res = SUP.start(nid if isinstance(nid, str) else None, source=source)
             return send_json(self, 200, {**res, "nodes": _sanitized_nodes()})
 
@@ -875,14 +858,18 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return send_json(self, 200, {"ok": True, "kill_switch_active": SUP.guard.active})
 
         if path == "/api/disconnect":
-            return send_json(self, 200, SUP.stop())
+            with SUP.lock:
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
+                res = SUP.stop()
+            return send_json(self, 200, res)
 
         if path == "/api/toggle":
             nid = body.get("node_id")
             nid_s = nid if isinstance(nid, str) else None
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 if SUP.is_running() and (nid_s is None or nid_s == SUP.active_node_id):
                     res = SUP.stop()
                 else:
@@ -927,8 +914,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/node/delete":
             nid = str(body.get("node_id") or "")
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 current = STORE.get_nodes()
                 nodes = [n for n in current if n["id"] != nid]
                 if len(nodes) == len(current):
@@ -971,8 +958,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return send_json(self, 400, {"ok": False, "error": "Укажи название группы"})
             with SUP.lock:
                 nodes = STORE.get_nodes()
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 removed_ids = {n["id"] for n in nodes if (n.get("group") or "Imported") == gname}
                 expected = body.get("expected_ids")
                 if expected is not None and (not isinstance(expected, list) or
@@ -1019,8 +1006,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
             mode = str(body.get("mode") or "fastest")
             enabled = body.get("enabled") if "enabled" in body else None
             trigger = bool(body.get("trigger", False))
-            res = SUP.set_balancer_mode(mode, enabled=enabled, trigger=trigger)
-            return send_json(self, 200 if res.get("ok") else 400, res)
+            res = SUP.set_balancer_mode(mode, enabled=enabled, trigger=trigger, expected=body.get("expected"))
+            return send_json(self, 409 if res.get("conflict") else 200 if res.get("ok") else 400, res)
 
         if path == "/api/balancer/cancel":
             return send_json(self, 200, SUP.cancel_search(body.get("id")))
@@ -1029,11 +1016,13 @@ class DaemonHandler(BaseHTTPRequestHandler):
             group = body.get("group")
             if not isinstance(group, str) or not group:
                 return send_json(self, 400, {"ok": False, "error": "Укажите группу"})
-            return send_json(self, 200, SUP.trigger_balancer(connect_if_idle=True, group=group))
+            res = SUP.trigger_balancer(connect_if_idle=True, group=group, expected=body.get("expected"))
+            return send_json(self, 409 if res.get("conflict") else 200, res)
 
         if path == "/api/balancer/run":
             connect_if_idle = bool(body.get("connect_if_idle", False))
-            return send_json(self, 200, SUP.trigger_balancer(connect_if_idle=connect_if_idle))
+            res = SUP.trigger_balancer(connect_if_idle=connect_if_idle, expected=body.get("expected"))
+            return send_json(self, 409 if res.get("conflict") else 200, res)
 
         if path == "/api/import":
             raw_text = str(body.get("text") or "").strip()
@@ -1118,8 +1107,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/split-tun":
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 body.pop("expected", None)
                 prev_split = STORE.get_split_tun()
                 try:
@@ -1141,8 +1130,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             reloaded = False
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 body.pop("expected", None)
                 prev_settings = STORE.get_settings()
                 try:
@@ -1340,8 +1329,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/config/import":
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 body.pop("expected", None)
                 code, payload = _validate_and_import_profile(body)
                 if payload.get("ok"):
@@ -1357,8 +1346,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
 
         if path == "/api/shutdown":
             with SUP.lock:
-                if _session_changed(body):
-                    return send_json(self, 409, _SESSION_CHANGED)
+                if SUP.session_changed(body.get("expected")):
+                    return send_json(self, 409, SESSION_CHANGED)
                 _shutdown_all(self.server, delay=0.2)  # type: ignore[arg-type]
             return send_json(self, 200, {"ok": True})
 

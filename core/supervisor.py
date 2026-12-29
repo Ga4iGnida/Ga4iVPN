@@ -38,6 +38,7 @@ _PROXY_ERR_RE = re.compile(
     re.I,
 )
 CORE_PID_FILE = DATA_DIR / "core.pid"
+SESSION_CHANGED = {"ok": False, "conflict": True, "error": "Подключение уже изменилось. Повторите действие."}
 
 
 _SENSITIVE_LOG = re.compile(
@@ -208,6 +209,18 @@ class Supervisor:
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def session_changed(self, expected: dict[str, Any] | None) -> bool:
+        """Check the UI snapshot while holding the start lock. Legacy clients omit it."""
+        if expected is None:
+            return False
+        running = self.is_running()
+        if not isinstance(expected, dict) or expected.get("connected") is not running:
+            return True
+        if "session_id" in expected and expected["session_id"] != self._session_id:
+            return True
+        return running and (expected.get("node_id") != self.active_node_id or
+                            expected.get("connected_since") != self._connected_since_wall)
 
     def _begin_session(self, phys: dict[str, Any]) -> None:
         """A newly started or rolled-back core has its own recovery clock."""
@@ -1217,10 +1230,12 @@ class Supervisor:
                 self._balancer_wake.set()
 
     def trigger_balancer(self, *, connect_if_idle: bool = False, group: str | None = None,
-                         source: str = "ui.check") -> dict[str, Any]:
+                         source: str = "ui.check", expected: dict[str, Any] | None = None) -> dict[str, Any]:
         if repeat := self._already_connecting(group):
             return repeat
         with self.lock:
+            if self.session_changed(expected):
+                return SESSION_CHANGED
             mode = self.store.get_settings()["auto_switch"].get("mode", "fastest")
             if group is not None:
                 if not isinstance(group, str) or not group or not any(
@@ -1241,13 +1256,16 @@ class Supervisor:
             self._balancer_wake.set()
             return {"ok": True, "started": True, "status": self.get_status()}
 
-    def set_balancer_mode(self, mode: str, *, enabled: bool | None = None, trigger: bool = False) -> dict[str, Any]:
+    def set_balancer_mode(self, mode: str, *, enabled: bool | None = None, trigger: bool = False,
+                          expected: dict[str, Any] | None = None) -> dict[str, Any]:
         if mode not in ("fastest", "services", "rotate", "manual"):
             return {"ok": False, "error": "Неверный режим балансера"}
         if trigger and (repeat := self._already_connecting(None, mode, enabled)):
             return repeat
         patch: dict[str, Any] = {"mode": mode}
         with self.lock:
+            if self.session_changed(expected):
+                return SESSION_CHANGED
             auto = self.store.get_settings()["auto_switch"]
             if mode == "manual":
                 patch["enabled"] = False

@@ -108,6 +108,8 @@ def check_settings(page, screenshots):
     page.click("#revertAutoBtn")
     assert page.input_value("#asGames").startswith("PathOfExile.exe")
     assert page.evaluate("qa.calls.length") == 1
+    page.click("#runBalancerBtn")
+    assert page.evaluate("qa.calls.at(-1).expected.session_id") == "fixture"
 
 
 def check_warnings(page, screenshots):
@@ -135,6 +137,7 @@ def check_warnings(page, screenshots):
     alert.click()
     assert page.locator("#killSwitch").is_checked()
     assert page.evaluate("document.activeElement.id") == "killSwitch"
+    assert page.text_content("#runBalancerBtn") == "Автоподбор"
     page.evaluate("qa.sample.ok = false; pollStatus()")
     assert alert.is_hidden()
     assert "Нет связи" in page.inner_text("#liveState")

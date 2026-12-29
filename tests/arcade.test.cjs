@@ -24,7 +24,7 @@ test("double click with cached probes queues just one daemon decision", async ()
   const {context, calls, errors} = setup(() => ({ok:true, settings:{mode:"rotate"}}));
   vm.runInContext("fighter = 2", context);
   await Promise.all([context.connectByProfile(), context.connectByProfile()]);
-  assert.deepEqual(calls, [["set_balancer_mode", "rotate", true, true]]);
+  assert.deepEqual(calls, [["set_balancer_mode", "rotate", true, true, context.sessionSnapshot({})]]);
   assert.equal(errors.length, 0);
   assert.equal(vm.runInContext("pending", context), "");
 });
@@ -217,7 +217,8 @@ test("main button routes automatic selection, manual selection and disconnect se
   await context.toggleMainConnection();
   context.STATE.status = {connected:false, balancer:{enabled:false}};
   await context.toggleMainConnection();
-  assert.deepEqual(calls, [["set_balancer_mode","fastest",true,true],["connect",undefined],["connect",undefined]]);
+  assert.deepEqual(calls, [["set_balancer_mode","fastest",true,true,context.sessionSnapshot({connected:false})],
+    ["connect",undefined],["connect",undefined]]);
 });
 
 test("hero distinguishes 204 latency, jitter and service timings when automation is off", () => {
@@ -424,7 +425,7 @@ test("group uses the daemon without cached probes or changing fighter preference
     mode:"manual",enabled:false,search:{id:5,mode:"fastest",source:"ui.group",stage:"queued"}}}}));
   context.STATE.settings.auto_switch = {mode:"manual",enabled:false};
   await context.connectByProfile("My group");
-  assert.deepEqual(calls,[["search_group","My group"]]);
+  assert.deepEqual(calls,[["search_group","My group",context.sessionSnapshot({})]]);
   assert.equal(context.STATE.settings.auto_switch.mode,"manual");
   assert.equal(context.STATE.status.balancer.search.id,5);
 });
@@ -603,9 +604,12 @@ test("group action confirms, respects a competing search and only sends the chos
   context.confirmAction = async () => { context.STATE.status.node_id = "other"; return true; };
   await context.requestGroupConnection("EU");
   assert.deepEqual(calls,[]);
+  context.confirmAction = async () => { context.STATE.status.session_id = "new"; return true; };
+  await context.requestGroupConnection("EU");
+  assert.deepEqual(calls,[]);
   context.confirmAction = async () => true;
   await context.requestGroupConnection("DE");
-  assert.deepEqual(calls,[["search_group","DE"]]);
+  assert.deepEqual(calls,[["search_group","DE",context.sessionSnapshot({connected:true,node_id:"other",session_id:"new"})]]);
 });
 
 test("server strip counts down locally and distinguishes game hold from disabled auto", () => {
