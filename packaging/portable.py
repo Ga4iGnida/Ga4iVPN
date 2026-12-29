@@ -63,7 +63,7 @@ def copy_application(root, release_dir):
     for name in ("Ga4iVPN.exe", "icu.skpk"):
         shutil.copyfile(release_dir / name, gui / name)
     for name in ("launcher.py", "daemon.py", "probe_service.py", "cli.py", "start.bat", "README.md", "README.en.md", "LICENSE",
-                 "docs/images/arcade.png", "docs/images/compact.png", "docs/images/relay.png",
+                 "docs/images/arcade.png", "docs/images/compact.png", "docs/images/relay.png", "docs/images/balancer.png",
                  "docs/images/dungeon.svg", "docs/images/route.svg",
                  "core/__init__.py", "core/builders.py", "core/diagnostics.py", "core/migrate.py", "core/netprobe.py", "core/parsers.py",
                  "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",

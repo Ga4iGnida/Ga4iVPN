@@ -1,5 +1,6 @@
 import hashlib
 import io
+import re
 from pathlib import Path
 import runpy
 import tempfile
@@ -38,6 +39,10 @@ class PackageTests(unittest.TestCase):
         portable["copy_application"](stage, gui)
         for path in (ROOT / "core").glob("*.py"):
             self.assertTrue((stage / "core" / path.name).is_file(), path.name)
+        for guide in ("README.md", "README.en.md"):
+            text = (stage / guide).read_text(encoding="utf-8")
+            for path in re.findall(r"!\[[^\]]*\]\((docs/images/[^)]+)\)", text):
+                self.assertTrue((stage / path).is_file(), path)
         for private in ["data","data-dev","tests",".git","skathi/node_modules"]:
             self.assertFalse((stage / private).exists())
 

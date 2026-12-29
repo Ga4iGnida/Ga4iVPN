@@ -10,11 +10,11 @@ Bring your own servers, compare latency and connect through one or two hops.</p>
   &nbsp; · &nbsp; <a href="https://github.com/Ga4iGnida/Ga4iVPN/releases">All releases</a>
 </p>
 
-<p align="center"><a href="#installation">Installation</a>　·　<a href="#first-connection">First connection</a>　·　<a href="#ru-relay">RU Relay</a>　·　<a href="#kill-switch">Kill Switch</a>　·　<a href="#choose-your-fighter">Fighters</a>　·　<a href="#troubleshooting">Help</a></p>
+<p align="center"><a href="#installation">Installation</a>　·　<a href="#first-connection">First connection</a>　·　<a href="#updating">Updates</a>　·　<a href="#ru-relay">RU Relay</a>　·　<a href="#kill-switch">Kill Switch</a>　·　<a href="#choose-your-fighter">Fighters</a>　·　<a href="#troubleshooting">Help</a></p>
 
 ![Dungeon Arcade with Billy, a Moscow to Helsinki route and service checks](docs/images/arcade.png)
 
-*Ga4iVPN 2.6.0. All screenshots use sample servers and measurements. The app interface is in Russian. This guide includes the Russian labels you need.*
+*The screenshots show the source build with sample servers and measurements. Some buttons may look different in the latest release. This guide uses the Russian labels you see in the app.*
 
 **You need a subscription or server credentials from your provider.** The ZIP includes Python, its libraries, sing-box, Xray, Wintun and geodata. No build tools or WebView2 installation required.
 
@@ -50,11 +50,22 @@ The [installer](packaging/install.ps1) places the app in `%ProgramFiles%\Ga4iVPN
 
 </details>
 
-### Upgrading from 2.9.2
+## Updating
+
+1. Open **Настройки → Обновления → Проверить обновления** (Settings → Updates → Check for updates). The installed version appears here too.
+2. Choose **Скачать без установки** (download only) to keep playing or stay connected. The client verifies SHA-256 and stores the archive locally. Closing a game does not start installation.
+3. When you can disconnect, choose **Установить и перезапустить** (install and restart). A verified ZIP for the same version can be reused. **Обновить и перезапустить** (update and restart) combines the download and installation.
+
+**Restarting disconnects the VPN and can interrupt a game.** The installer waits while it detects Path of Exile or PoE 2, even with the balancer off. For other games, enable [game mode](#game-mode) and add the executable names.
+
+If installation fails, see `data/logs/update.log`. The installer backs up changed files and profile data in `data/backups/update-…` and attempts to restore the previous version if startup fails. The `profile` directory holds your original files. The `failed-profile` directory can contain edits made during the failed launch. Both are private.
+
+<details>
+<summary><strong>Upgrading from 2.9.2</strong></summary>
 
 If the old updater closes without installing, exit from the tray and extract the verified new ZIP into a **separate directory**. Run **upgrade-2.9.2.bat** there (as administrator for Program Files), enter the old folder containing **start.bat** and press Enter. Approve the service prompt and wait for your server list. The old folder name may still include the previous version number.
 
-From 2.9.3 onward use the in-app updater. It verifies SHA-256, backs up changed files and profile data under data/backups, checks the window and services and restores the previous files on installation failure. See data/logs/update.log for errors. Backups contain private settings.
+</details>
 
 ## First connection
 
@@ -67,11 +78,11 @@ Supported formats include HTTP(S) subscriptions, VLESS, VMess, Trojan, Shadowsoc
 | Task | Where to find it |
 | --- | --- |
 | Find a server, change its core or assign a role | <kbd>Ctrl</kbd> + <kbd>F</kbd>, then the **•••** menu on the server row |
-| Check ChatGPT, Gemini, DeepSeek, YouTube and Steam | **Чек сервисов** for the selected server |
+| Check ChatGPT, Gemini, DeepSeek, YouTube and Steam | **Проверить сервисы** for the selected server |
 | Refresh subscriptions or set a schedule | **Импорт → Обновить подписки**. The history lists added, removed and changed entries |
 | Route apps and domains separately | **Split-TUN** supports country, domain, IP/CIDR, process and executable path rules |
-| Recover after sleep or a network change | **Настройки → Автовосстановление соединения** |
-| Start with Windows, connect on launch or transfer a profile | **Настройки** (settings) |
+| Recover after sleep or a network change | **Настройки → Общие → Автовосстановление соединения** |
+| Start with Windows, connect on launch or transfer a profile | **Настройки → Общие** (Settings → General) |
 | Keep the tunnel active in the background | Close the window to hide it in the tray. Choose **Выход (выключить VPN)** in the tray to stop the services |
 
 ## Routing profiles
@@ -104,12 +115,12 @@ With IPv6 set to Off, TUN captures and blocks IPv6 and the built-in DNS returns 
 
 ![Two-hop connection from a PC through Moscow and Helsinki to the internet](docs/images/route.svg)
 
-For this example, use **Moscow** and **Helsinki**. You need two different servers that support a common core. Confirm their locations with your provider. The `[RELAY]` and `[EXIT]` labels are manual tags and do not verify geography.
+This example uses **Москва** (Moscow) and **Хельсинки** (Helsinki). You need two different servers that support a common core. Confirm their locations with your provider. The `[RELAY]` and `[EXIT]` labels are manual tags and do not verify geography.
 
 1. Import both servers. Disconnect any active VPN session before changing the route.
-2. In **Split-TUN**, choose **RU Relay**. Select **Moscow** in the intermediate server field.
+2. In **Split-TUN**, choose **RU Relay**. Select **Москва** in the intermediate server field.
 3. Start with **Весь трафик через RU Relay** (full tunnel) and MTU **1400**. Click **Сохранить режим** (save mode).
-4. Return to **Серверы** and click **Helsinki**. This selection determines the exit. Look for `Moscow → Helsinki` and **VPN подключён** (VPN connected) at the top.
+4. Return to **Серверы** and click **Хельсинки**. This selection determines the exit. Look for `Москва → Хельсинки` and **VPN подключён** (VPN connected) at the top.
 
 You can also route Russian destinations directly or use custom Split-TUN rules. If automatic selection is on, check the selected exit. Mark trusted exits as **[EXIT]** in the **•••** menu. If any exit is marked, RU Relay automatic selection is restricted to marked exits. Otherwise it considers compatible nodes except the selected relay and nodes marked **[RELAY]**. Verify server locations with your provider.
 
@@ -127,19 +138,25 @@ You can also route Russian destinations directly or use custom Split-TUN rules. 
 
 This system-wide Windows feature protects a VPN session. **Off by default.**
 
-1. Disconnect first. Enable **Настройки → Общие настройки → Kill Switch** (Settings → General → Kill Switch).
+1. Disconnect first. Enable **Настройки → Общие → Kill Switch** (Settings → General → Kill Switch).
 2. Connect and look for **защита активна** (protection active). Protected sessions use full tunnel. Split-TUN exceptions are suspended. Direct LAN access, other VPNs and probes of other first hops may be unavailable.
 3. If the core crashes, Windows Filtering Platform blocks outbound IPv4 and IPv6 outside the tunnel, including DNS, throughout recovery. Exceptions cover loopback, DHCP and the core connecting to the first hop's address and port. The first hop hostname can use system DNS **before** filters are armed.
 
-**Restore normal internet access** by disabling protection or quitting the VPN from the tray. If the window is unavailable, run `restore-internet.bat` from the same installation. It requests a disconnect and disables protection via the local service. Restart Windows if the daemon is frozen.
+When access is blocked, click **Настройки защиты** (protection settings) under the connection buttons. Opening settings leaves protection on. Reconnect to restore VPN access. To allow direct access, disable protection or quit the VPN from the tray. If the window is unavailable, run `restore-internet.bat` from the same installation. It requests a disconnect and disables protection via the local service. Restart Windows if the daemon is frozen.
 
 The policy does not cover boot, manual disconnect, app exit or a crash of the controller daemon itself. The initial VPN connectivity check must succeed, otherwise temporary filters are removed. Filters do not survive a reboot. Reconnect after turning protection off to restore Split-TUN.
 
 ## Choose your fighter
 
-<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. With fighter linking on, Mark pauses automation and Billy, Van or Ricardo restore it. To keep it off across fighter changes, clear **Настройки → Фоновый балансер → Включено** in an automatic mode and save. Changing fighters alone never connects the VPN.
+Open **Настройки → Балансер** (Settings → Balancer). The **Вкл / Выкл** (on/off) switch next to the heading and the mode selector take effect immediately. In manual mode, choose an automatic mode first.
 
-With automation enabled, **Подключить** runs server selection. Selecting an individual server connects to it directly. The default health check interval is 45 seconds. Billy compares eligible nodes every 300 seconds, adjustable from 60 to 3600 seconds. Lightweight HTTP 204 checks shortlist candidates before optional speed tests. Confirmed failures can trigger an earlier scan subject to the switching cooldown.
+For intervals, thresholds and the game list, click **Сохранить** (save) or press <kbd>Ctrl</kbd> + <kbd>S</kbd>. A dot on the balancer tab means you have unsaved edits. **Отменить** (discard) restores the saved values.
+
+![Balancer timers, game list and a pending interval change](docs/images/balancer.png)
+
+<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. With fighter linking on, Mark selects manual mode and the other fighters select automatic modes. Changing fighters alone never connects the VPN.
+
+With automation enabled, **Автоподбор** starts server selection. **Подключить лучший** limits the search to one group. Selecting an individual server connects to it directly. The default health check interval is 45 seconds. Billy compares eligible nodes every 300 seconds, adjustable from 60 to 3600 seconds. Lightweight HTTP 204 checks shortlist candidates before optional speed tests. Confirmed failures can trigger an earlier scan subject to the switching cooldown.
 
 Settings show recent decisions and separate warm HTTP 204 latency, jitter, speed and average response time across reachable services. The last detailed results remain visible between lightweight checks.
 
@@ -158,7 +175,7 @@ A healthy connection switches only for a gain above 15% and at least 20 ms. For 
 
 ### Game mode
 
-Open **Настройки → Фоновый балансер**, enable **Игровой режим**, review the executable names and click **Сохранить настройки**. Game mode defaults to off. Path of Exile and PoE 2 are prelisted. Add one .exe name per line without directories.
+Open **Настройки → Балансер**, enable **Игровой режим** (game mode), review the executable names and click **Сохранить**. Game mode defaults to off. Path of Exile and PoE 2 are prelisted. Add one .exe name per line without directories.
 
 While a listed game is running and the active route answers HTTP 204, the balancer runs lightweight checks only and defers automatic switching. Normal checks resume on the next cycle after the game exits. Recovery from lost connectivity, manually switching servers or restarting the app can interrupt play.
 
@@ -167,7 +184,7 @@ Each optional speed test downloads 256 KB. The percentage beside the latency sho
 <details>
 <summary><strong>Compact mode without portraits or voice clips</strong></summary>
 
-Enable **Настройки → Компактный классический вид**. The same panel lets you select the balancing mode directly.
+Enable **Настройки → Общие → Компактный классический вид** (Settings → General → Compact classic view). Select the mode on the adjacent **Балансер** tab.
 
 ![Compact view showing server availability statistics](docs/images/compact.png)
 
@@ -175,28 +192,32 @@ Enable **Настройки → Компактный классический в
 
 ## Troubleshooting
 
-- **Cannot reach the core.** Exit the previous copy from the tray. Use `start.bat` or the Start menu shortcut and approve UAC. Two copies share the same local ports.
+- **Cannot reach the core.** Exit the previous copy from the tray. Use `start.bat` or the Start menu shortcut and approve UAC. Two portable copies share the same local ports.
 - **The chain will not connect.** Check that the relay and exit are different, reachable and compatible with the same core. Open **Журнал** (log) for details.
 - **Need to report a problem?** Select **Журнал → Экспорт диагностики** (export diagnostics). Review the ZIP before sharing. Keep your `data` folder, subscription links, keys and API token private.
-- **Updating.** Open **Настройки → Проверить обновления** (check for updates). The client verifies the downloaded ZIP against its SHA-256 checksum. Exit from the tray and back up your data before replacing files.
+- **The profile cannot be read.** Exit from the tray, copy the entire `data` directory to a private location and check file permissions. If a file is damaged, restore the file named in the error message from your own backup. Keep the originals and the recovery journal.
 
 <details>
 <summary><strong>Development, builds and network testing</strong></summary>
 
 The native Skathi interface lives in [skathi/src](skathi/src). The [daemon](daemon.py) controls the tunnel and balancer on `127.0.0.1:17777`. The [probe service](probe_service.py) runs on `127.0.0.1:17778`. The local API uses a bearer token.
 
-Build on Windows x64 with Python 3.12+, Node.js and Bun. To run from source, copy `deps` from the release ZIP into the project root.
+Launching `start.bat` from a Git checkout selects the DEV profile in `data-dev` on ports `18777` and `18778`. DEV uses a local proxy. Portable uses `data` on ports `17777` and `17778`.
+
+Build on Windows x64 with Python 3.12+, Node.js 22.13+ and Bun. Copy `deps` from a verified release ZIP to the project root. UI tests use the installed Edge browser and fixture data.
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 node --test tests/arcade.test.cjs
-cd skathi
+python -m pip install -r tests/requirements-ui.txt
+python tests/arcade_smoke.py --channel msedge
+Set-Location skathi
 bun install --frozen-lockfile
 bun run typecheck
 bun run check
 bun run publish
-cd ..
+Set-Location ..
 python packaging/portable.py C:\BuildCache\Ga4iVPN skathi/dist/release
 ```
 

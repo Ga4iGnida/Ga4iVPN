@@ -22,6 +22,34 @@ def build_page() -> str:
       <style>{host_css}{css}</style><body>{markup}<script>{code}\n{fixture}</script></body></html>"""
 
 
+def capture_guide(page, folder):
+    """Render the README views with a self-contained, fictional profile."""
+    page.set_viewport_size(dict(width=1120, height=720))
+    page.mouse.move(1, 1)
+    page.evaluate("""() => {
+        finishLine();
+        switchPanel('nodes');
+        STATE.nodes[0].role = 'exit';
+        Object.assign(STATE.nodes[3], {name:'Москва',role:'relay',protocol:'VLESS',transport:'WS'});
+        Object.assign(STATE.settings, {routing_profile:'ru_relay',
+            ru_relay:{relay_node_id:'node3',split_mode:'full_tunnel',chain_mtu:1400}});
+        Object.assign(STATE.status, {routing_profile:'ru_relay',relay_node_id:'node3',
+            relay_node_name:'Москва',relay_probe:{http204_ms:16},relay_status:'ok',exit_status:'ok'});
+        renderNodes();
+        renderRoutingMode();
+    }""")
+    assert page.inner_text("#activeNodeName") == "Москва → Хельсинки"
+    page.screenshot(path=folder / "arcade.png")
+    page.evaluate("switchPanel('split')")
+    assert page.input_value("#relayNodeSelect") == "node3"
+    page.screenshot(path=folder / "relay.png")
+    page.evaluate("switchPanel('nodes'); compactMode=true; applyCompact(); renderHero()")
+    assert page.locator("#toast").is_hidden()
+    page.screenshot(path=folder / "compact.png")
+    page.reload()
+    assert page.evaluate("window.ready")
+
+
 def check_layout(page, screenshots):
     for width, height in ((760, 560), (980, 720), (1200, 820), (2560, 1440)):
         page.set_viewport_size(dict(width=width, height=height))
@@ -59,6 +87,8 @@ def check_settings(page, screenshots):
     page.evaluate("pollStatus()")
     assert page.input_value("#asInterval") == "60"
     if screenshots:
+        page.mouse.move(1, 1)
+        page.evaluate("document.activeElement?.blur(); finishLine()")
         page.screenshot(path=screenshots / "balance-draft.png")
     page.click("#runBalancerBtn")
     assert page.locator("#confirmCancelBtn").evaluate("btn => btn === document.activeElement")
@@ -213,7 +243,8 @@ def main():
         html.write_text(build_page(), encoding="utf-8")
         browser = pw.chromium.launch(channel=args.channel, headless=True)
         try:
-            page = browser.new_page(reduced_motion="reduce", offline=True)
+            page = browser.new_page(reduced_motion="reduce", offline=True, timezone_id="UTC")
+            page.clock.set_fixed_time(1735734600000)
             errors = []
             page.set_default_timeout(4000)
             page.on("pageerror", lambda error: errors.append(str(error)))
@@ -221,6 +252,8 @@ def main():
             page.goto(html.as_uri())
             assert page.evaluate("window.ready"), errors
             assert page.evaluate("document.fonts.check('16px Russo') && document.fonts.check('10px Arcade')")
+            if args.screenshots:
+                capture_guide(page, args.screenshots)
             check_layout(page, args.screenshots)
             check_settings(page, args.screenshots)
             check_warnings(page, args.screenshots)
