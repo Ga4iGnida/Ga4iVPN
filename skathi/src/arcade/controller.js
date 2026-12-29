@@ -602,6 +602,7 @@ async function changeConnection(id) {
 const $ = id => document.getElementById(id);
 let openTab = "nodes";
 let logsView = "events";
+let logLines = [], logRequest = 0, logPending = false;
 let connsFilter = "all";
 let connsSearch = "";
 let connsPaused = false;
@@ -647,15 +648,25 @@ function switchPanel(tab, page = settingsPage) {
 }
 
 function setLogsView(view) {
-  logsView = view === "conns" ? "conns" : "events";
-  $("logsModeEvents")?.classList.toggle("active", logsView === "events");
-  $("logsModeConns")?.classList.toggle("active", logsView === "conns");
-  $("eventsPane")?.classList.toggle("hidden", logsView !== "events");
+  if (logsView === view) return;
+  logsView = view;
+  document.querySelectorAll("[data-journal]").forEach(b => {
+    const active = b.dataset.journal === view;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+  $("eventsPane")?.classList.toggle("hidden", logsView === "conns");
   $("connsPane")?.classList.toggle("hidden", logsView !== "conns");
-  $("eventsActions")?.classList.toggle("hidden", logsView !== "events");
+  $("eventsActions")?.classList.toggle("hidden", logsView === "conns");
   $("connsActions")?.classList.toggle("hidden", logsView !== "conns");
   if (logsView === "conns") void refreshConnections();
-  else void refreshLogs();
+  else {
+    $("logsSearch").value = "";
+    logLines = [];
+    $("logsBox").textContent = "Загрузка…";
+    $("logsCount").textContent = "";
+    void refreshLogs();
+  }
 }
 
 function sourceLabel(source) {
@@ -1790,9 +1801,18 @@ async function runUpdate(deferInstall) {
 }
 
 function renderLogs(lines) {
-  const box = document.getElementById("logsBox");
-  box.textContent = (lines || []).join("\n") || "(пока пусто)";
-  box.scrollTop = box.scrollHeight;
+  logLines = Array.isArray(lines) ? lines : [];
+  const box = $("logsBox");
+  const query = $("logsSearch").value.trim().toLowerCase();
+  const matches = query ? logLines.filter(s => s.toLowerCase().includes(query)) : logLines;
+  $("logsCount").textContent = query ? matches.length + " / " + logLines.length : "Строк " + logLines.length;
+  const empty = {events:"Пока нет событий.", balancer:"Пока нет решений балансера.",
+    updates:"Здесь появятся результаты скачивания и установки обновлений."};
+  const text = matches.join("\n") || (query ? "Совпадений нет." : empty[logsView]);
+  if (box.textContent !== text) {
+    box.textContent = text;
+    box.scrollTop = box.scrollHeight;
+  }
 }
 
 let connectionRevision = 0;
@@ -1860,8 +1880,9 @@ async function pollStatus() {
         renderNodes();
       }
     }
-    if (openTab === "logs" && logsView === "conns" && !connsPaused && !host.is_window_hidden?.()) {
-      void refreshConnections();
+    if (openTab === "logs" && !host.is_window_hidden?.()) {
+      if (logsView !== "conns") void refreshLogs(true);
+      else if (!connsPaused) void refreshConnections();
     }
   } catch (e) {
     STATE.daemonUp = false;
@@ -1985,9 +2006,28 @@ async function refreshConnections() {
   renderConnections();
 }
 
-async function refreshLogs() {
-  const lines = await host.get_logs();
-  renderLogs(lines);
+function canFollowLogs() {
+  const box = $("logsBox");
+  return openTab === "logs" && $("logsFollow").checked && !host.is_window_hidden?.() &&
+    box.scrollTop + box.clientHeight >= box.scrollHeight - 3 && !globalThis.getSelection?.()?.toString();
+}
+
+async function refreshLogs(automatic = false) {
+  if (logsView === "conns" || (automatic && (logPending || !canFollowLogs()))) return;
+  const view = logsView, request = ++logRequest;
+  logPending = true;
+  try {
+    const res = await host.get_logs(view);
+    if (view !== logsView || request !== logRequest || (automatic && !canFollowLogs())) return;
+    if (res?.ok && Array.isArray(res.logs)) renderLogs(res.logs);
+    else {
+      $("logsCount").textContent = "Нет связи";
+      if (!logLines.length) $("logsBox").textContent = "Не удалось получить журнал. Повторите обновление.";
+      if (!automatic) toast(res?.error || "Не удалось получить журнал", true);
+    }
+  } finally {
+    if (request === logRequest) logPending = false;
+  }
 }
 
 function closeGroupMenu() {
@@ -2160,6 +2200,12 @@ async function init() {
     }
     if (e.ctrlKey && ["KeyF","KeyI"].includes(e.code)) {
       e.preventDefault();
+      if (e.code === "KeyF" && openTab === "logs") {
+        const search = $(logsView === "conns" ? "connsSearch" : "logsSearch");
+        search.focus();
+        search.select?.();
+        return;
+      }
       switchPanel(e.code === "KeyF" ? "nodes" : "import");
       if (e.code === "KeyF") $("searchInput").focus();
     }
@@ -2602,9 +2648,10 @@ async function init() {
     }
   };
 
-  document.getElementById("refreshLogsBtn").onclick = (e) => withBusy(e.currentTarget, refreshLogs);
-  if ($("logsModeEvents")) $("logsModeEvents").onclick = () => setLogsView("events");
-  if ($("logsModeConns")) $("logsModeConns").onclick = () => setLogsView("conns");
+  $("refreshLogsBtn").onclick = (e) => withBusy(e.currentTarget, () => refreshLogs());
+  document.querySelectorAll("[data-journal]").forEach(b => b.onclick = () => setLogsView(b.dataset.journal));
+  $("logsSearch").oninput = () => renderLogs(logLines);
+  $("logsFollow").onchange = e => { if (e.target.checked) void refreshLogs(); };
   if ($("refreshConnsBtn")) $("refreshConnsBtn").onclick = (e) => withBusy(e.currentTarget, refreshConnections);
   if ($("connsPauseBtn")) $("connsPauseBtn").onclick = () => {
     connsPaused = !connsPaused;
@@ -2649,6 +2696,13 @@ async function init() {
       }
     }
     if (e.key === "Escape") {
+      if (openTab === "logs" && [ $("logsSearch"), $("connsSearch") ].includes(document.activeElement) &&
+          document.activeElement.value) {
+        e.preventDefault();
+        document.activeElement.value = "";
+        document.activeElement.oninput(e);
+        return;
+      }
       if ($("introModal") && !$("introModal").classList.contains("hidden")) closeIntro();
       else if ($("confirmModal") && !$("confirmModal").classList.contains("hidden")) closeConfirmModal(false);
       else if (!$("renameModal").classList.contains("hidden")) closeRenameModal();

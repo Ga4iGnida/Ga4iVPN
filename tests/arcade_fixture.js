@@ -16,6 +16,15 @@ const auto = {enabled:true,mode:"fastest",game_mode:true,game_processes:["PathOf
 const now = Math.floor(Date.now()/1000);
 const sample = {
   ok:true, version:"2.13.9", nodes, subs:[], logs:["Служба готова", "Проверка соединения пройдена"],
+  balancerLogs:[
+    "[2025-01-01 19:58:02] Balancer · #7 · Начат поиск · fastest · source=watchdog",
+    "[2025-01-01 19:58:03] Balancer · #7 · Билли · плановый поиск · из 10 серверов прошли отбор 9",
+    "[2025-01-01 19:58:03] Balancer · #7 · Билли · отбор · Стокгольм 55 мс (±2), Мюнхен 62 мс (±3), Прага 69 мс (±4)",
+    "[2025-01-01 19:58:07] Balancer · #7 · Билли · финал · текущий 48 мс · 18.9 Mbps, Стокгольм 55 мс · 17.9 Mbps, Мюнхен 62 мс · 16.9 Mbps, Прага 69 мс · 15.9 Mbps",
+    "[2025-01-01 19:58:08] Balancer · #7 · fastest · плановый поиск · серверов 10 · текущий Хельсинки (48 мс · 18.9 Mbps) · альтернатива Стокгольм (55 мс · 17.9 Mbps) · остаёмся",
+  ],
+  updatesLogs:["2025-01-01 19:51:50 2.13.9 · ZIP скачан · SHA-256 OK",
+    "2025-01-01 19:52:30 INFO Готово. Ga4iVPN 2.13.9 запущен."],
   split_tun:{enabled:true,mode:"blacklist",domain_suffix:["example.org"]}, catalog_revision:0,
   settings:{services, auto_switch:auto, routing_profile:"ru_direct",ru_relay:{relay_node_id:"node1",chain_mtu:1400},
     sing_box_path:"C:\\Demo\\Ga4iVPN\\deps\\sing-box.exe",xray_path:"C:\\Demo\\Ga4iVPN\\deps\\xray.exe",
@@ -40,7 +49,8 @@ const mockHost = {
   get_bootstrap:async () => structuredClone(sample),
   get_status:async () => structuredClone(sample),
   get_nodes:async () => structuredClone(sample),
-  get_logs:async () => [...sample.logs],
+  get_logs:async view => ({ok:true,logs:[...(sample[view + "Logs"] || sample.logs)]}),
+  get_connections:async () => ({available:true, connections:[]}),
   is_window_hidden:() => false,
   check_update:async () => ({ok:true,current:sample.version,available:false}),
   run_balancer:async (connect, expected) => {

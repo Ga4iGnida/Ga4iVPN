@@ -48,7 +48,7 @@ from core.rpc import (
     sanitize_node,
     send_json,
 )
-from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store, POE_PROCESSES
+from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store, POE_PROCESSES, rotate_log
 from core.subscriptions import parse_group, public_subscription, record_error, refresh_due, sync_nodes
 from core.supervisor import SESSION_CHANGED, Supervisor
 from core.updates import (
@@ -743,14 +743,42 @@ def _update_state() -> dict[str, str]:
     return {**_guardian_status(), "ready_version": ready or ""}
 
 
+def _activity_log(view: str, limit: int = 150) -> list[str]:
+    if view == "events":
+        lines = SUP.get_log_tail(limit)
+    elif view == "balancer":
+        lines = [row for row in SUP.get_log_tail(1200)
+                 if "] Balancer · " in row or " · source=" in row or "] Auto-connect " in row][-limit:]
+    elif view == "updates":
+        lines = log_tail(LOGS_DIR / "update.log", limit)
+    else:
+        raise ValueError("Неизвестный раздел журнала")
+    private = (TOKEN, STORE.get_settings().get("clash_api_secret") or "")
+    return [_redact(row, private) for row in lines]
+
+
+def _update_event(message: str) -> None:
+    # Keep download and installer events together across client restarts.
+    line = _redact(message.replace("\r", " ").replace("\n", " "), (TOKEN,))
+    try:
+        log = LOGS_DIR / "update.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        rotate_log(log)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except (OSError, UnicodeError):
+        pass
+    SUP._log("Обновление · " + line)
+
+
 def _download_update(version: str) -> None:
     result = download_and_verify_update(DATA_DIR / "downloads", requested_version=version, reserved=True)
-    if result.get("verified"):
-        if result.get("reused"):
-            SUP._log(f"Обновление {result['version']} · использован ранее скачанный ZIP · SHA-256 OK")
-        reason = _update_hold_reason()
-        if reason:
-            SUP._log(f"Обновление {result['version']} · SHA-256 OK · {reason}")
+    if not result.get("verified"):
+        _update_event("Ошибка скачивания · " + (result.get("error") or "ZIP не проверен"))
+        return
+    action = "использован ранее скачанный ZIP" if result.get("reused") else "ZIP скачан"
+    reason = _update_hold_reason()
+    _update_event(f"{result['version']} · {action} · SHA-256 OK" + (" · " + reason if reason else ""))
 
 
 class DaemonHandler(BaseHTTPRequestHandler):
@@ -797,7 +825,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "settings": _public_settings(),
                     "autostart": False if DEV_MODE else get_autostart(),
                     "is_admin": is_admin(),
-                    "logs": SUP.get_log_tail(80),
+                    "logs": _activity_log("events", 80),
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
                 },
             )
@@ -819,7 +847,12 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             "catalog_revision": _CATALOG_REVISION}
             return send_json(self, 200, snapshot)
         if path == "/api/logs":
-            return send_json(self, 200, {"ok": True, "logs": SUP.get_log_tail(150)})
+            view = parse_qs(urlparse(self.path).query).get("view", ["events"])[0]
+            try:
+                lines = _activity_log(view)
+            except ValueError as exc:
+                return send_json(self, 400, {"ok": False, "error": str(exc)})
+            return send_json(self, 200, {"ok": True, "logs": lines})
         if path == "/api/connections":
             return send_json(self, 200, SUP.get_connections())
         if path == "/api/update":
@@ -1353,9 +1386,10 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 hold_reason=lambda: _update_hold_reason(body.get("expected")),
             )
             if res.get("deferred"):
-                SUP._log("Обновление · " + res["reason"])
+                _update_event(res["reason"])
                 return send_json(self, 200, res)
             if res.get("ok"):
+                _update_event(f"{prog['version']} · Установщик готов, перезапуск клиента")
                 _shutdown_all(self.server, delay=0.25)  # type: ignore[arg-type]
             return send_json(self, 200 if res.get("ok") else 400, res)
 

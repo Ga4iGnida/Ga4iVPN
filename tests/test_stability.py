@@ -724,6 +724,7 @@ class BalancerTests(unittest.TestCase):
     def isolated_client(self):
         # Load the real handler without reading tokens or touching any running core.
         with patch("core.rpc.get_or_create_token", return_value="test"), \
+             patch("core.store.LOGS_DIR", self.sup.log_file.parent), \
              patch("core.store.Store", return_value=self.sup.store), \
              patch("core.supervisor.Supervisor", return_value=self.sup):
             handler = runpy.run_path(str(Path(__file__).resolve().parents[1] / "daemon.py"))["DaemonHandler"]
@@ -753,6 +754,25 @@ class BalancerTests(unittest.TestCase):
             user.FindWindowW.side_effect = OSError()
             self.assertEqual(_game_label(exe, 42), exe)
 
+    def test_journal_filters_are_bounded_and_only_accept_known_sections(self):
+        client, api = self.isolated_client()
+        self.sup._log("Connect · source=ui.server")
+        self.sup._log("Balancer · Билли · финал · 90 мс")
+        self.sup._log("Новая подписка")
+        log = self.sup.log_file.with_name("update.log")
+        log.write_text("старый\n" * 155 + r"C:\Users\Fake Name\app Bearer private-key" +
+                       "\nОбновление 2.13.9\n", encoding="utf-8")
+        general = client.get(api + "/logs", timeout=2).json()["logs"]
+        self.assertEqual(len(general), 3)
+        picks = client.get(api + "/logs?view=balancer", timeout=2).json()["logs"]
+        self.assertEqual(picks, general[:2])
+        installs = client.get(api + "/logs?view=updates", timeout=2).json()["logs"]
+        self.assertEqual(len(installs), 150)
+        self.assertEqual(installs[-1], "Обновление 2.13.9")
+        self.assertNotIn("Fake Name", installs[-2])
+        self.assertNotIn("private-key", installs[-2])
+        self.assertEqual(client.get(api + "/logs?view=other", timeout=2).status_code, 400)
+
     def test_verified_download_logs_game_and_status_follows_exit(self):
         from core import updates
         self.auto.update(enabled=False, game_mode=False)
@@ -779,6 +799,9 @@ class BalancerTests(unittest.TestCase):
             game.return_value = None
             self.assertEqual(guardian(), {"game": "", "reason": "", "ready_version": "99.0.0"})
             self.assertEqual(self.sup.log_file.read_text(encoding="utf-8").count("PathOfExileSteam.exe"), 1)
+            entries = client.get(api + "/logs?view=updates", timeout=2).json()["logs"]
+            self.assertIn("ZIP скачан · SHA-256 OK", entries[-1])
+            self.assertIn("PathOfExileSteam.exe", entries[-1])
             install.assert_not_called()
 
     def test_game_blocks_update_even_with_balancer_off(self):

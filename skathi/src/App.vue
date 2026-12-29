@@ -247,10 +247,7 @@ const host = {
   detect_clients: () => daemonCall("GET", "/api/import/clients", undefined, 5000),
   import_client: (payload: Record<string, unknown>) => daemonCall("POST", "/api/import/client", payload, 45000),
   quit_for_update: () => { app.quit(); },
-  async get_logs() {
-    const res = await daemonCall("GET", "/api/logs", undefined, 5000);
-    return Array.isArray(res.logs) ? res.logs : [];
-  },
+  get_logs: (view: string) => daemonCall("GET", "/api/logs?view=" + encodeURIComponent(view), undefined, 5000),
   get_connections: () => daemonCall("GET", "/api/connections", undefined, 4000),
   async pick_json_file() {
     try {

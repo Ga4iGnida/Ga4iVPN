@@ -379,8 +379,10 @@
         <div class="card">
           <div class="row space-between">
             <div class="row">
-              <button class="chip active" id="logsModeEvents">События</button>
-              <button class="chip" id="logsModeConns">Соединения</button>
+              <button class="chip active" data-journal="events" aria-pressed="true">События</button>
+              <button class="chip" data-journal="balancer" aria-pressed="false">Балансер</button>
+              <button class="chip" data-journal="updates" aria-pressed="false">Обновления</button>
+              <button class="chip" data-journal="conns" aria-pressed="false">Соединения</button>
             </div>
             <div class="row" id="eventsActions">
               <button class="btn" id="exportDiagBtn">Экспорт диагностики</button>
@@ -392,8 +394,16 @@
             </div>
           </div>
           <div id="eventsPane">
+            <div class="row journal-tools">
+              <input type="search" class="input" id="logsSearch" aria-label="Поиск по журналу"
+                     placeholder="Поиск по журналу     Ctrl+F" />
+              <span class="hint" id="logsCount"></span>
+              <label class="switch" title="Прокрутите вверх, чтобы приостановить обновление на время чтения">
+                <input type="checkbox" id="logsFollow" checked />Автообновление
+              </label>
+            </div>
+            <pre id="logsBox" class="logs-box" tabindex="0" aria-label="Записи журнала"></pre>
             <div class="systems"><span id="daemonBadge"></span><span id="probeBadge"></span><span id="adminBadge"></span></div>
-            <pre id="logsBox" class="logs-box"></pre>
           </div>
           <div id="connsPane" class="hidden">
             <div class="row space-between conn-bar">
@@ -633,7 +643,12 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .kv code,.hint code{user-select:text;color:#ebc797}
 .kv code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:75%;text-align:right}
 .update-fill{height:100%;width:0%;background:var(--blue);transition:width .15s linear}
-.logs-box{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Consolas,monospace;max-height:33vh;overflow:auto}
+#tab-logs,#tab-logs .card,#eventsPane{min-height:0;flex:1}
+#eventsPane{display:flex;flex-direction:column;gap:10px}
+.journal-tools .input{flex:1;padding:5px 9px}
+.journal-tools .switch{font-size:13px}
+#logsCount{font:12px Consolas,monospace;margin:0 6px}
+.logs-box{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Consolas,monospace;flex:1;min-height:100px;margin:0;overflow:auto}
 .toast,.probe-progress,.ctx-menu,.modal-box{background:#303337;border:1px solid #696e73;box-shadow:0 12px 45px #0009;border-radius:3px}
 .toast,.probe-progress{position:fixed;bottom:calc(13vh + 8px);left:50%;transform:translateX(-50%);z-index:20;padding:14px 18px;max-width:65vw;overflow-wrap:anywhere;user-select:text}
 .toast{display:flex;align-items:center;gap:12px}

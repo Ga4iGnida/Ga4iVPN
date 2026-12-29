@@ -42,7 +42,7 @@ export interface HostClient {
   detect_clients(): Promise<ApiResult>;
   import_client(payload: Record<string, unknown>): Promise<ApiResult>;
   quit_for_update(): void;
-  get_logs(): Promise<unknown[]>;
+  get_logs(view: string): Promise<ApiResult>;
   get_connections(): Promise<ApiResult>;
   pick_json_file(): Promise<{ ok: boolean; text: string }>;
   pick_exe_file(): Promise<{ ok: boolean; path: string; name?: string }>;

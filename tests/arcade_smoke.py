@@ -71,6 +71,63 @@ def check_layout(page, screenshots):
     page.set_viewport_size(dict(width=980, height=720))
 
 
+def check_journal(page, screenshots):
+    page.click("[data-open=logs]")
+    page.click("[data-journal=balancer]")
+    assert "Хельсинки" in page.inner_text("#logsBox")
+    assert "остаёмся" in page.inner_text("#logsBox")
+    for width, height in ((760, 560), (980, 720)):
+        page.set_viewport_size(dict(width=width, height=height))
+        assert page.evaluate("""() => {
+            const tab = document.querySelector('#tab-logs'), box = document.querySelector('#logsBox');
+            return tab.scrollHeight <= tab.clientHeight + 1 && box.scrollWidth <= box.clientWidth + 1 &&
+                box.clientHeight > 120 && box.getBoundingClientRect().bottom < innerHeight;
+        }"""), width
+        if screenshots:
+            page.screenshot(path=screenshots / f"journal-{width}.png")
+    page.keyboard.press("Control+f")
+    assert page.evaluate("document.activeElement.id") == "logsSearch"
+    page.fill("#logsSearch", "ФИНАЛ")
+    assert page.inner_text("#logsCount") == "1 / 5"
+    assert "Стокгольм" in page.inner_text("#logsBox")
+    page.keyboard.press("Escape")
+    assert page.input_value("#logsSearch") == ""
+    assert page.is_visible("#tab-logs")
+    assert page.inner_text("#logsCount") == "Строк 5"
+    page.click("[data-journal=updates]")
+    assert "SHA-256 OK" in page.inner_text("#logsBox")
+    page.uncheck("#logsFollow")
+    page.evaluate("qa.sample.updatesLogs.push('Новая запись'); pollStatus()")
+    assert "Новая запись" not in page.inner_text("#logsBox")
+    page.check("#logsFollow")
+    assert "Новая запись" in page.inner_text("#logsBox")
+    page.evaluate("""() => {
+        qa.sample.updatesLogs.push(...Array.from({length:80}, (_,i) => 'Запись ' + i));
+        return refreshLogs();
+    }""")
+    page.evaluate("document.querySelector('#logsBox').scrollTop=0; qa.sample.updatesLogs.push('Конец'); pollStatus()")
+    assert "Конец" not in page.inner_text("#logsBox")
+    assert page.evaluate("document.querySelector('#logsBox').scrollTop") == 0
+    page.evaluate("document.querySelector('#logsBox').scrollTop=99999; pollStatus()")
+    assert "Конец" in page.inner_text("#logsBox")
+    page.click("[data-journal=conns]")
+    page.keyboard.press("Control+f")
+    assert page.evaluate("document.activeElement.id") == "connsSearch"
+    page.click("[data-journal=events]")
+    assert "Служба готова" in page.inner_text("#logsBox")
+    page.evaluate("""() => {
+        const get = qa.mockHost.get_logs;
+        qa.mockHost.get_logs = view => view === 'updates'
+            ? new Promise(resolve => window.finishLog = () => resolve({ok:true,logs:['late']})) : get(view);
+        setLogsView('updates');
+        setLogsView('balancer');
+    }""")
+    page.evaluate("window.finishLog()")
+    assert "Хельсинки" in page.inner_text("#logsBox")
+    page.reload()
+    assert page.evaluate("window.ready")
+
+
 def check_settings(page, screenshots):
     page.click("[data-open=auto]")
     initial_y = page.locator("#asMaxPing").bounding_box()["y"]
@@ -315,6 +372,7 @@ def main():
             if args.screenshots:
                 capture_guide(page, args.screenshots)
             check_layout(page, args.screenshots)
+            check_journal(page, args.screenshots)
             check_settings(page, args.screenshots)
             check_warnings(page, args.screenshots)
             check_routes(page)
