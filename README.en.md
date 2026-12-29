@@ -85,6 +85,8 @@ Supported formats include HTTP(S) subscriptions, VLESS, VMess, Trojan, Shadowsoc
 | Start with Windows, connect on launch or transfer a profile | **Настройки → Общие** (Settings → General) |
 | Keep the tunnel active in the background | Close the window to hide it in the tray. Choose **Выход (выключить VPN)** in the tray to stop the services |
 
+Open **Журнал → Балансер** to see the shortlist, final measurements and server selection. **Журнал → Обновления** shows downloads, SHA-256 verification and installation results. Press **Ctrl+F** to search or scroll up to pause live updates while reading.
+
 ## Routing profiles
 
 Open **Split-TUN → Режим маршрутизации** (routing mode). A single server is enough to get started.

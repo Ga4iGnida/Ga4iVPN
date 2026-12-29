@@ -251,7 +251,7 @@ def check_update_flow(page, screenshots):
     assert page.evaluate("window.ready")
     page.set_viewport_size(dict(width=760, height=560))
     page.evaluate("""async () => {
-        const latest = "2.13.10";
+        const latest = "2.14.0";
         const game = "Path of Exile 2 (PathOfExile2.exe)";
         qa.sample.guardian = {game,reason:"Установка отложена до выхода из игры · " + game};
         qa.sample.status.balancer.game_hold = game;
@@ -277,7 +277,7 @@ def check_update_flow(page, screenshots):
     assert page.locator("#downloadUpdateBtn").is_hidden()
     page.click("#downloadOnlyBtn")
     page.wait_for_function("() => !updating && qa.sample.guardian.ready_version")
-    assert page.evaluate("qa.calls") == [{"download":"2.13.10"}]
+    assert page.evaluate("qa.calls") == [{"download":"2.14.0"}]
     assert "SHA-256" in page.inner_text("#packageStatus")
     assert page.locator("#downloadUpdateBtn").is_hidden()
     page.click("[data-open=nodes]")
@@ -290,16 +290,16 @@ def check_update_flow(page, screenshots):
         page.evaluate("document.activeElement?.blur(); $('toast').classList.add('hidden')")
         page.screenshot(path=screenshots / "guardian.png")
     page.evaluate("""async () => {
-        qa.sample.guardian = {ready_version:"2.13.10"};
+        qa.sample.guardian = {ready_version:"2.14.0"};
         qa.sample.status.balancer.game_hold = "";
         await pollStatus();
     }""")
-    assert page.evaluate("qa.calls") == [{"download":"2.13.10"}]
+    assert page.evaluate("qa.calls") == [{"download":"2.14.0"}]
     assert page.inner_text("#downloadUpdateBtn") == "Установить и перезапустить"
     page.click("#downloadUpdateBtn")
     page.wait_for_function("() => qa.calls.includes('quit')")
     assert page.evaluate("qa.calls") == [
-        {"download":"2.13.10"}, {"apply":"2.13.10", "session":"fixture"}, "quit"]
+        {"download":"2.14.0"}, {"apply":"2.14.0", "session":"fixture"}, "quit"]
 
 
 def check_catalog(page):
