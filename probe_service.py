@@ -20,6 +20,7 @@ if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists(
     os.environ.setdefault("GA4I_DEV", "1")
 
 from core.netprobe import cleanup_stale_probe_configs, probe_nodes, stop_active_probes
+from core.platform import running_game
 from core.rpc import DAEMON_HOST, DAEMON_PORT, PROBE_HOST, PROBE_PORT, ExclusiveThreadingHTTPServer, auth_ok, get_or_create_token, host_ok, read_json_body, send_json
 from core.store import Store
 
@@ -72,17 +73,7 @@ class ProbeHandler(BaseHTTPRequestHandler):
             expected = (settings.get("ru_relay") or {}).get("relay_node_id")
             if settings.get("routing_profile") == "ru_relay" and (not expected or relay_node_id != expected):
                 return send_json(self, 400, {"ok": False, "error": "Нужен выбранный RU Relay"})
-            all_nodes = STORE.get_nodes()
-            relay_node = None
-            if relay_node_id:
-                relay_node = next((n for n in all_nodes if n["id"] == relay_node_id), None)
-                if not relay_node or not ((relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb")) or relay_node.get("outbound_xr")):
-                    return send_json(self, 400, {"ok": False, "error": "Выбранный RU Relay не найден или не поддерживается ни одним ядром"})
-            nodes = all_nodes
-            if node_ids:
-                want = set(node_ids)
-                nodes = [n for n in all_nodes if n["id"] in want]
-            if not nodes and not relay_node:
+            if node_ids == []:
                 return send_json(self, 200, {"ok": True, "results": {}})
             if not _PROBE_SEM.acquire(timeout=30):
                 return send_json(self, 429, {"ok": False, "error": "Служба замеров занята, повторите позже"})
@@ -93,9 +84,32 @@ class ProbeHandler(BaseHTTPRequestHandler):
                 if (current.get("routing_profile") != settings.get("routing_profile")
                         or current.get("ru_relay") != settings.get("ru_relay")):
                     return send_json(self, 409, {"ok": False, "error": "Маршрут изменился до начала проверки"})
+                # Read node keys only after acquiring the slot. A subscription may
+                # have rotated credentials or removed a relay while this request waited.
+                all_nodes = STORE.get_nodes()
+                relay_node = None
+                if relay_node_id:
+                    relay_node = next((n for n in all_nodes if n["id"] == relay_node_id), None)
+                    if not relay_node or not ((relay_node.get("supports_singbox", True) and relay_node.get("outbound_sb")) or relay_node.get("outbound_xr")):
+                        return send_json(self, 400, {"ok": False, "error": "Выбранный RU Relay не найден или не поддерживается ни одним ядром"})
+                nodes = all_nodes
+                if node_ids is not None:
+                    want = set(node_ids)
+                    nodes = [n for n in all_nodes if n["id"] in want]
+                if not nodes and not relay_node:
+                    return send_json(self, 200, {"ok": True, "results": {}})
+                light_only = False
+                auto = current.get("auto_switch") or {}
+                if body.get("after_connect") and (full_services or perf_check) and auto.get("game_mode"):
+                    try:
+                        light_only = bool(running_game(auto.get("game_processes") or []))
+                    except OSError:
+                        light_only = True
+                    if light_only:
+                        full_services = perf_check = False
                 results = probe_nodes(
                     nodes,
-                    settings,
+                    current,
                     full_services=full_services,
                     perf_check=perf_check,
                     relay_node=relay_node,
@@ -104,6 +118,8 @@ class ProbeHandler(BaseHTTPRequestHandler):
             finally:
                 _PROBE_SEM.release()
             payload: dict[str, Any] = {"ok": True, "results": results}
+            if light_only:
+                payload["light_only"] = True
             if relay_node:
                 payload["relay_probe"] = relay_probe
             return send_json(self, 200, payload)

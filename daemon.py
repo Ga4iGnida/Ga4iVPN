@@ -512,16 +512,26 @@ def _autostart_service_command() -> str:
     return f'"{pyw}" "{ROOT_DIR / "launcher.py"}" --services --data-dir "{DATA_DIR}"'
 
 
-def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False, fresh_only: bool = False) -> dict[str, Any]:
+def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, perf_check: bool = False,
+                          fresh_only: bool = False, expected_session: str | None = None) -> dict[str, Any]:
     # Strict microservice boundary: never execute probes inside the elevated daemon.
+    if node_ids == []:
+        return {"ok": True, "results": {}}
+    stale = {"ok": False, "results": {}, "stale": True, "error": "Подключение или список серверов изменились"}
+    with SUP.lock:
+        session, generation = SUP._session_id, SUP._generation
+        if SUP._stop_watchdog.is_set() or (expected_session is not None and session != expected_session):
+            return stale
+        settings = STORE.get_settings()
     if not is_service_up(PROBE_URL, timeout=1.0):
         return {"ok": False, "results": {}, "via": "probe_service", "error": f"Служба замеров недоступна ({PROBE_URL})"}
-    settings = STORE.get_settings()
     profile = settings.get("routing_profile") or "ru_direct"
     relay_id = (settings.get("ru_relay") or {}).get("relay_node_id") if profile == "ru_relay" else None
     if profile == "ru_relay" and not relay_id:
         return {"ok": False, "results": {}, "error": "Выберите Relay перед проверкой Exit"}
     req_body: dict[str, Any] = {"node_ids": node_ids, "full_services": full_services, "perf_check": perf_check}
+    if expected_session is not None:
+        req_body["after_connect"] = True
     if relay_id:
         req_body["relay_node_id"] = relay_id
     resp = api_request(
@@ -532,6 +542,9 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
         timeout=120.0,
     )
     with SUP.lock:
+        # A late reply must not resurrect a removed server or update a later session's metrics.
+        if SUP._stop_watchdog.is_set() or (SUP._session_id, SUP._generation) != (session, generation):
+            return stale
         current = STORE.get_settings()
         if (current.get("routing_profile", "ru_direct") != profile
                 or current.get("ru_relay") != settings.get("ru_relay")):
@@ -540,6 +553,9 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
             return {"ok": False, "results": {}, "via": "probe_service",
                     "error": resp.get("error") or "Ошибка службы замеров"}
         results = resp.get("results") or {}
+        if (not isinstance(results, dict) or not all(isinstance(item, dict) for item in results.values())
+                or (node_ids is not None and not results.keys() <= set(node_ids))):
+            return {"ok": False, "results": {}, "error": "Служба вернула неожиданные результаты замера"}
         if any(result.get("via_relay_id") != relay_id for result in results.values()):
             return {"ok": False, "results": {}, "error": "Замер выполнен по другому маршруту"}
         relay_probe = resp.get("relay_probe")
@@ -560,7 +576,7 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
             elif not r_ok:
                 SUP._chain_error = f"Relay недоступен ({relay_probe.get('http204_reason') or 'ошибка'})"
             SUP._emit_status()
-        merged = _merge_probes(results, keep_services_on_quick=not full_services)
+        merged = _merge_probes(results, keep_services_on_quick=not full_services or bool(resp.get("light_only")))
         if fresh_only:
             # Keep the stability weighting, but never rank a new sample by cached throughput or services.
             for nid, sample in results.items():
@@ -575,33 +591,38 @@ def run_probe_via_service(node_ids: list[str] | None, *, full_services: bool, pe
         return {"ok": True, "results": results if fresh_only else merged, "relay_probe": relay_probe, "via": "probe_service"}
 
 
-def _trigger_auto_probe(node_id: str) -> None:
-    def _worker() -> None:
-        if not _AUTO_PROBE_LOCK.acquire(blocking=False):
-            return
-        try:
-            # Pause so newly connected core finishes stabilizing routes before check
-            time.sleep(1.5)
-            if not SUP.is_running() or SUP.active_node_id != node_id:
+def _auto_probe(node_id: str, session: str) -> None:
+    # Stabilize after a switch, then check only the latest session. A pending probe
+    # for the old connection should never suppress the new connection's first check.
+    if SUP._stop_watchdog.wait(1.5):
+        return
+    try:
+        with _AUTO_PROBE_LOCK:
+            with SUP.lock:
+                if (SUP._stop_watchdog.is_set() or SUP._session_id != session
+                        or SUP.active_node_id != node_id or not SUP.is_running()):
+                    return
+                auto = STORE.get_settings()["auto_switch"]
+                last = SUP.last_probe_map.get(node_id, {})
+            game = SUP._game(auto)
+            checked = last.get("checked_at")
+            fresh = isinstance(checked, (int, float)) and 0 <= time.time() - checked < 30
+            perf = not game and bool(auto.get("perf_check", True)) and not (fresh and last.get("perf_ok"))
+            if fresh and last.get("http204_ok") and (game or (last.get("services") and not perf)):
                 return
-            auto = STORE.get_settings()["auto_switch"]
-            last = SUP.last_probe_map.get(node_id, {})
-            fresh = time.time() - last.get("checked_at", 0) < 30
-            perf = bool(auto.get("perf_check", True)) and not (fresh and last.get("perf_ok"))
-            if fresh and last.get("services") and not perf:
-                return
-            res = run_probe_via_service([node_id], full_services=True, perf_check=perf)
+            res = run_probe_via_service([node_id], full_services=not game, perf_check=perf,
+                                        expected_session=session)
             if res.get("ok"):
                 p = (res.get("results") or {}).get(node_id, {})
                 SUP._log(f"Auto-probe done: {p.get('summary', 'OK')}")
             elif res.get("error"):
                 SUP._log(f"Auto-probe skipped: {res['error']}")
-        except Exception as exc:
-            SUP._log(f"Auto-probe error: {exc}")
-        finally:
-            _AUTO_PROBE_LOCK.release()
+    except Exception as exc:
+        SUP._log(f"Auto-probe error: {exc}")
 
-    threading.Thread(target=_worker, daemon=True).start()
+
+def _trigger_auto_probe(node_id: str) -> None:
+    threading.Thread(target=_auto_probe, args=(node_id, SUP._session_id), daemon=True).start()
 
 
 # Wire supervisor hook so EVERY connect/switch (UI, tray, CLI, auto-switch) triggers auto-probe

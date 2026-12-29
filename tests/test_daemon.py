@@ -2,6 +2,7 @@ import json
 import runpy
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -176,6 +177,128 @@ class SubscriptionTests(DaemonHarness):
         finally:
             release.set()
             self.sup._sub_thread.join(2)
+
+
+class ProbeSessionTests(DaemonHarness):
+    def setUp(self):
+        super().setUp()
+        self.nid = self.initial["id"]
+        self.sup.is_running = Mock(return_value=True)
+        self.sup.active_node_id = self.nid
+        self.sup._save_state = Mock()
+        self.sup._game = Mock(return_value="")
+        self.enterContext(patch.object(self.sup._stop_watchdog, "wait", return_value=False))
+        self.env["is_service_up"] = Mock(return_value=True)
+        self.request = self.env["api_request"] = Mock(
+            return_value={"ok": True, "results": {
+                self.nid: {"http204_ok": True, "http204_ms": 47, "checked_at": int(time.time())}}})
+
+    def test_auto_probe_checks_only_current_session_and_skips_heavy_game_traffic(self):
+        probe = self.env["_auto_probe"]
+        probe(self.nid, "old-session")
+        self.request.assert_not_called()
+        self.sup._game.return_value = "PoE2"
+        probe(self.nid, self.sup._session_id)
+        sent = self.request.call_args.args[3]
+        self.assertTrue(sent["after_connect"])
+        self.assertFalse(sent["full_services"] or sent["perf_check"])
+        probe(self.nid, self.sup._session_id)
+        self.request.assert_called_once()
+        self.sup.last_probe_map[self.nid].update(http204_ok=False, services=[{"ok": True}])
+        probe(self.nid, self.sup._session_id)
+        self.assertEqual(self.request.call_count, 2)
+        self.sup._game.return_value = ""
+        probe(self.nid, self.sup._session_id)
+        sent = self.request.call_args.args[3]
+        self.assertTrue(sent["full_services"] and sent["perf_check"])
+
+    def test_delayed_response_cannot_repopulate_removed_server_or_later_session(self):
+        for field in ("_session_id", "_generation"):
+            def switched(*args, **kwargs):
+                setattr(self.sup, field, "new" if field == "_session_id" else self.sup._generation + 1)
+                return self.request.return_value
+            self.request.side_effect = switched
+            result = self.env["run_probe_via_service"]([self.nid], full_services=True)
+            self.assertTrue(result["stale"])
+            self.assertEqual(self.sup.last_probe_map, {})
+            self.assertEqual(self.sup.probe_history, {})
+            self.sup._save_state.assert_not_called()
+
+    def test_empty_probe_does_not_expand_to_all_and_unexpected_results_are_dropped(self):
+        run = self.env["run_probe_via_service"]
+        self.assertEqual(run([], full_services=True)["results"], {})
+        self.request.assert_not_called()
+        self.assertFalse(run(["another"], full_services=True)["ok"])
+        self.sup._save_state.assert_not_called()
+
+    def test_queue_downgrade_preserves_detailed_service_history(self):
+        services = [{"id":"gpt", "ok":True, "ms":111}]
+        self.sup.last_probe_map[self.nid] = {"services":services}
+        self.request.return_value["light_only"] = True
+        self.env["_auto_probe"](self.nid, self.sup._session_id)
+        self.assertEqual(self.sup.last_probe_map[self.nid]["services"], services)
+
+
+class QueuedProbeTests(unittest.TestCase):
+    def setUp(self):
+        with patch("core.rpc.get_or_create_token", return_value="test"), patch("core.store.Store"):
+            self.handler = runpy.run_path(str(store.ROOT_DIR / "probe_service.py"))["ProbeHandler"]
+        self.env = self.handler.do_POST.__globals__
+        self.db = self.env["STORE"]
+        self.db.get_settings.return_value = {"auto_switch": {"game_mode":True, "game_processes":["PoE.exe"]}}
+        self.db.get_nodes.return_value = [{"id":"test"}]
+        self.queue = self.env["_PROBE_SEM"] = Mock()
+        self.probe = self.env["probe_nodes"] = Mock(return_value={})
+        self.game = self.env["running_game"] = Mock(return_value=None)
+
+    def request(self, **args):
+        request = Mock(path="/probe", headers={"Host": "127.0.0.1:17778", "Authorization": "Bearer test"})
+        request.server.server_port = 17778
+        reply = Mock()
+        self.env.update(read_json_body=lambda _: args, send_json=reply)
+        self.handler.do_POST(request)
+        return reply.call_args.args[1:]
+
+    def test_game_start_while_queued_only_downgrades_automatic_checks(self):
+        def acquire(**kwargs):
+            self.game.return_value = "PoE.exe"
+            return True
+
+        self.queue.acquire.side_effect = acquire
+        code, result = self.request(after_connect=True, node_ids=["test"], full_services=True, perf_check=True)
+        self.assertEqual(code, 200)
+        self.assertTrue(result["light_only"])
+        self.game.assert_called_once_with(["PoE.exe"])
+        self.assertFalse(self.probe.call_args.kwargs["full_services"] or self.probe.call_args.kwargs["perf_check"])
+        self.queue.release.assert_called_once()
+        self.request(node_ids=["test"], full_services=True, perf_check=True)
+        self.assertTrue(self.probe.call_args.kwargs["full_services"] and self.probe.call_args.kwargs["perf_check"])
+
+    def test_failed_process_check_does_not_start_a_heavy_probe(self):
+        self.game.side_effect = OSError("test failure")
+        code, result = self.request(after_connect=True, node_ids=["test"], full_services=True, perf_check=True)
+        self.assertEqual(code, 200)
+        self.assertTrue(result["light_only"])
+        self.assertFalse(self.probe.call_args.kwargs["perf_check"])
+
+    def test_empty_list_and_deleted_queued_server_do_not_run_any_probe(self):
+        self.assertEqual(self.request(node_ids=[])[1]["results"], {})
+        self.queue.acquire.assert_not_called()
+
+        def remove_server(**kwargs):
+            self.db.get_nodes.return_value = []
+            return True
+
+        self.queue.acquire.side_effect = remove_server
+        self.assertEqual(self.request(node_ids=["test"])[1]["results"], {})
+        self.queue.release.assert_called_once()
+        self.probe.assert_not_called()
+
+    def test_changed_route_during_queue_cannot_probe_the_wrong_chain(self):
+        self.db.get_settings.side_effect = [{}, {"routing_profile":"ru_relay"}]
+        self.assertEqual(self.request(node_ids=["test"])[0], 409)
+        self.probe.assert_not_called()
+        self.queue.release.assert_called_once()
 
 
 class SessionTests(DaemonHarness):
