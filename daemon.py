@@ -235,6 +235,16 @@ def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick:
     return merged_out
 
 
+def _save_catalog(nodes, subs=None):
+    """Advance the UI revision only after a successful write under SUP.lock."""
+    global _CATALOG_REVISION
+    if subs is None:
+        STORE.save_nodes(nodes)
+    else:
+        STORE.save_catalog(nodes, subs)
+    _CATALOG_REVISION += 1
+
+
 def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
     """Prune orphaned probe history/stats and handle active node/relay removal after subscription refresh.
     Caller must hold SUP.lock.
@@ -297,7 +307,6 @@ def _scheduled_hold():
 
 
 def _refresh_subscriptions(targets, *, scheduled=False):
-    global _CATALOG_REVISION
     if not _SUB_REFRESH_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "Подписки уже обновляются"}
     try:
@@ -343,8 +352,7 @@ def _refresh_subscriptions(targets, *, scheduled=False):
                     totals[key] += target["last_diff"][key]
             if not successes and not errors:
                 return {"ok": False, "error": "Список подписок изменился во время проверки"}
-            STORE.save_catalog(nodes, subs)
-            _CATALOG_REVISION += 1
+            _save_catalog(nodes, subs)
             if any(totals.values()):
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(nodes)
@@ -884,7 +892,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 400, {"ok": False, "error": "Эта нода требует Xray (постквантовый REALITY)"})
                 SUP._cancel_scan()
                 target["engine"] = eng
-                STORE.save_nodes(nodes)
+                _save_catalog(nodes)
                 SUP.sb_tag_map = {}
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
 
@@ -900,14 +908,19 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     return send_json(self, 404, {"ok": False, "error": "Нода не найдена"})
                 SUP._cancel_scan()
                 target["role"] = role
-                STORE.save_nodes(nodes)
+                _save_catalog(nodes)
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
 
         if path == "/api/node/delete":
             nid = str(body.get("node_id") or "")
             with SUP.lock:
-                nodes = [n for n in STORE.get_nodes() if n["id"] != nid]
-                STORE.save_nodes(nodes)
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
+                current = STORE.get_nodes()
+                nodes = [n for n in current if n["id"] != nid]
+                if len(nodes) == len(current):
+                    return send_json(self, 404, {"ok": False, "error": "Сервер уже удалён"})
+                _save_catalog(nodes)
                 _reconcile_after_sub_sync(nodes)
                 SUP.sb_tag_map = {}
                 return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes(), "status": SUP.get_status()})
@@ -936,7 +949,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     if s.get("name") == old_name:
                         s.setdefault("id_group", old_name)
                         s["name"] = new_name
-                STORE.save_catalog(nodes, subs)
+                _save_catalog(nodes, subs)
                 return send_json(self, 200, {"ok": True, "changed": changed, "nodes": _sanitized_nodes(), "subs": _public_subs(subs)})
 
         if path == "/api/group/delete":
@@ -945,13 +958,20 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return send_json(self, 400, {"ok": False, "error": "Укажи название группы"})
             with SUP.lock:
                 nodes = STORE.get_nodes()
+                if _session_changed(body):
+                    return send_json(self, 409, _SESSION_CHANGED)
                 removed_ids = {n["id"] for n in nodes if (n.get("group") or "Imported") == gname}
+                expected = body.get("expected_ids")
+                if expected is not None and (not isinstance(expected, list) or
+                        not all(isinstance(item, str) for item in expected) or set(expected) != removed_ids):
+                    return send_json(self, 409, {"ok": False, "conflict": True,
+                                                 "error": "Состав группы изменился. Проверьте список серверов."})
                 kept = [n for n in nodes if n["id"] not in removed_ids]
                 removed = len(removed_ids)
                 if not removed:
                     return send_json(self, 404, {"ok": False, "error": "Группа не найдена"})
                 subs = [s for s in STORE.get_subs() if s.get("name") != gname]
-                STORE.save_catalog(kept, subs)
+                _save_catalog(kept, subs)
                 SUP.sb_tag_map = {}
                 _reconcile_after_sub_sync(kept)
                 return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": _public_subs(subs), "status": SUP.get_status()})
@@ -1025,7 +1045,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             subs.append(target)
                         nodes = STORE.get_nodes()
                         added = sync_nodes(nodes, target, parsed)
-                        STORE.save_catalog(nodes, subs)
+                        _save_catalog(nodes, subs)
                         if any(target["last_diff"].values()):
                             SUP.sb_tag_map = {}
                             _reconcile_after_sub_sync(nodes)
@@ -1059,7 +1079,8 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         existing.add(n["id"])
                         nodes.append(dict(n, source_id="manual"))
                         added += 1
-                STORE.save_nodes(nodes)
+                if added:
+                    _save_catalog(nodes)
                 return send_json(
                     self,
                     200,
@@ -1225,7 +1246,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                         existing_ids.add(n["id"])
                         nodes.append(dict(n, source_id="manual"))
                         nodes_added += 1
-                STORE.save_catalog(nodes, subs)
+                _save_catalog(nodes, subs)
                 split_merged, rules_added = merge_split_tun(STORE.get_split_tun(), extracted["rules"])
                 if rules_added:
                     STORE.save_split_tun(split_merged)

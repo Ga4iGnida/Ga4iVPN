@@ -620,6 +620,7 @@ function switchPanel(tab, page = settingsPage) {
     selectSettings(page);
     updateClocks();
   }
+  if (openTab === "split") renderRelayOptions();
   if (openTab === "import") $("importText").focus();
   if (openTab === "logs") {
     if (logsView === "conns") void refreshConnections();
@@ -884,7 +885,8 @@ function renderServicesStrip(services) {
 }
 
 function renderNodes() {
-  const wrap = document.getElementById("nodesList");
+  if (openTab === "split") renderRelayOptions();
+  const wrap = $("nodesList");
   const q = STATE.search.trim().toLowerCase();
   const filtered = STATE.nodes.filter(n =>
     !q ||
@@ -943,7 +945,6 @@ function renderNodes() {
     return;
   }
 
-  // Group nodes cleanly like Happ
   const groups = new Map();
   for (const n of filtered) {
     const g = n.group || "Imported";
@@ -956,7 +957,8 @@ function renderNodes() {
 
   const sections = [];
   for (const [gname, items] of groups.entries()) {
-    const sorted = [...items];
+    const isCollapsed = STATE.collapsedGroups.has(gname);
+    const sorted = isCollapsed ? [] : items;
     const mode = STATE.groupSort[gname] || STATE.globalSort || "none";
     if (mode === "asc" || mode === "desc") {
       sorted.sort((a, b) => {
@@ -966,7 +968,6 @@ function renderNodes() {
       });
     }
     const sortHint = mode === "asc" ? " · ↑ ms" : (mode === "desc" ? " · ↓ ms" : "");
-    const isCollapsed = STATE.collapsedGroups.has(gname);
     const rows = sorted.map(n => {
       const p = n.probe || {};
       const ms = p.http204_ms;
@@ -1002,16 +1003,16 @@ function renderNodes() {
         ]),
         element("div", "row-addr", addr, {title:addr}),
         element("span", "engine", n.engine),
-        element("span", "protocol", n.protocol + " ", {}, [element("small", "", n.transport)]),
+        element("span", "protocol", n.protocol + " ", {title:[n.protocol, n.transport].filter(Boolean).join(" ")}, [element("small", "", n.transport)]),
         element("span", "speedCell", speed, {title:pingTip}),
         element("span", "serviceCell" + serviceStyle, serviceLabel, {title:"Доступность сервисов"}),
         box("row-ping " + pingCls, [meter, element("span", "", pingText)], {title:pingTip}),
         element("span", "uptimeCell", uptime, {title:pingTip}),
         box("row-actions", [
-          element("button", "", "↻", {"data-act":"probe","data-id":n.id,title:"Пинг и пять сервисов"}),
-          element("button", "", "•••", {"data-act":"options","data-id":n.id,title:"Действия с сервером"})
+          element("button", "", "↻", {"data-act":"probe","data-id":n.id,title:"Пинг и пять сервисов","aria-label":"Проверить " + n.name}),
+          element("button", "", "•••", {"data-act":"options","data-id":n.id,title:"Действия с сервером","aria-label":"Действия с сервером " + n.name})
         ])
-      ], {"data-id":n.id});
+      ], {"data-id":n.id, tabindex:0, role:"button", title:n.name + roleTag + " · Подключиться вручную"});
     });
     const toggle = element("button", "toggle-group", (isCollapsed ? "▸ " : "▾ ") + gname,
       {"aria-expanded":!isCollapsed}, [element("span", "cnt", "(" + items.length + ")" + sortHint)]);
@@ -1023,85 +1024,104 @@ function renderNodes() {
     ], {"data-group":gname}));
   }
 
-  const focusedId = document.activeElement?.closest?.(".happ-row")?.dataset?.id || null;
+  const focused = document.activeElement;
+  const rowId = focused?.closest?.(".happ-row")?.dataset.id;
+  const groupName = focused?.closest?.(".happ-group")?.dataset.group;
   wrap.replaceChildren(...sections);
-  if (focusedId) {
-    wrap.querySelector(`.happ-row[data-id="${CSS.escape(focusedId)}"]`)?.focus({preventScroll: true});
+  if (rowId) {
+    const row = wrap.querySelector(`.happ-row[data-id="${CSS.escape(rowId)}"]`);
+    const action = focused.dataset.act;
+    (action ? row?.querySelector(`[data-act="${CSS.escape(action)}"]`) : row)?.focus({preventScroll:true});
+  } else if (groupName) {
+    const group = sections.find(section => section.dataset.group === groupName);
+    const selector = focused.matches(".more") ? ".more" : focused.matches(".group-fast") ? ".group-fast" : ".toggle-group";
+    group?.querySelector(selector)?.focus({preventScroll:true});
   }
+}
 
-  wrap.querySelectorAll(".group-header").forEach(hdr => {
-    hdr.onclick = ev => {
-      if (ev.target.closest(".group-fast")) {
-        return requestGroupConnection(hdr.parentElement.dataset.group);
-      }
-      if (ev.target.closest(".more")) {
+async function probeRow(button, id) {
+  if (_probeTimer) return;
+  button.disabled = true;
+  showProbeBar("Проверяем пинг, скорость и сервисы…");
+  try {
+    const res = await host.probe_node(id);
+    if (!res.ok) {
+      sharedCue("Oh shit, I'm sorry!", "sorry");
+      return toast(res.error || "Ошибка", true);
+    }
+    STATE.nodes = res.nodes;
+    STATE.status = res.status;
+    renderNodes();
+    toast(res.results?.[id]?.summary || "Готово");
+  } catch {
+    sharedCue("Oh shit, I'm sorry!", "sorry");
+    toast("Ошибка проверки сервера", true);
+  } finally {
+    hideProbeBar();
+    button.disabled = false;
+  }
+}
+
+// Bind once to the stable list. A probe refresh can replace thousands of rows.
+function bindNodeList() {
+  const list = $("nodesList");
+  list.onkeydown = ev => {
+    if (!ev.target.matches(".happ-row")) return;
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      if (!ev.repeat) ev.target.click();
+    } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const rows = [...list.querySelectorAll(".happ-row")];
+      rows[rows.indexOf(ev.target) + (ev.key === "ArrowDown" ? 1 : -1)]?.focus();
+    }
+  };
+  list.oncontextmenu = ev => {
+    const target = ev.target.closest(".happ-row,.group-header");
+    if (!target) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (target.matches(".happ-row")) showNodeMenu(target.dataset.id, ev.clientX, ev.clientY);
+    else openGroupMenu(ev.clientX, ev.clientY, target.parentElement.dataset.group);
+  };
+  list.onclick = ev => {
+    const header = ev.target.closest(".group-header");
+    if (header) {
+      const group = header.parentElement.dataset.group;
+      if (ev.target.closest(".group-fast")) return requestGroupConnection(group);
+      const more = ev.target.closest(".more");
+      if (more) {
         ev.stopPropagation();
-        return openGroupMenu(ev.clientX,ev.clientY,hdr.parentElement.dataset.group);
+        const rect = more.getBoundingClientRect();
+        return openGroupMenu(rect.right, rect.bottom, group);
       }
-
-      const g = hdr.parentElement.dataset.group;
-      if (STATE.collapsedGroups.has(g)) STATE.collapsedGroups.delete(g);
-      else STATE.collapsedGroups.add(g);
+      if (STATE.collapsedGroups.has(group)) STATE.collapsedGroups.delete(group);
+      else STATE.collapsedGroups.add(group);
       renderNodes();
-    };
-    hdr.addEventListener("contextmenu", (ev) => {
-      ev.preventDefault();
+      return;
+    }
+    const row = ev.target.closest(".happ-row");
+    if (!row) return;
+    const id = row.dataset.id;
+    const btn = ev.target.closest("button[data-act]");
+    if (btn) {
       ev.stopPropagation();
-      const g = hdr.parentElement.dataset.group;
-      openGroupMenu(ev.clientX, ev.clientY, g);
-    });
-  });
+      if (btn.dataset.act === "probe") return probeRow(btn, id);
+      const rect = btn.getBoundingClientRect();
+      return showNodeMenu(id, rect.left, rect.bottom);
+    }
+    if (STATE.status?.connected && STATE.status.node_id === id) return switchPanel("nodes");
+    return changeConnection(id);
+  };
+}
 
-  wrap.querySelectorAll(".happ-row").forEach(row => {
-    row.tabIndex = 0;
-    row.setAttribute("role", "button");
-    row.title = row.querySelector(".row-name").textContent + " · Подключиться вручную";
-    row.onkeydown = ev => { if (ev.target === row && ev.key === "Enter") row.click(); };
-    row.oncontextmenu = ev => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      showNodeMenu(row.dataset.id, ev.clientX, ev.clientY);
-    };
-    row.addEventListener("click", async (ev) => {
-      if (ev.target.closest("button")) return;
-      const id = row.dataset.id;
-      if (STATE.status?.connected && STATE.status.node_id === id) return switchPanel("");
-      await changeConnection(id);
-    });
-  });
-
-  wrap.querySelectorAll("button[data-act]").forEach(btn => {
-    btn.addEventListener("click", async (ev) => {
-      ev.stopPropagation();
-      const id = btn.dataset.id;
-      const act = btn.dataset.act;
-      if (act === "probe") {
-        btn.disabled = true;
-        showProbeBar(`Проверяем пинг, скорость и сервисы…`);
-        try {
-          const res = await host.probe_node(id);
-          if (!res.ok) {
-            sharedCue("Oh shit, I'm sorry!", "sorry");
-            return toast(res.error || "Ошибка", true);
-          }
-          STATE.nodes = res.nodes;
-          STATE.status = res.status;
-          renderHero();
-          renderNodes();
-          toast(res.results?.[id]?.summary || "Готово");
-        } catch {
-          sharedCue("Oh shit, I'm sorry!", "sorry");
-          toast("Ошибка проверки сервера", true);
-        } finally {
-          hideProbeBar();
-          btn.disabled = false;
-        }
-      } else {
-        const rect = btn.getBoundingClientRect();
-        showNodeMenu(id, rect.left, rect.bottom);
-      }
-    });
-  });
+async function confirmRemoval(question, ids) {
+  const snapshot = sessionSnapshot(STATE.status);
+  const disconnects = snapshot.connected && (ids.includes(snapshot.node_id) || ids.includes(STATE.status.relay_node_id));
+  const warning = disconnects ? " VPN отключится." + (STATE.status.kill_switch_active ?
+    " Kill Switch будет блокировать трафик до восстановления соединения." : "") : "";
+  if (!await confirmAction(question + warning, disconnects ? "Удалить и отключить VPN" : "Удалить")) return null;
+  return snapshot;
 }
 
 function showNodeMenu(id, x, y) {
@@ -1135,31 +1155,21 @@ function showNodeMenu(id, x, y) {
   };
   $("removeNode").onclick = async () => {
     closeGroupMenu();
-    if (!(await confirmAction("Удалить сервер «" + node.name + "»?"))) return;
-    const res = await host.delete_node(id);
+    const expected = await confirmRemoval("Удалить сервер «" + node.name + "»?", [id]);
+    if (!expected) return;
+    const res = await host.delete_node(id, expected);
     if (!res.ok) return toast(res.error || "Не удалось удалить", true);
     STATE.nodes = res.nodes;
     if (res.status) STATE.status = res.status;
     renderNodes();
-    renderRoutingMode();
     toast("Сервер удалён");
   };
 }
 
-function renderRoutingMode() {
-  const selProfile = $("routingProfile");
-  const fields = $("ruRelayFields");
+function renderRelayOptions(selected) {
   const selRelay = $("relayNodeSelect");
-  const selSplit = $("relaySplitMode");
-  const mtuEl = $("relayChainMtu");
-  if (!selProfile || !fields || !selRelay) return;
-  const s = STATE.settings || {};
-  const profile = s.routing_profile || "ru_direct";
-  const rr = s.ru_relay || {};
-  selProfile.value = profile;
-  fields.classList.toggle("hidden", profile !== "ru_relay");
-  if (selSplit) selSplit.value = rr.split_mode || "full_tunnel";
-  if (mtuEl) mtuEl.value = String(rr.chain_mtu || 1400);
+  if (!selRelay) return;
+  if (selected === undefined) selected = selRelay.value;
   const candidates = (STATE.nodes || []).filter(n => n.supports_singbox !== false || n.supports_xray === true);
   candidates.sort((a, b) => ((b.role === "relay") ? 1 : 0) - ((a.role === "relay") ? 1 : 0));
   selRelay.replaceChildren(
@@ -1167,11 +1177,28 @@ function renderRoutingMode() {
     ...candidates.map(n => element(
       "option",
       "",
-      `${n.role === "relay" ? "[Relay] " : ""}${n.supports_singbox === false ? "[Xray] " : ""}${n.name}`,
+      `${n.role === "relay" ? "[Relay] " : ""}${n.supports_singbox === false ? "[Xray] " : ""}${n.name}${n.group ? " · " + n.group : ""}`,
       { value: n.id },
     )),
   );
-  selRelay.value = rr.relay_node_id || "";
+  selRelay.value = selected || "";
+  if (!selRelay.value) selRelay.selectedIndex = 0;
+}
+
+function renderRoutingMode() {
+  const selProfile = $("routingProfile");
+  const fields = $("ruRelayFields");
+  const selSplit = $("relaySplitMode");
+  const mtuEl = $("relayChainMtu");
+  if (!selProfile || !fields) return;
+  const s = STATE.settings || {};
+  const profile = s.routing_profile || "ru_direct";
+  const rr = s.ru_relay || {};
+  selProfile.value = profile;
+  fields.classList.toggle("hidden", profile !== "ru_relay");
+  if (selSplit) selSplit.value = rr.split_mode || "full_tunnel";
+  if (mtuEl) mtuEl.value = String(rr.chain_mtu || 1400);
+  renderRelayOptions(rr.relay_node_id || "");
   const badge = $("routingBadge");
   if (badge) {
     badge.textContent = profile === "ru_relay"
@@ -1581,8 +1608,9 @@ async function pollStatus() {
     const catalogChanged = res.catalog_revision != null && res.catalog_revision !== STATE.catalog_revision;
     if (catalogChanged || finishedScan || (newChecked && newChecked !== prevChecked)) {
       // Refresh node row pings when auto-probe completes
+      const before = STATE.nodes;
       const nr = await host.get_nodes();
-      if (nr.ok && revision === connectionRevision) {
+      if (nr.ok && revision === connectionRevision && before === STATE.nodes) {
         STATE.nodes = nr.nodes;
         if (nr.subs && nr.catalog_revision !== STATE.catalog_revision) {
           STATE.subs = nr.subs;
@@ -1825,8 +1853,9 @@ function openGroupMenu(x, y, groupName) {
       } else if (act === "rename") {
         openRenameModal(groupName);
       } else if (act === "delete") {
-        if (!(await confirmAction(`Удалить группу «${groupName}» и все ${groupNodes.length} сервер(ов) в ней?`))) return;
-        const res = await host.delete_group(groupName);
+        const expected = await confirmRemoval("Удалить группу «" + groupName + "»? Серверов в группе — " + ids.length + ".", ids);
+        if (!expected) return;
+        const res = await host.delete_group(groupName, expected, ids);
         if (!res.ok) return toast(res.error || "Ошибка удаления", true);
         STATE.nodes = res.nodes;
         STATE.subs = res.subs;
@@ -1850,6 +1879,7 @@ async function init() {
   await initArcade();
   switchPanel("nodes");
   bindSettingsNav();
+  bindNodeList();
   document.querySelectorAll("[data-open]").forEach(button => {
     button.onclick = () => switchPanel(button.dataset.open);
   });

@@ -48,12 +48,36 @@ class DaemonHarness(unittest.TestCase):
         req = Mock(path="/api/" + path, headers={"Host": "127.0.0.1:17777", "Authorization": "Bearer test"})
         req.server.server_port = 17777
         reply = Mock()
-        with patch.dict(self.env, read_json_body=lambda _: body, send_json=reply):
-            handler._handle_post(req)
+        # This instance owns a fresh runpy namespace. Preserve state between requests.
+        self.env.update(read_json_body=lambda _: body, send_json=reply)
+        handler._handle_post(req)
         return reply.call_args.args[2]
 
 
 class SubscriptionTests(DaemonHarness):
+    def test_catalog_revision_tracks_successful_node_and_group_writes(self):
+        version = self.env["_CATALOG_REVISION"]
+        nid = self.initial["id"]
+        for path, body in [("node/role", dict(node_id=nid, role="relay")),
+                           ("group/rename", dict(old_name="North", new_name="West")),
+                           ("group/delete", dict(name="West", expected_ids=[nid]))]:
+            self.assertTrue(self.post(path, **body)["ok"])
+            version += 1
+            self.assertEqual(self.env["_CATALOG_REVISION"], version)
+        self.assertFalse(self.post("node/delete", node_id=nid)["ok"])
+        self.assertEqual(self.env["_CATALOG_REVISION"], version)
+
+    def test_deletion_is_bound_to_the_confirmed_session_and_group(self):
+        for path, body in [
+                ("node/delete", dict(node_id=self.initial["id"], expected={"connected": True})),
+                ("group/delete", dict(name="North", expected={"connected": True})),
+                ("group/delete", dict(name="North", expected_ids=["old"])),
+                ("group/delete", dict(name="North", expected_ids=[{}]))]:
+            self.assertTrue(self.post(path, **body)["conflict"])
+        self.assertEqual(self.db.get_nodes(), [self.initial])
+        self.sup.stop.assert_not_called()
+        self.sup._cancel_scan.assert_not_called()
+
     def test_group_rename_preserves_active_id_engine_role_and_stats(self):
         nid = self.initial["id"]
         self.sup.active_node_id = nid

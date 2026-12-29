@@ -205,7 +205,7 @@ const host = {
     daemonCall("POST", "/api/connect", { node_id, expected, source:"ui.server" }, 45000),
   set_node_engine: (node_id: string, engine: string) => daemonCall("POST", "/api/node/engine", { node_id, engine }, 5000),
   set_node_role: (node_id: string, role: string) => daemonCall("POST", "/api/node/role", { node_id, role }, 5000),
-  delete_node: (node_id: string) => daemonCall("POST", "/api/node/delete", { node_id }, 5000),
+  delete_node: (node_id: string, expected: Record<string, unknown>) => daemonCall("POST", "/api/node/delete", {node_id, expected}, 15000),
   probe_all: (full_services: boolean, perf_check: boolean) =>
     daemonCall("POST", "/api/probe", {node_ids:null, full_services, perf_check}, 120000),
   probe_node: (id: string) =>
@@ -219,7 +219,7 @@ const host = {
   run_balancer: (connect_if_idle = true) => daemonCall("POST", "/api/balancer/run", {connect_if_idle}, 5000),
   rename_group: (old_name: string, new_name: string) =>
     daemonCall("POST", "/api/group/rename", {old_name, new_name}, 10000),
-  delete_group: (name: string) => daemonCall("POST", "/api/group/delete", {name}, 10000),
+  delete_group: (name: string, expected: Record<string, unknown>, expected_ids: string[]) => daemonCall("POST", "/api/group/delete", {name, expected, expected_ids}, 15000),
   refresh_group: (name: string) => daemonCall("POST", "/api/group/refresh", {name}, 40000),
   import_input: (text: string, group: string) => daemonCall("POST", "/api/import", {text, group}, 25000),
   refresh_subs: () => daemonCall("POST", "/api/subs/refresh", {}, 40000),

@@ -13,7 +13,7 @@ export interface HostClient {
   connect_node(node_id: string, expected?: ApiResult): Promise<ApiResult>;
   set_node_engine(node_id: string, engine: string): Promise<ApiResult>;
   set_node_role(node_id: string, role: string): Promise<ApiResult>;
-  delete_node(node_id: string): Promise<ApiResult>;
+  delete_node(node_id: string, expected: ApiResult): Promise<ApiResult>;
   probe_all(full_services: boolean, perf_check: boolean): Promise<ApiResult>;
   probe_node(id: string): Promise<ApiResult>;
   probe_group(node_ids: string[], full_services: boolean): Promise<ApiResult>;
@@ -22,7 +22,7 @@ export interface HostClient {
   search_group(group: string): Promise<ApiResult>;
   run_balancer(connect_if_idle?: boolean): Promise<ApiResult>;
   rename_group(old_name: string, new_name: string): Promise<ApiResult>;
-  delete_group(name: string): Promise<ApiResult>;
+  delete_group(name: string, expected: ApiResult, ids: string[]): Promise<ApiResult>;
   refresh_group(name: string): Promise<ApiResult>;
   import_input(text: string, group: string): Promise<ApiResult>;
   refresh_subs(): Promise<ApiResult>;

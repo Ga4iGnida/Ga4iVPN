@@ -639,6 +639,34 @@ function trayHarness(reply) {
   return {context,calls};
 }
 
+test("deleting an active relay explicitly warns about VPN and Kill Switch", async () => {
+  const {context} = setup(() => ({}));
+  context.STATE.status = {connected:true, session_id:"abc", node_id:"a", relay_node_id:"r", kill_switch_active:true};
+  let prompt;
+  context.confirmAction = async (text,label) => { prompt = [text,label]; return false; };
+  assert.equal(await context.confirmRemoval("Удалить?", ["b", "r"]), null);
+  assert.match(prompt[0], /Kill Switch/);
+  assert.match(prompt[1], /отключить VPN/);
+  await context.confirmRemoval("Удалить?", ["b"]);
+  assert.deepEqual(prompt, ["Удалить?", "Удалить"]);
+});
+
+test("a delayed status refresh cannot replace a newer catalog", async () => {
+  const {context} = setup(() => ({}));
+  context.STATE.status = {connected:false};
+  context.STATE.initialized = true;
+  vm.runInContext("renderHero=renderGeo=renderNodes=renderSubs=()=>{}",context);
+  vm.runInContext("host={get_status: mockStatus, get_nodes: mockNodes}", Object.assign(context,{
+    mockStatus:async () => ({ok:true,status:{connected:false},catalog_revision:1}),
+    mockNodes:async () => {
+      context.STATE.nodes = [{id:"new"}];
+      return {ok:true,nodes:[{id:"stale"}]};
+    },
+  }));
+  await context.pollStatus();
+  assert.equal(context.STATE.nodes[0].id, "new");
+});
+
 test("tray exit and disconnect ask before dropping an active game", async () => {
   const {context,calls} = trayHarness(()=>({ok:true,status:{connected:true,node_id:"a"},guardian:{game:"PoE"}}));
   context.confirmAction = async () => false;
