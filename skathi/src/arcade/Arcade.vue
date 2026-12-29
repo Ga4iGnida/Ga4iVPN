@@ -43,6 +43,9 @@
       </div>
       <button id="selectFighter" title="Выбрать бойца (F2)">Смена бойца <kbd>F2</kbd></button>
     </section>
+    <button id="connectionAlert" class="hidden">
+      <span id="connectionMessage" role="status"></span><b id="connectionAction"></b>
+    </button>
     <aside id="panel">
       <div class="panel-top" hidden>
         <div id="panelTitle"></div>
@@ -413,7 +416,7 @@
         <button data-open="split">Split-TUN</button>
         <button data-open="auto">Настройки</button>
         <button data-open="logs">Журнал</button>
-      </nav><span id="statusCount">Серверов <b id="count"></b></span><span hidden id="tip">Enter • Подключить &nbsp; / &nbsp; ПКМ • Действия</span><button id="updateBadge" title="Проверить обновления">v—</button><button data-open="logs" id="liveState"></button><button id="resize" title="Изменить размер">◢</button></footer>
+      </nav><span id="statusCount">Серверов <b id="count"></b></span><button id="updateBadge" title="Проверить обновления">v—</button><button data-open="logs" id="liveState"></button><button id="resize" title="Изменить размер">◢</button></footer>
   </main>
       <!-- Toast -->
       <div role="status" id="toast" class="toast hidden"><span id="toastText"></span><button id="toastAction" class="btn sm hidden"></button></div>
@@ -517,6 +520,9 @@ nav button[aria-expanded=true],.toolbar .active,.chip.active,button:active:not(:
 .connected #statusLabel:before,.service.ok:before,#liveState.ready:before{background:var(--green)}
 .busy #statusLabel:before{background:var(--blue)}
 #currentPing{color:#f7ecd0;font:15px Consolas}
+#hero:not(.connected) #currentPing{font-size:13px;color:var(--muted)}
+#hero:not(.connected) #servicesStrip .service span{color:var(--muted)}
+#hero:not(.connected) #servicesStrip .service:before{background:#777b80}
 #activeNodeName{font:clamp(21px,3vw,34px)/1.1 Russo;letter-spacing:.1px}
 #activeNodeName,.row-name,.row-addr,.protocol,.toggle-group,#quote,.meta span,.engine{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .meta{gap:14px;color:#b9c0c6;font:13px Consolas}
@@ -593,7 +599,10 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 #updateBadge.available{color:#231c16;background:var(--blue);font-weight:700}
 #liveState{margin-left:4px;font-size:12px}
 #liveState:before{width:6px;height:6px;background:#fdaa53}
-#tip{border-left:1px solid #66696d;padding-left:14px}
+#connectionAlert{display:flex;align-items:center;gap:14px;min-height:32px;flex:none;margin-bottom:7px;padding:4px 11px;background:#28231d;border-left:3px solid var(--blue);text-align:left;font-size:13px}
+#connectionAlert:hover{background:#373026}
+#connectionMessage{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#connectionAction{flex:none;color:var(--blue)}
 .row{display:flex;align-items:center}
 
 .input,.textarea,.logs-box{padding:8px 10px;border:1px solid #4d5054;border-radius:2px;background:#101214;width:100%;min-width:0;user-select:text}
@@ -673,7 +682,8 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
  .keys button{height:30px}
  .screen{gap:5px}
  .service{font-size:12px}
- footer{height:25px}
+ footer{height:35px}
+ footer nav button{padding-block:4px}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 #dialogue{display:flex;align-items:center;text-align:left;gap:6px;min-width:0;height:20px}

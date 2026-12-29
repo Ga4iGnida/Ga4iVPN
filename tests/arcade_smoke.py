@@ -33,6 +33,11 @@ def check_layout(page, screenshots):
             )].filter(e => e.clientWidth && e.scrollWidth > e.clientWidth + 1)
               .map(e => [e.id || e.className, e.scrollWidth - e.clientWidth])""")
             assert not overflow, (width, tab, overflow)
+            assert page.evaluate("""() => [...document.querySelectorAll('footer button')].every(e => {
+                const r = e.getBoundingClientRect();
+                return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight - 1 &&
+                    r.top >= document.querySelector('footer').getBoundingClientRect().top;
+            })"""), (width, tab, "footer")
             if screenshots and width in (760, 980) and tab in ("nodes", "auto"):
                 page.screenshot(path=screenshots / f"{tab}-{width}.png")
     page.set_viewport_size(dict(width=980, height=720))
@@ -73,6 +78,58 @@ def check_settings(page, screenshots):
     page.click("#revertAutoBtn")
     assert page.input_value("#asGames").startswith("PathOfExile.exe")
     assert page.evaluate("qa.calls.length") == 1
+
+
+def check_warnings(page, screenshots):
+    calls = page.evaluate("qa.calls.length")
+    page.click("[data-open=nodes]")
+    alert = page.locator("#connectionAlert")
+    assert alert.is_hidden()
+    page.evaluate("""async () => {
+        qa.previous = structuredClone(qa.sample.status);
+        Object.assign(qa.sample.status, {connected:false,kill_switch:true,kill_switch_active:true,
+            routing_profile:'ru_relay',chain_error:'Не выбран Relay'});
+        await pollStatus();
+    }""")
+    assert "Kill Switch" in alert.inner_text()
+    assert "Последний замер" in page.inner_text("#currentPing")
+    assert not page.locator("#liveState.ready").count()
+    for width, height in ((980, 720), (760, 560)):
+        page.set_viewport_size(dict(width=width, height=height))
+        assert page.evaluate("""() => ['connectionAlert','connectionMessage','hero'].every(
+            id => $(id).scrollWidth <= $(id).clientWidth + 1) &&
+            $('resize').getBoundingClientRect().right <= innerWidth""")
+    if screenshots:
+        page.evaluate("finishLine(); $('toast').classList.add('hidden')")
+        page.screenshot(path=screenshots / "blocked-760.png")
+    alert.click()
+    assert page.locator("#killSwitch").is_checked()
+    assert page.evaluate("document.activeElement.id") == "killSwitch"
+    page.evaluate("qa.sample.ok = false; pollStatus()")
+    assert alert.is_hidden()
+    assert "Нет связи" in page.inner_text("#liveState")
+    assert "48" not in page.inner_text("#currentPing")
+    page.evaluate("""async () => {
+        qa.sample.ok = true;
+        Object.assign(qa.sample.status, {kill_switch:false,kill_switch_active:false,
+            chain_error:'<bad> ' + 'x'.repeat(500)});
+        await pollStatus();
+    }""")
+    assert "RU Relay · <bad>" in alert.inner_text()
+    assert not alert.locator("bad").count()
+    assert alert.bounding_box()["width"] <= 760
+    alert.click()
+    assert page.evaluate("document.activeElement.id") == "routingProfile"
+    page.evaluate("qa.sample.status = qa.previous; pollStatus()")
+    assert alert.is_hidden()
+    assert page.locator("#liveState.ready").count() == 1
+    assert page.evaluate("""async () => {
+        const row = $('servicesStrip').firstElementChild;
+        await pollStatus();
+        return row === $('servicesStrip').firstElementChild;
+    }""")
+    assert page.evaluate("qa.calls.length") == calls
+    page.set_viewport_size(dict(width=980, height=720))
 
 
 def check_routes(page):
@@ -166,6 +223,7 @@ def main():
             assert page.evaluate("document.fonts.check('16px Russo') && document.fonts.check('10px Arcade')")
             check_layout(page, args.screenshots)
             check_settings(page, args.screenshots)
+            check_warnings(page, args.screenshots)
             check_routes(page)
             check_catalog(page)
             assert not errors, errors

@@ -729,9 +729,9 @@ function renderHero() {
   btn.title = action === "Автоподбор" ? "Найти сервер и подключиться · " + fighters[modeIndex(activeMode())].label : action;
   if ($("quick")) $("quick").disabled = !!pending || !!search || !STATE.daemonUp || empty || !!_probeTimer;
   const tunReady = !!(st.is_admin ?? STATE.is_admin);
-  $("mode").textContent = !empty && (dev || tunReady) ? (dev ? "PROXY" : "TUN") : "";
-  $("liveState").classList.toggle("ready", !!(STATE.daemonUp && (dev || tunReady)));
-  $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : dev ? "DEV Proxy" : tunReady ? "TUN доступен" : "Нет прав для TUN";
+  const blocked = STATE.daemonUp && !online && st.kill_switch_active;
+  $("liveState").classList.toggle("ready", !!(STATE.daemonUp && !blocked && (dev || tunReady)));
+  $("liveState").textContent = !STATE.daemonUp ? "Нет связи с ядром" : blocked ? "Сеть заблокирована" : dev ? "DEV Proxy" : tunReady ? "TUN доступен" : "Нет прав для TUN";
   const selected = STATE.nodes.find(n => n.id === st.node_id) || (!online && STATE.nodes[0]);
   const name = $("activeNodeName");
   const isRelayMode = st.routing_profile === "ru_relay";
@@ -753,21 +753,25 @@ function renderHero() {
     name.textContent = selected ? displayNodeName(selected) : (st.node_name || "Выберите сервер");
   }
   name.title = isRelayMode && st.chain_error ? `${name.textContent} · ${st.chain_error}` : name.textContent;
-  $("tip").textContent = pending || (st.kill_switch_active && !online
-    ? "Kill Switch · доступ заблокирован. Отключите защиту в настройках"
-    : isRelayMode && st.chain_error
-    ? st.chain_error
-    : (online ? "Подключено  /  ПКМ • Действия" : "Enter • Подключить  /  ПКМ • Действия"));
+  const warning = blocked ? "Kill Switch заблокировал интернет. Подключитесь к VPN снова."
+    : STATE.daemonUp && !online && isRelayMode && st.chain_error ? "RU Relay · " + st.chain_error : "";
+  const alert = $("connectionAlert");
+  alert.classList.toggle("hidden", !warning);
+  if (alert.title !== warning) {
+    alert.title = warning;
+    $("connectionMessage").textContent = warning;
+    $("connectionAction").textContent = blocked ? "Настройки защиты" : "Проверить цепочку";
+  }
   const modeLabel = dev ? "PROXY" : isRelayMode ? "RU RELAY" : (st.routing_profile === "ru_exit" ? "RU EXIT" : "TUN");
   $("mode").textContent = !empty && (dev || tunReady) ? modeLabel : "";
   $("activeEngineBadge").textContent = empty ? "Ссылка или подписка" : (online ? st.engine : selected?.engine) || st.engine || "";
   $("activeProtoBadge").textContent = empty ? "" : (selected?.protocol || st.node_protocol || "").toUpperCase();
-  const probe = selected && selected.id !== st.node_id ? selected.probe : st.active_probe;
-  const ms = probe?.http204_ms ?? selected?.probe?.http204_ms;
+  const probe = !STATE.daemonUp || empty ? null : selected && selected.id !== st.node_id ? selected.probe : st.active_probe;
+  const ms = probe?.http204_ms ?? (STATE.daemonUp ? selected?.probe?.http204_ms : null);
   const rMs = isRelayMode ? st.relay_probe?.http204_ms : null;
   const stab24 = probe?.stability?.success_rate_24h;
   const stab24n = probe?.stability?.samples_24h || 0;
-  $("currentPing").textContent = typeof ms === "number"
+  $("currentPing").textContent = !online && typeof ms === "number" ? "Последний замер · " + ms + " мс" : typeof ms === "number"
     ? (typeof stab24 === "number" && stab24n >= 2 ? `${ms} мс · ${Math.round(stab24)}%` : `${ms} мс`)
     : "— мс";
   let chainTitle = "";
@@ -875,14 +879,19 @@ function renderBalancerHistory(history) {
   if (offset > 0) el.scrollTop = offset + Math.max(0, el.scrollHeight - height);
 }
 
+const serviceViews = new WeakMap();
 function renderServicesStrip(services) {
+  const strip = $("servicesStrip");
+  const snapshot = JSON.stringify(services);
+  if (serviceViews.get(strip) === snapshot) return;
   const names = {gpt: "ChatGPT", gemini: "Gemini", deepseek: "DeepSeek", youtube: "YouTube", steam: "Steam"};
-  $("servicesStrip").replaceChildren(...Object.entries(names).map(([id,name]) => {
+  strip.replaceChildren(...Object.entries(names).map(([id,name]) => {
     const s = services.find(item => item.id === id);
     const value = !s ? "Нет замера" : !s.ok ? "Недоступен" : typeof s.ms === "number" ? s.ms + " мс" : "Доступен";
     return box("service " + (s ? s.ok ? "ok" : "bad" : ""),
       [element("b", "", name), element("span", "", value)], {title:s?.reason || value});
   }));
+  serviceViews.set(strip, snapshot);
 }
 
 function renderNodes() {
@@ -2076,6 +2085,16 @@ async function init() {
     button.onclick = () => switchPanel(button.dataset.open);
   });
   $("home").onclick = $("close").onclick = () => switchPanel("nodes");
+  $("connectionAlert").onclick = () => {
+    if (!STATE.daemonUp || STATE.status?.connected) return;
+    if (STATE.status?.kill_switch_active) {
+      switchPanel("auto", "generalDeck");
+      $("killSwitch").focus();
+    } else {
+      switchPanel("split");
+      $("routingProfile").focus();
+    }
+  };
   if ($("quick")) $("quick").onclick = () => connectByProfile();
   const closeIntro = () => {
     $("introModal")?.classList.add("hidden");
