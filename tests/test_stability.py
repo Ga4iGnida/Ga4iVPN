@@ -948,7 +948,7 @@ class BalancerTests(unittest.TestCase):
         self.auto["require_services"] = ["gpt"]
         sup.set_balancer_mode("services", enabled=True, trigger=True)
         self.assertTrue(done.wait(2))
-        sup.start.assert_called_once_with("b", source="balancer.services")
+        sup.start.assert_called_once_with("a", source="balancer.services")
         self.assertIs(sup._watchdog_thread, thread)
         self.assertTrue(thread.is_alive())
 

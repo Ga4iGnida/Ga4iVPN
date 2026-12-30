@@ -606,6 +606,7 @@ class Balancer:
                 self._hold_game(game, cur_p or initial_204.get(nid) or {})
                 return
             self._balancer_last_run = int(time.time())
+            commit_args = None
             if not best:
                 self._balancer_state = "degraded"
                 self._set_balancer_action(decision + " · нет подходящих серверов", record=True)
@@ -632,7 +633,6 @@ class Balancer:
                 candidates.extend(ranked_rest[:2])
                 commit_args = (search, candidates, scan, generation, group, source, decision, auto, results)
             else:
-                commit_args = None
                 self._balancer_state = "idle"
             self._emit_status()
         if commit_args:
