@@ -826,6 +826,30 @@ def _auto_connect_on_boot(generation: int) -> None:
                 SUP._log(f"Auto-connect failed: {res.get('error', '')}")
 
 
+def _warmup_balancer_on_boot(generation: int) -> None:
+    """Warm up HTTP 204 probe scores in the background when idle on startup."""
+    if SUP._stop_watchdog.wait(2.5):
+        return
+    with SUP.lock:
+        if (SUP._stop_watchdog.is_set() or SUP._generation != generation
+                or SUP.is_running() or SUP._scan or SUP._committing
+                or SUP._manual_connecting or SUP.guard.active):
+            return
+        st = STORE.get_settings()
+        auto = st.get("auto_switch") or {}
+        if st.get("auto_connect") or not auto.get("enabled") or auto.get("mode", "fastest") == "manual":
+            return
+        if not STORE.get_nodes():
+            return
+        if (st.get("routing_profile") or "ru_direct") == "ru_relay" and not (st.get("ru_relay") or {}).get("relay_node_id"):
+            return
+    res = run_probe_via_service(None, full_services=False, perf_check=False)
+    if res.get("ok"):
+        results = res.get("results") or {}
+        alive = sum(1 for item in results.values() if isinstance(item, dict) and item.get("http204_ok"))
+        SUP._log(f"Balancer warm-up · HTTP 204 · живых {alive}/{len(results)}")
+
+
 def _install_shutdown_handlers(server: ExclusiveThreadingHTTPServer) -> Any:
     def _graceful(*_args: Any) -> None:
         threading.Thread(target=_shutdown_all, args=(server,), daemon=True).start()
@@ -882,6 +906,10 @@ def main() -> None:
                 SUP.start_background_balancer()
             if st.get("auto_connect") and STORE.get_nodes():
                 threading.Thread(target=_auto_connect_on_boot, args=(SUP._generation,), daemon=True).start()
+            elif ((st.get("auto_switch") or {}).get("enabled")
+                  and (st.get("auto_switch") or {}).get("mode", "fastest") != "manual"
+                  and STORE.get_nodes()):
+                threading.Thread(target=_warmup_balancer_on_boot, args=(SUP._generation,), daemon=True).start()
             if sys.stdout:
                 print(f"[ga4ivpn-daemon] listening on http://{DAEMON_HOST}:{DAEMON_PORT}", flush=True)
             server.serve_forever()
