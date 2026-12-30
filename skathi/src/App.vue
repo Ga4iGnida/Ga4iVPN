@@ -214,7 +214,7 @@ const host = {
     daemonCall("POST", "/api/probe", { node_ids, full_services, perf_check:false }, 120000),
   set_balancer_mode: (mode: string, enabled?: boolean, trigger = false, expected?: Record<string, unknown>) =>
     daemonCall("POST", "/api/balancer/mode", {mode, enabled, trigger, expected}, 5000),
-  cancel_search: (id: number) => daemonCall("POST", "/api/balancer/cancel", {id}, 5000),
+  cancel_search: (id: number | null = null) => daemonCall("POST", "/api/balancer/cancel", id === null ? {} : {id}, 5000),
   search_group: (group: string, expected: Record<string, unknown>) =>
     daemonCall("POST", "/api/balancer/group", {group, expected}, 5000),
   run_balancer: (connect_if_idle: boolean, expected: Record<string, unknown>) =>

@@ -71,22 +71,39 @@ class EngineRuntime:
             res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
         return res
 
+    def _connect_cancelled(self) -> bool:
+        ev = getattr(self, "_active_cancel", None)
+        return ev is not None and ev.is_set()
+
     def _launch(self, engine, cmd, env, tun_mode, endpoint, tun_alias=""):
+        if self._connect_cancelled():
+            return {"ok": False, "cancelled": True, "error": "Подключение отменено"}
         if not endpoint:
             if self.guard.active:
                 return {"ok": False, "error": "Kill Switch: отсутствует защищённый маршрут"}
-            return self._spawn_with_tun_retry(engine, cmd, env, tun_mode=tun_mode, alias=tun_alias)
+            res = self._spawn_with_tun_retry(engine, cmd, env, tun_mode=tun_mode, alias=tun_alias)
+            if res.get("ok") and self._connect_cancelled():
+                self.stop(silent=True)
+                return {"ok": False, "cancelled": True, "error": "Подключение отменено"}
+            return res
         ip, port, alias = endpoint
         first = not self.guard.active
+        cancelled = False
         try:
             # Block before the core starts. No interface exception while changing TUN.
             self.guard.apply(Path(cmd[0]), ip, port)
+            if self._connect_cancelled():
+                cancelled = True
+                raise RuntimeError("Подключение отменено")
             if wfp.interface_luid(alias):
                 raise RuntimeError("имя TUN занято перед запуском")
             res = self._spawn_with_tun_retry(engine, cmd, env, tun_mode=tun_mode, alias=alias)
             if not res["ok"]:
                 raise RuntimeError(res["error"])
             for _ in range(50):
+                if self._connect_cancelled():
+                    cancelled = True
+                    raise RuntimeError("Подключение отменено")
                 luid = wfp.interface_luid(alias)
                 if luid or not self.is_running():
                     break
@@ -94,7 +111,13 @@ class EngineRuntime:
             if not luid or not self.is_running():
                 raise RuntimeError("TUN не запустился")
             self.guard.apply(Path(cmd[0]), ip, port, luid)
+            if self._connect_cancelled():
+                cancelled = True
+                raise RuntimeError("Подключение отменено")
             if first and (not self._check_protected_link() or not self.is_running()):
+                if self._connect_cancelled():
+                    cancelled = True
+                    raise RuntimeError("Подключение отменено")
                 self._log(f"Kill Switch · {engine} · проверка туннеля не пройдена · ядро "
                           + ("работает" if self.is_running() else "завершилось"))
                 raise RuntimeError("нет ответа через VPN, временная блокировка снята")
@@ -106,6 +129,8 @@ class EngineRuntime:
             finally:
                 if first:
                     self._release_guard()
+            if cancelled:
+                return {"ok": False, "cancelled": True, "error": "Подключение отменено"}
             return {"ok": False, "error": f"Kill Switch: {exc}"}
 
     def _check_protected_link(self):
@@ -113,6 +138,8 @@ class EngineRuntime:
         from .rpc import get_session
         port = self.store.get_settings()["local_mixed_port"]
         for number, url in enumerate(HTTP_204_URLS, 1):
+            if self._connect_cancelled():
+                return False
             try:
                 with get_session().get(url, proxies={"https": f"http://127.0.0.1:{port}"},
                                        allow_redirects=False, timeout=3) as r:

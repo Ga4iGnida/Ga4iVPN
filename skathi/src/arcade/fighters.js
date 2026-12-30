@@ -154,7 +154,10 @@ function showAutomation(auto) {
 function searchProgress(search) {
   if (!search) return "";
   const name = search.mode === "fastest" ? "Билли" : search.mode === "services" ? "Ван" : "Рикардо";
-  if (search.stage === "connecting") return "Подключение · " + search.target;
+  if (search.stage === "connecting") {
+    const attempt = search.attempts > 1 ? ` · попытка ${search.attempt}/${search.attempts}` : "";
+    return "Подключение · " + search.target + attempt;
+  }
   if (search.stage === "final") return name + " · финальная проверка · " + search.count + " из " + search.total;
   return name + (search.total ? " · отбор из " + search.total : " · поиск серверов…");
 }

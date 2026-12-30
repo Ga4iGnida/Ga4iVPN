@@ -106,6 +106,8 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
         # Background balancer / watchdog state
         self._generation = 0
         self._committing: tuple[str | None, dict[str, Any]] | None = None
+        self._manual_connecting: dict[str, Any] | None = None
+        self._active_cancel: threading.Event | None = None
         self._scan_seq = 0
         self._scan: dict[str, Any] | None = None
         self._stop_watchdog = threading.Event()
@@ -499,8 +501,18 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
             time.sleep(0.4)
         self.sb_tag_map = tag_map
 
-        res = self._launch(engine, cmd, env, tun_mode, endpoint, next_alias)
+        res = self._cold_start_launch(
+            node, nodes, engine, cmd, env, tun_mode, endpoint, next_alias, previous,
+            routing_profile, relay_id, split_mode, base_tun, phys, source,
+        )
         if not res["ok"]:
+            if res.get("cancelled"):
+                if previous.was_running:
+                    self._should_be_connected = False
+                self._cleanup_active_configs()
+                self._log(f"Connect cancelled · source={source}")
+                self._emit_status()
+                return {"ok": False, "cancelled": True, "error": res["error"]}
             rolled_back = previous.rollback(self, routing_profile, relay_id, split_mode, tun_mode, base_tun, phys)
             if not rolled_back:
                 if previous.was_running:
@@ -670,7 +682,48 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
         self._set_balancer_action("Повторный запуск проигнорирован", record=True)
         return {"ok": True, "started": False, "duplicate": True, "status": self.get_status()}
 
-    def cancel_search(self, search_id):
+    def _new_cancel_token(self) -> threading.Event:
+        ev = threading.Event()
+        self._active_cancel = ev
+        return ev
+
+    def _cold_start_launch(self, node, nodes, engine, cmd, env, tun_mode, endpoint, next_alias,
+                           previous, routing_profile, relay_id, split_mode, base_tun, phys, source):
+        owns_cancel = self._committing is None
+        cancel_ev = self._new_cancel_token() if owns_cancel else self._active_cancel
+        if owns_cancel:
+            snap = self.get_status()
+            snap["connecting"] = {
+                "target": self._node_label(node, nodes),
+                "attempt": 1,
+                "attempts": 1,
+                "source": source,
+            }
+            self._manual_connecting = snap
+        try:
+            return self._launch(engine, cmd, env, tun_mode, endpoint, next_alias)
+        finally:
+            if owns_cancel:
+                self._manual_connecting = None
+                if self._active_cancel is cancel_ev:
+                    self._active_cancel = None
+
+    def cancel_search(self, search_id=None):
+        commit = self._committing
+        if commit:
+            bal_search = commit[1]["balancer"]["search"]
+            if search_id is None or (type(search_id) is int and search_id == bal_search["id"]):
+                ev = self._active_cancel
+                if ev:
+                    ev.set()
+                return {"ok": True, "cancelling": True, "status": commit[1]}
+            return {"ok": False, "error": "Этот поиск уже завершён", "status": commit[1]}
+        manual = self._manual_connecting
+        if manual and search_id is None:
+            ev = self._active_cancel
+            if ev:
+                ev.set()
+            return {"ok": True, "cancelling": True, "status": manual}
         with self.lock:
             if type(search_id) is not int or not self._scan or self._scan["id"] != search_id:
                 return {"ok": False, "error": "Этот поиск уже завершён", "status": self.get_status()}

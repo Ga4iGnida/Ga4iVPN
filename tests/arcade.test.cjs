@@ -464,7 +464,8 @@ test("hero shows live stages and locks cancel once connection starts", () => {
   assert.match(fields.statusLabel.textContent,/финальная проверка · 4 из 10/);
   Object.assign(search,{stage:"connecting",target:"Test server"});
   context.renderHero();
-  assert.equal(fields.connectBtn.disabled,true);
+  assert.equal(fields.connectBtn.disabled,false);
+  assert.equal(fields.actionText.textContent,"Отменить");
   assert.match(fields.statusLabel.textContent,/Подключение · Test server/);
 });
 

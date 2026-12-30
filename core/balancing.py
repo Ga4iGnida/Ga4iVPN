@@ -237,6 +237,125 @@ class Balancer:
                     self._scan = None
                     self._emit_status()
 
+    def _fast_connect_candidates(
+        self,
+        scan: list[dict[str, Any]],
+        auto: dict[str, Any],
+        profile: str,
+        relay_id: str | None,
+    ) -> list[dict[str, Any]]:
+        if not scan:
+            return []
+        by_id = {n["id"]: n for n in scan}
+        ordered: list[dict[str, Any]] = []
+        if self._selected_node_id in by_id:
+            ordered.append(by_id[self._selected_node_id])
+        mode = auto.get("mode", "fastest")
+        light = {**auto, "mode": "fastest"}
+        probed = []
+        for n in scan:
+            if n["id"] == self._selected_node_id:
+                continue
+            sample = self.probe_for_route(n["id"], profile, relay_id)
+            if not sample or not sample.get("http204_ok") or not isinstance(sample.get("http204_ms"), int):
+                continue
+            if self._is_degraded(sample, light)[0]:
+                continue
+            probed.append((n, sample))
+        if mode in ("services", "rotate"):
+            probed.sort(key=lambda pair: (-(pair[1].get("perf_score") or 0), pair[1]["http204_ms"]))
+        else:
+            probed.sort(key=lambda pair: self._latency_key(pair[1], pair[0]["id"]))
+        for n, _ in probed:
+            ordered.append(n)
+            if len(ordered) >= 3:
+                break
+        return ordered[:3]
+
+    def _schedule_post_fast_check(self, auto: dict[str, Any]) -> None:
+        now = time.monotonic()
+        interval = self._check_interval(auto)
+        cooldown = int(auto.get("cooldown_sec", 150))
+        self._last_balance_mono = now - interval + 5.0
+        self._last_compare_ts = now - self._compare_interval(auto) + 5.0
+        self._last_deep_ts = now - 300.0
+        self._last_switch_ts = now - cooldown
+
+    def _commit_candidates(
+        self,
+        search: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        scan: list[dict[str, Any]],
+        generation: int,
+        group: str | None,
+        source: str,
+        decision: str,
+        auto: dict[str, Any],
+        metric_map: dict[str, dict[str, Any]],
+        *,
+        fast_connect: bool = False,
+    ) -> bool:
+        attempts = len(candidates)
+        if not attempts:
+            return False
+        cancel_ev = self._new_cancel_token()
+        last_error = ""
+        try:
+            for attempt, node in enumerate(candidates, 1):
+                with self.lock:
+                    if generation != self._generation or cancel_ev.is_set():
+                        self._balancer_state = "idle"
+                        self._set_balancer_action(f"#{search['id']} · Подключение отменено · по команде пользователя", record=True)
+                        return False
+                    label = self._node_label(node, scan)
+                    self._balancer_state = "switching"
+                    if attempt == 1 and decision:
+                        self._set_balancer_action(decision, record=True)
+                    search.update(stage="connecting", count=attempt, total=attempts)
+                    snapshot = self.get_status()
+                    snapshot["balancer"]["search"] = {
+                        **snapshot["balancer"]["search"],
+                        "stage": "connecting",
+                        "target": label,
+                        "attempt": attempt,
+                        "attempts": attempts,
+                        "fast": fast_connect,
+                    }
+                    self._committing = (group, snapshot)
+                    self._scan = None  # The committed start resets probes, not a user cancellation.
+                    self._emit_status()
+                res = self.start(node["id"], source=source)
+                with self.lock:
+                    if res.get("ok"):
+                        metric = self._metric(metric_map.get(node["id"], {})) if metric_map else ""
+                        suffix = f" ({metric})" if metric and metric != "нет ответа" else ""
+                        tag = " · быстрый старт" if fast_connect else ""
+                        action = "Горячее переключение" if res.get("hot") else "Подключение"
+                        self._balancer_state = "ok"
+                        self._set_balancer_action(
+                            f"#{search['id']} · {action} → {label}{suffix}{tag} · source={source}",
+                            record=True,
+                        )
+                        if fast_connect:
+                            self._schedule_post_fast_check(auto)
+                        return True
+                    if res.get("cancelled") or cancel_ev.is_set():
+                        self._balancer_state = "idle"
+                        self._set_balancer_action(f"#{search['id']} · Подключение отменено · по команде пользователя", record=True)
+                        return False
+                    last_error = str(res.get("error", ""))
+                    self._log(f"Balancer · #{search['id']} · Попытка {attempt}/{attempts} ({label}) не удалась: {last_error[:200]}")
+            with self.lock:
+                self._balancer_state = "degraded"
+                self._set_balancer_action(f"#{search['id']} · Ошибка: {last_error[:240]}", record=True)
+                reason = "Kill Switch не смог защитить TUN." if last_error.startswith("Kill Switch") else "Ошибка запуска ядра."
+                self._report_connect_failure(reason + " Откройте журнал балансера.")
+            return False
+        finally:
+            self._committing = None
+            if self._active_cancel is cancel_ev:
+                self._active_cancel = None
+
     def _run_balance(self, generation: int, force: bool, connect_if_idle: bool) -> None:
         with self.lock:
             auto = self.store.get_settings().get("auto_switch") or {}
@@ -270,17 +389,43 @@ class Balancer:
                 self._set_balancer_action("Нет доступных серверов для проверки", record=True)
                 self._emit_status()
                 return
-            if self._scan:
+            fast_candidates = (
+                self._fast_connect_candidates(
+                    scan, auto, settings_now.get("routing_profile") or "ru_direct", relay_id_now,
+                )
+                if not nid and connect_if_idle else []
+            )
+            fast_search = self._scan if fast_candidates else None
+            fast_source = (
+                fast_search["source"]
+                if fast_search and fast_search["source"] in ("ui.group", "startup", "recovery")
+                else "balancer." + mode
+            )
+            if fast_candidates and not fast_search:
+                self._begin_search(mode, "ui.connect" if force else "watchdog", group, True)
+                fast_search = self._scan
+            if not fast_candidates and self._scan:
                 self._scan.update(stage="search", total=len(scan))
-            self._balancer_state = "checking"
+            self._balancer_state = "switching" if fast_candidates else "checking"
             previous_compare = self._last_compare_ts
             compare = self._comparison_due(auto)
             deep = self._deep_check_due or self._consecutive_fails > 0 or (
                 mode != "fastest" and time.monotonic() - self._last_deep_ts >= 300)
-            if compare:
+            if compare and not fast_candidates:
                 self._last_compare_ts = time.monotonic()
-            self._deep_check_due = False
+            if not fast_candidates:
+                self._deep_check_due = False
             self._emit_status()
+
+        if fast_candidates and fast_search is not None:
+            decision = f"{mode} · быстрый старт · кандидатов {len(fast_candidates)}"
+            self._commit_candidates(
+                fast_search, fast_candidates, scan, generation, group, fast_source,
+                decision, auto, self.last_probe_map, fast_connect=True,
+            )
+            with self.lock:
+                self._emit_status()
+            return
 
         # Never hold the supervisor lock during network I/O.
         current = None
@@ -471,37 +616,29 @@ class Balancer:
                 self._balancer_state = "ok"
                 self._set_balancer_action(decision + " · остаёмся", record=True)
             elif self.is_running() or connect_if_idle:
-                self._balancer_state = "switching"
-                metric = self._metric(results[best["id"]])
-                best_label = self._node_label(best, scan)
-                self._set_balancer_action(decision, record=True)
                 search = self._scan
-                search.update(stage="connecting", count=1)
-                self._emit_status()
                 source = search["source"] if search["source"] in ("ui.group", "startup", "recovery") else "balancer." + mode
-                snapshot = self.get_status()
-                snapshot["balancer"]["search"]["target"] = best_label
-                self._committing = (group, snapshot)
-                self._scan = None  # The committed start resets probes, not a user cancellation.
-                try:
-                    res = self.start(best["id"], source=source)
-                finally:
-                    self._committing = None
-                self._balancer_state = "ok" if res.get("ok") else "degraded"
-                action = "Горячее переключение" if res.get("hot") else "Подключение"
-                self._set_balancer_action(
-                    f"#{search['id']} · {action} → {best_label} ({metric}) · source={source}"
-                    if res.get("ok") else f"#{search['id']} · Ошибка: {res.get('error', '')[:240]}",
-                    record=True,
-                )
-                if not res.get("ok"):
-                    error = str(res.get("error", ""))
-                    # Windows notifications can appear on the lock screen. Keep server details local.
-                    reason = "Kill Switch не смог защитить TUN." if error.startswith("Kill Switch") else "Ошибка запуска ядра."
-                    self._report_connect_failure(reason + " Откройте журнал балансера.")
+                candidates = [best]
+                ranked_rest = [
+                    n for n in scan
+                    if n["id"] not in (best["id"], nid)
+                    and n["id"] in results
+                    and not self._is_degraded(results[n["id"]], pick_auto)[0]
+                ]
+                if mode in ("services", "rotate"):
+                    ranked_rest.sort(key=lambda n: (-(results[n["id"]].get("perf_score") or 0), results[n["id"]]["http204_ms"]))
+                else:
+                    ranked_rest.sort(key=lambda n: self._latency_key(results[n["id"]], n["id"]))
+                candidates.extend(ranked_rest[:2])
+                commit_args = (search, candidates, scan, generation, group, source, decision, auto, results)
             else:
+                commit_args = None
                 self._balancer_state = "idle"
             self._emit_status()
+        if commit_args:
+            self._commit_candidates(*commit_args)
+            with self.lock:
+                self._emit_status()
 
     def _can_pin_offline(self, node: dict[str, Any]) -> bool:
         ob = node.get("outbound_sb") if (node.get("engine") or "sing-box") == "sing-box" and node.get("outbound_sb") else node.get("outbound_xr")

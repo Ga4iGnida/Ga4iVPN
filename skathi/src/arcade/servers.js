@@ -26,8 +26,28 @@ import {
 import { _probeTimer, hideProbeBar, renderHero, showProbeBar } from "./status.js";
 import { refreshSubscriptions } from "./subscriptions.js";
 
+async function cancelConnecting(searchId = null) {
+  if (pending === "Отмена…" || pending === "Отмена поиска…") return;
+  const wasPending = pending;
+  setPending("Отмена…");
+  if ($("hero")) renderHero();
+  let keepCancelling = false;
+  try {
+    const res = await host.cancel_search(searchId);
+    if (res?.status) STATE.status = res.status;
+    if (res?.ok && wasPending === "Подключение…") keepCancelling = true;
+    else if (!res?.ok) toast(res?.error || "Подключение уже завершено", true);
+  } catch {
+    toast("Не удалось подтвердить отмену", true);
+  } finally {
+    if (!keepCancelling && pending === "Отмена…") setPending(wasPending);
+    if ($("hero")) renderHero();
+  }
+}
+
 async function cancelSearch(search) {
-  if (search.stage === "connecting" || pending) return;
+  if (search.stage === "connecting") return cancelConnecting(search.id);
+  if (pending) return;
   if (!await confirmAction("Остановить текущий поиск серверов?", "Отменить поиск")) return;
   if (pending || STATE.status?.balancer?.search?.id !== search.id) return;
   setPending("Отмена поиска…");
@@ -45,8 +65,9 @@ async function cancelSearch(search) {
 }
 
 async function toggleMainConnection() {
+  if (STATE.status?.connecting) return cancelConnecting(null);
   const search = STATE.status?.balancer?.search;
-  if (search && search.source !== "watchdog") return cancelSearch(search);
+  if (search && (search.stage === "connecting" || search.source !== "watchdog")) return cancelSearch(search);
   if (!STATE.nodes.length && !STATE.status?.connected) return switchPanel("import");
   if (modeChange) await modeChange;
   const auto = STATE.status?.balancer || STATE.settings?.auto_switch;
@@ -66,6 +87,7 @@ async function changeConnection(id) {
   try {
     const res = await (id ? host.connect_node(id, expected) : host.toggle_connect(null, expected));
     if (!res.ok) {
+      if (res.cancelled) return toast(res.error || "Подключение отменено");
       sharedCue("Hey buddy, I think you got the wrong door. The leather club's two blocks down.", "wrong_door");
       return toast(res.error || "Ошибка подключения", true);
     }

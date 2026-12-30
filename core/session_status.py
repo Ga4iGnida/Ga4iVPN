@@ -36,7 +36,10 @@ class SessionStatus:
         # A cold start holds self.lock while waiting for the core. UI polls can
         # still show the chosen node until the start succeeds or fails.
         commit = self._committing
-        return commit[1] if commit else self.get_status()
+        if commit:
+            return commit[1]
+        manual = self._manual_connecting
+        return manual if manual else self.get_status()
 
     def get_status(self) -> dict[str, Any]:
         with self.lock:
