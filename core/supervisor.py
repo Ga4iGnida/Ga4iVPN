@@ -229,6 +229,7 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
         self._last_switch_ts = self._last_deep_ts = self._last_compare_ts = self._connected_since_mono
 
     def validate_config(self, engine: str, cfg_path: Path) -> tuple[bool, str]:
+        import tempfile
         settings = self.store.get_settings()
         env = os.environ.copy()
         if engine == "xray":
@@ -237,10 +238,24 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
         else:
             cmd = [settings["sing_box_path"], "check", "-c", str(cfg_path)]
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env, creationflags=CREATION_NO_WINDOW)
-            if p.returncode == 0:
+            with tempfile.TemporaryFile() as out:
+                proc = subprocess.Popen(
+                    cmd, stdout=out, stderr=subprocess.STDOUT, env=env, creationflags=CREATION_NO_WINDOW,
+                )
+                deadline = time.monotonic() + 15.0
+                while proc.poll() is None:
+                    if self._connect_cancelled():
+                        stop_process_cleanly(proc, timeout=1.5)
+                        return False, "Подключение отменено"
+                    if time.monotonic() >= deadline:
+                        stop_process_cleanly(proc, timeout=1.5)
+                        return False, "Проверка конфига превысила 15 с"
+                    self._sleep_or_cancel(0.05)
+                out.seek(0)
+                text = out.read().decode("utf-8", errors="ignore").strip()
+            if proc.returncode == 0:
                 return True, "OK"
-            return False, (p.stderr or p.stdout).strip()[-600:]
+            return False, text[-600:]
         except Exception as exc:
             return False, str(exc)
 
@@ -393,6 +408,30 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
 
     def _cold_start(self, node, nodes, engine, settings, tun_mode, protected, routing_profile,
                     split_mode, relay_id, relay_node, selector_tag, source):
+        owns_cancel = self._committing is None
+        cancel_ev = self._new_cancel_token() if owns_cancel else self._active_cancel
+        if owns_cancel:
+            snap = self.get_status()
+            snap["connecting"] = {
+                "target": self._node_label(node, nodes),
+                "attempt": 1,
+                "attempts": 1,
+                "source": source,
+            }
+            self._manual_connecting = snap
+        try:
+            return self._cold_start_inner(
+                node, nodes, engine, settings, tun_mode, protected, routing_profile,
+                split_mode, relay_id, relay_node, selector_tag, source,
+            )
+        finally:
+            if owns_cancel:
+                self._manual_connecting = None
+                if self._active_cancel is cancel_ev:
+                    self._active_cancel = None
+
+    def _cold_start_inner(self, node, nodes, engine, settings, tun_mode, protected, routing_profile,
+                          split_mode, relay_id, relay_node, selector_tag, source):
         split = {"enabled": False} if protected else self.store.get_split_tun()
         phys = self._physical_interface()
         if DEV_MODE:
@@ -451,6 +490,8 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
             cfg_path = write_runtime_json("active_singbox.json", cfg)
             ok, err = self.validate_config("sing-box", cfg_path)
             if not ok:
+                if self._connect_cancelled():
+                    return {**previous.abort("Подключение отменено"), "cancelled": True}
                 self._log(f"sing-box config check failed: {err}")
                 return previous.abort(f"Ошибка конфига sing-box: {err}")
             cmd = [settings["sing_box_path"], "run", "-c", str(cfg_path)]
@@ -479,11 +520,16 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
             cfg_path = write_runtime_json("active_xray.json", cfg)
             ok, err = self.validate_config("xray", cfg_path)
             if not ok:
+                if self._connect_cancelled():
+                    return {**previous.abort("Подключение отменено"), "cancelled": True}
                 self._log(f"xray config check failed: {err}")
                 return previous.abort(f"Ошибка конфига xray: {err}")
             tag_map = {}
             env["XRAY_LOCATION_ASSET"] = str(Path(settings["geoip_dat_path"]).parent)
             cmd = [settings["xray_path"], "run", "-c", str(cfg_path)]
+
+        if self._connect_cancelled():
+            return {**previous.abort("Подключение отменено"), "cancelled": True}
 
         # Need cold start / engine switch — wait for the previous wintun adapter to disappear.
         self.stop(silent=True)
@@ -498,13 +544,10 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
             else:
                 self._wait_tun_released(next_alias)
         elif previous.was_running:
-            time.sleep(0.4)
+            self._sleep_or_cancel(0.4)
         self.sb_tag_map = tag_map
 
-        res = self._cold_start_launch(
-            node, nodes, engine, cmd, env, tun_mode, endpoint, next_alias, previous,
-            routing_profile, relay_id, split_mode, base_tun, phys, source,
-        )
+        res = self._launch(engine, cmd, env, tun_mode, endpoint, next_alias)
         if not res["ok"]:
             if res.get("cancelled"):
                 if previous.was_running:
@@ -686,27 +729,6 @@ class Supervisor(EngineRuntime, SessionStatus, Balancer, Watchdog):
         ev = threading.Event()
         self._active_cancel = ev
         return ev
-
-    def _cold_start_launch(self, node, nodes, engine, cmd, env, tun_mode, endpoint, next_alias,
-                           previous, routing_profile, relay_id, split_mode, base_tun, phys, source):
-        owns_cancel = self._committing is None
-        cancel_ev = self._new_cancel_token() if owns_cancel else self._active_cancel
-        if owns_cancel:
-            snap = self.get_status()
-            snap["connecting"] = {
-                "target": self._node_label(node, nodes),
-                "attempt": 1,
-                "attempts": 1,
-                "source": source,
-            }
-            self._manual_connecting = snap
-        try:
-            return self._launch(engine, cmd, env, tun_mode, endpoint, next_alias)
-        finally:
-            if owns_cancel:
-                self._manual_connecting = None
-                if self._active_cancel is cancel_ev:
-                    self._active_cancel = None
 
     def cancel_search(self, search_id=None):
         commit = self._committing

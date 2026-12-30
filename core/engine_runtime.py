@@ -58,14 +58,16 @@ class EngineRuntime:
             return
         deadline = time.monotonic() + timeout
         while wfp.interface_luid(alias) and time.monotonic() < deadline:
-            time.sleep(0.15)
+            if self._sleep_or_cancel(0.15):
+                return
 
     def _spawn_with_tun_retry(self, engine: str, cmd: list[str], env: dict[str, str], *, tun_mode: bool, alias: str) -> dict[str, Any]:
         res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
-        if not res["ok"] and tun_mode and "already exists" in res.get("raw_err", "").lower():
+        if not res["ok"] and not res.get("cancelled") and tun_mode and "already exists" in res.get("raw_err", "").lower():
             self._log(f"TUN {alias or engine} still releasing; waiting and retrying once.")
             self._wait_tun_released(alias, timeout=5.0)
-            time.sleep(0.5)
+            if self._sleep_or_cancel(0.5):
+                return {"ok": False, "cancelled": True, "error": "Подключение отменено"}
             if self.guard.active and wfp.interface_luid(alias):
                 return {"ok": False, "error": "Имя TUN занято при повторном запуске"}
             res = self._spawn_core(engine, cmd, env, tun_mode=tun_mode)
@@ -74,6 +76,13 @@ class EngineRuntime:
     def _connect_cancelled(self) -> bool:
         ev = getattr(self, "_active_cancel", None)
         return ev is not None and ev.is_set()
+
+    def _sleep_or_cancel(self, seconds: float) -> bool:
+        ev = getattr(self, "_active_cancel", None)
+        if ev is not None:
+            return ev.wait(seconds)
+        time.sleep(seconds)
+        return False
 
     def _launch(self, engine, cmd, env, tun_mode, endpoint, tun_alias=""):
         if self._connect_cancelled():
@@ -99,6 +108,8 @@ class EngineRuntime:
                 raise RuntimeError("имя TUN занято перед запуском")
             res = self._spawn_with_tun_retry(engine, cmd, env, tun_mode=tun_mode, alias=alias)
             if not res["ok"]:
+                if res.get("cancelled"):
+                    cancelled = True
                 raise RuntimeError(res["error"])
             for _ in range(50):
                 if self._connect_cancelled():
@@ -107,7 +118,9 @@ class EngineRuntime:
                 luid = wfp.interface_luid(alias)
                 if luid or not self.is_running():
                     break
-                time.sleep(.1)
+                if self._sleep_or_cancel(0.1):
+                    cancelled = True
+                    raise RuntimeError("Подключение отменено")
             if not luid or not self.is_running():
                 raise RuntimeError("TUN не запустился")
             self.guard.apply(Path(cmd[0]), ip, port, luid)
@@ -136,19 +149,41 @@ class EngineRuntime:
     def _check_protected_link(self):
         from .netprobe import HTTP_204_URLS
         from .rpc import get_session
+        if not HTTP_204_URLS or self._connect_cancelled():
+            return False
         port = self.store.get_settings()["local_mixed_port"]
-        for number, url in enumerate(HTTP_204_URLS, 1):
-            if self._connect_cancelled():
-                return False
+        done = threading.Event()
+        won = [False]
+        pending = [len(HTTP_204_URLS)]
+        state_lock = threading.Lock()
+
+        def probe_one(number: int, url: str) -> None:
             try:
                 with get_session().get(url, proxies={"https": f"http://127.0.0.1:{port}"},
                                        allow_redirects=False, timeout=3) as r:
                     if r.status_code == 204:
-                        return True
-                    self._log(f"Kill Switch · HTTP 204 #{number} · HTTP {r.status_code}")
+                        with state_lock:
+                            won[0] = True
+                        done.set()
+                        return
+                    if not done.is_set() and not self._connect_cancelled():
+                        self._log(f"Kill Switch · HTTP 204 #{number} · HTTP {r.status_code}")
             except Exception as exc:
-                self._log(f"Kill Switch · HTTP 204 #{number} · {type(exc).__name__}")
-        return False
+                if not done.is_set() and not self._connect_cancelled():
+                    self._log(f"Kill Switch · HTTP 204 #{number} · {type(exc).__name__}")
+            finally:
+                with state_lock:
+                    pending[0] -= 1
+                    if pending[0] == 0:
+                        done.set()
+
+        for number, url in enumerate(HTTP_204_URLS, 1):
+            threading.Thread(target=probe_one, args=(number, url), daemon=True).start()
+        while not done.wait(0.05):
+            if self._connect_cancelled():
+                done.set()
+                return False
+        return won[0]
 
     def _release_guard(self):
         self.guard.close()
@@ -260,11 +295,22 @@ class EngineRuntime:
         # Wait long enough to catch early startup failures (e.g., rule-set download timeout).
         deadline = time.monotonic() + (12.0 if engine == "sing-box" and tun_mode else 2.5)
         while time.monotonic() < deadline:
+            if self._connect_cancelled():
+                stop_process_cleanly(self.proc, timeout=2.0)
+                self.proc = None
+                if self._core_log_thread:
+                    self._core_log_thread.join(timeout=0.5)
+                try:
+                    self.pid_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {"ok": False, "cancelled": True, "error": "Подключение отменено"}
             if self.proc.poll() is not None:
                 break
             if engine == "sing-box" and self._clash_ready():
                 return {"ok": True}
-            time.sleep(0.25)
+            if self._sleep_or_cancel(0.25):
+                continue
 
         if self.proc.poll() is None:
             return {"ok": True}
