@@ -22,12 +22,14 @@ GUI = "skathi/dist/release/Ga4iVPN.exe"
 REQUIRED = {CONFIG, GUI, "skathi/dist/release/icu.skpk", "runtime/pythonw.exe",
             "runtime/python.exe", "launcher.py", "daemon.py", "core/updater.py",
             "core/updates.py", "core/store.py", "core/rpc.py", "core/supervisor.py",
-            "core/balancing.py", "core/engine_runtime.py", "core/session_status.py", "core/watchdog.py",
-            "core/catalog_actions.py", "core/profiles.py", "core/probe_history.py",
-            "core/uri_fields.py", "core/uri_vless_vmess.py", "core/uri_trojan_ss.py", "core/uri_quic.py",
-            "core/outbound_import.py", "core/session_switch.py", "core/profile_defaults.py",
-            "core/profile_validation.py", "core/profile_migration.py",
             "probe_service.py", "deps/sing-box.exe", "deps/xray.exe", "start.bat"}
+MODULAR_RUNTIME = {
+    "core/balancing.py", "core/engine_runtime.py", "core/session_status.py", "core/watchdog.py",
+    "core/catalog_actions.py", "core/profiles.py", "core/probe_history.py",
+    "core/uri_fields.py", "core/uri_vless_vmess.py", "core/uri_trojan_ss.py", "core/uri_quic.py",
+    "core/outbound_import.py", "core/session_switch.py", "core/profile_defaults.py",
+    "core/profile_validation.py", "core/profile_migration.py",
+}
 PROFILE_FILES = ("settings.json", "nodes.json", "subscriptions.json", "split-tun.json",
                  "arcade.json", "state.json", ".catalog-rollback.json")
 SOURCE = Path(__file__).resolve().parents[1]
@@ -75,6 +77,9 @@ def verify_release(root):
             raise ValueError(f"Некорректная контрольная сумма: {name}")
         if digest(checked(root, name)) != expected:
             raise ValueError(f"Контрольная сумма не совпала: {name}")
+    # Rollback also verifies pre-split archives against their original layout.
+    if tuple(map(int, version(root).split("."))) >= (2, 14, 1) and not MODULAR_RUNTIME.issubset(files):
+        raise ValueError("Неполный комплект модулей обновления")
     files["manifest.json"] = digest(manifest)
     return files
 
