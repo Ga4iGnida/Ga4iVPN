@@ -16,7 +16,7 @@ export async function playVoice(actor: string, cue: string): Promise<boolean> {
   try { current?.stop(); } catch {}
   current = undefined;
   if (cue === "stop") return true;
-  if (!shared.has(cue) && (!["billy","van","ricardo"].includes(actor) ||
+  if (!shared.has(cue) && (!["billy","van","ricardo","bogdan"].includes(actor) ||
       !["select","connect","disconnect","probe"].includes(cue))) return false;
   const name = shared.has(cue) ? cue : actor + "-" + cue;
   const ctx = audio ??= new AudioContext();

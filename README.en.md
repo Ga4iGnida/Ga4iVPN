@@ -158,7 +158,7 @@ For intervals, thresholds and the game list, click **Сохранить** (save)
 
 Click **ⓘ** next to the fighter switcher and select a card. You can reopen this guide even if you hide it at startup.
 
-<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. With fighter linking on, Mark selects manual mode and the other fighters select automatic modes. Changing fighters alone never connects the VPN.
+<kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. With fighter linking on, Uncle Bogdan selects manual mode and the other fighters select automatic modes. Changing fighters alone never connects the VPN.
 
 With automation enabled, **Автоподбор** starts server selection. **Подключить лучший** limits the search to one group. Selecting an individual server connects to it directly. The default health check interval is 45 seconds. Billy compares eligible nodes every 300 seconds, adjustable from 60 to 3600 seconds. Lightweight HTTP 204 checks shortlist candidates before optional speed tests. Confirmed failures can trigger an earlier scan subject to the switching cooldown.
 
@@ -169,7 +169,7 @@ Settings show recent decisions and separate warm HTTP 204 latency, jitter, speed
 | **Billy** | Самый быстрый · Fastest | Compares HTTP 204 latency. A healthy connection only switches for an improvement of more than 15% and at least 20 ms. |
 | **Van** | По сервисам · Services | Requires every selected service to work, then compares connection quality. An empty selection means all five services. |
 | **Ricardo** | По кругу · Rotate | Cycles through up to three top candidates in list order, respecting the configured cooldown. |
-| **Mark** | Вручную · Manual | Pauses background selection. Pick a server from the list. |
+| **Uncle Bogdan** | Вручную · Manual | Pauses background selection. Pick a server from the list. |
 
 ### How Billy compares servers
 

@@ -95,6 +95,8 @@ class EngineRuntime:
                 raise RuntimeError("TUN не запустился")
             self.guard.apply(Path(cmd[0]), ip, port, luid)
             if first and (not self._check_protected_link() or not self.is_running()):
+                self._log(f"Kill Switch · {engine} · проверка туннеля не пройдена · ядро "
+                          + ("работает" if self.is_running() else "завершилось"))
                 raise RuntimeError("нет ответа через VPN, временная блокировка снята")
             self._guard_endpoint = endpoint
             return res
@@ -110,14 +112,15 @@ class EngineRuntime:
         from .netprobe import HTTP_204_URLS
         from .rpc import get_session
         port = self.store.get_settings()["local_mixed_port"]
-        for url in HTTP_204_URLS:
+        for number, url in enumerate(HTTP_204_URLS, 1):
             try:
                 with get_session().get(url, proxies={"https": f"http://127.0.0.1:{port}"},
                                        allow_redirects=False, timeout=3) as r:
                     if r.status_code == 204:
                         return True
-            except Exception:
-                continue
+                    self._log(f"Kill Switch · HTTP 204 #{number} · HTTP {r.status_code}")
+            except Exception as exc:
+                self._log(f"Kill Switch · HTTP 204 #{number} · {type(exc).__name__}")
         return False
 
     def _release_guard(self):

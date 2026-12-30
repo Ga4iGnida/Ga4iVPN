@@ -45,11 +45,14 @@
     <div class="modal-box intro-box">
       <h3>Бойцы и режимы Ga4iVPN</h3>
       <p id="fighterHint" class="hint"></p>
-      <div id="fighterChoices" class="intro-list"></div>
+      <div id="fighterChoices" role="radiogroup" aria-label="Боец" class="intro-list"></div>
       <p class="hint"><kbd>F3</kbd> — звук, наведение на иконку — громкость. ПКМ по серверу или группе — меню действий. Kill Switch и Split-TUN настраиваются в своих вкладках.</p>
       <div class="row space-between">
         <label class="switch"><input type="checkbox" id="introSkipCheck" /> Не показывать при запуске</label>
-        <button class="btn btn-gold" id="introOkBtn">Понятно</button>
+        <div class="row">
+          <button class="btn" id="introCancelBtn">Отмена</button>
+          <button class="btn btn-gold" id="introOkBtn">Применить</button>
+        </div>
       </div>
     </div>
   </div>

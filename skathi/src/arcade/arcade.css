@@ -31,6 +31,7 @@ nav button[aria-expanded=true],.toolbar .active,.chip.active,button:active:not(:
 #fighter{position:relative;overflow:hidden;background:#13161b;border-right:2px solid #080a0b}
 #portrait{display:block;width:100%;height:100%;background:url(../../web/fighters.png) 0 center/400% 100% no-repeat;image-rendering:pixelated;filter:grayscale(.19)}
 #fighterName{position:absolute;bottom:0;left:0;right:0;font:10px/20px Arcade;background:#101115;color:#ffc15c}
+#fighterName.long-name{font:11px/20px Russo,sans-serif;white-space:nowrap}
 #fighter:hover #fighterName{background:var(--blue);color:#141619}
 .screen{padding:0 2vw;display:flex;flex-direction:column;justify-content:center;min-width:0;gap:clamp(6px,1.3vh,12px)}
 .state{justify-content:space-between;font:13px Russo;color:var(--muted)}
@@ -65,6 +66,13 @@ nav button[aria-expanded=true],.toolbar .active,.chip.active,button:active:not(:
 .connected #connectBtn:hover{background:#ff947a}
 #connectBtn i{border-left:10px solid;border-block:6px solid transparent}
 .connected #connectBtn i{border:0;width:10px;height:10px;background:currentColor}
+#hero #connectBtn.cancel-search{color:#291512;background:#ff8869;box-shadow:inset 1px 1px #ffc19c,inset -1px -3px #ab4333,0 2px #16191c}
+#hero #connectBtn.cancel-search:hover{background:#ffab89}
+#connectBtn.cancel-search i{background:none;width:10px;height:12px;border:0;border-inline:3px solid currentColor}
+#hero #connectBtn.working{opacity:1;cursor:progress;color:#13202c;background:#99c9ed;box-shadow:inset 1px 1px #d4efff,inset -1px -3px #4e779c,0 2px #16191c}
+#connectBtn.working i{width:12px;height:12px;background:none;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:connecting .9s linear infinite}
+@keyframes connecting{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){#connectBtn.working i{animation:none}}
 .keys .vents{margin:0 5px}
 kbd{font:11px Consolas;background:#292c31;color:#f4cd87;padding:1px 4px}
 #panel{min-height:0;flex:1;display:flex;flex-direction:column;overflow:hidden}
@@ -184,10 +192,10 @@ footer{height:40px;flex:none;font-size:12px;color:#d3d5d9;gap:12px}
 .keys #fighterHelp{padding:0;width:33px;flex:none}
 .intro-card{text-align:left;width:100%;display:flex;align-items:center;gap:10px;background:#23262b;border:1px solid #454950;border-radius:3px;padding:6px 8px}
 .intro-card:hover{background:#383d45;border-color:#848991}
-.intro-card[aria-pressed=true]{border-color:var(--blue);background:#372f23}
+.intro-card[aria-checked=true]{border-color:var(--blue);background:#372f23}
 .intro-card:focus-visible,#fighterHelp:focus-visible{outline:2px solid #fff;outline-offset:2px}
 .intro-check{visibility:hidden;margin-left:auto;color:var(--blue);font:bold 16px "Segoe UI Symbol"}
-.intro-card[aria-pressed=true] .intro-check{visibility:visible}
+.intro-card[aria-checked=true] .intro-check{visibility:visible}
 .intro-pic{width:40px;height:40px;flex:none;border-radius:2px;background:url(../../web/fighters.png) 0 center/400% 100% no-repeat;image-rendering:pixelated}
 .intro-list b{display:block;font:13px Russo;color:var(--blue)}
 .intro-list small{color:#c4c6ca;font-size:12px}

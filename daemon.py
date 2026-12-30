@@ -851,6 +851,18 @@ def _install_shutdown_handlers(server: ExclusiveThreadingHTTPServer) -> Any:
     return None
 
 
+def _startup_message() -> str:
+    import platform
+    system = platform.system()
+    if sys.platform == "win32":
+        win = sys.getwindowsversion()
+        release = "11" if win.product_type == 1 and win.build >= 22000 else platform.release()
+        system = f"Windows {release} (build {win.build})"
+    channel = "DEV" if DEV_MODE else "Release"
+    return (f"Startup · Ga4iVPN {get_current_version()} · {channel} · {system} "
+            f"{platform.machine()} · Python {platform.python_version()}")
+
+
 def main() -> None:
     from core.store import verify_binaries
     verify_binaries()
@@ -860,6 +872,7 @@ def main() -> None:
     # A second launch must fail at bind before it can touch the first launch's
     # core.pid, probe service, tunnel, or scheduled tasks.
     with ExclusiveThreadingHTTPServer((DAEMON_HOST, DAEMON_PORT), DaemonHandler) as server:
+        SUP._log(_startup_message())
         STORE.initialize_profile()
         st = STORE.get_settings()
         SUP._cleanup_orphan_core()

@@ -84,12 +84,14 @@ function renderHero() {
   $("hero").classList.toggle("busy", !!pending || !!search);
   const btn = $("connectBtn");
   btn.disabled = !STATE.daemonUp || !!pending || committing;
+  btn.classList.toggle("cancel-search", !!cancellable && !btn.disabled);
+  btn.classList.toggle("working", STATE.daemonUp && (!!pending || committing));
   const automatic = st.balancer?.enabled && activeMode() !== "manual";
   const action = committing ? "Подключение…" : cancellable ? "Отменить поиск" : online ? "Отключить" : empty ? "Добавить сервер" : automatic ? "Автоподбор" : "Подключить";
   $("statusLabel").textContent = pending || progress || (!STATE.daemonUp ? "Нет связи с ядром" : dev ? (online ? "Прокси включён" : "Прокси выключен") : online ? "VPN подключён" : "VPN отключён");
   if (source && !pending && !progress) $("statusLabel").textContent += " · " + source;
-  $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending ? "Пожалуйста, подождите" : action;
-  btn.title = action === "Автоподбор" ? "Найти сервер и подключиться · " + fighters[modeIndex(activeMode())].label : action;
+  $("actionText").textContent = !STATE.daemonUp ? "Перезапустите start.bat" : pending || action;
+  btn.title = btn.disabled ? $("actionText").textContent : action === "Автоподбор" ? "Найти сервер и подключиться · " + fighters[modeIndex(activeMode())].label : action;
   if ($("quick")) $("quick").disabled = !!pending || !!search || !STATE.daemonUp || empty || !!_probeTimer;
   const tunReady = !!(st.is_admin ?? STATE.is_admin);
   const blocked = STATE.daemonUp && !online && st.kill_switch_active;

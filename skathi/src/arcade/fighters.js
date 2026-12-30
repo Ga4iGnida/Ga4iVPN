@@ -4,7 +4,8 @@ import { STATE, compactMode, host, setCompact } from "./state.js";
 const voiceTimes = {
   billy: {select: 1040, connect: 1098, disconnect: 1650, probe: 1103},
   van: {select: 1740, connect: 3380, disconnect: 3240, probe: 534},
-  ricardo: {select: 1091, connect: 1190, disconnect: 731, probe: 1486}
+  ricardo: {select: 1091, connect: 1190, disconnect: 731, probe: 1486},
+  bogdan: {select: 1260, connect: 1410, disconnect: 355, probe: 800}
 };
 const sharedVoiceTimes = {wrong_door: 4122, five: 1036, import: 1685, shift: 1043, sorry: 1331};
 /** @type {import("./controller").BalanceMode[]} */
@@ -20,8 +21,8 @@ const fighters = [
   {name:"RICARDO", select:"Aye papi!", connect:"Ass we can!",
    disconnect:"Take it, boy!", probe:"Mmm!",
    label:"По кругу", hint:"Ротация топ-3 здоровых серверов в порядке списка"},
-  {name:"MARK", select:"I'll show you who's boss of this gym.", connect:"Manual control.",
-   disconnect:"Resting.", probe:"Check.",
+  {name:"ДЯДЯ БОГДАН", voice:"bogdan", select:"Attention!", connect:"Yeah, that fits.",
+   disconnect:"Okay.", probe:"Hmm?",
    label:"Вручную", hint:"Без балансера и автопереключения — выбираешь сервер сам"}
 ];
 
@@ -209,7 +210,7 @@ function line(text, cue = "") {
   voiceCue = cue;
   box.setAttribute("aria-label", text);
   box.title = text + (cue ? " · Повторить" : "");
-  const actor = fighters[fighter].name.toLowerCase();
+  const actor = fighters[fighter].voice || fighters[fighter].name.toLowerCase();
   const dur = cue ? (sharedVoiceTimes[cue] || voiceTimes[actor]?.[cue] || 0) : 0;
   if (cue && soundOn && !compactMode && dur) {
     void playCue(actor, cue);
@@ -257,6 +258,7 @@ function chooseFighter(next, announce = true) {
   const actor = fighters[fighter];
   const pct = fighters.length > 1 ? (fighter * 100) / (fighters.length - 1) : 0;
   $("portrait").style.backgroundPosition = pct + "% center";
+  $("fighterName").classList.toggle("long-name", actor.name.length > 8);
   $("fighterName").textContent = "◀ " + actor.name + " ▶";
   const tip = `${actor.name} · ${actor.label}: ${actor.hint} · F2`;
   if ($("fighter")) $("fighter").title = tip;
@@ -333,20 +335,29 @@ function bindFighterGuide() {
   const dialog = $("introModal");
   const opener = $("fighterHelp");
   const skip = $("introSkipCheck");
-  let previousFocus;
+  let previousFocus, draft;
   const cards = fighters.map((actor, index) => {
     const portrait = element("span", "intro-pic", null, {"aria-hidden":"true"});
     portrait.style.backgroundPosition = (index * 100 / (fighters.length - 1)) + "% center";
     const title = element("b", "", actor.name + " · " + actor.label);
     const description = element("small", "", actor.hint);
-    const card = element("button", "intro-card", null, {type:"button"}, [
+    const card = element("button", "intro-card", null, {type:"button", role:"radio"}, [
       portrait, element("span", "intro-text", null, {}, [title, description]),
       element("span", "intro-check", "✓", {"aria-hidden":"true"})
     ]);
-    card.onclick = () => close(index);
+    card.onclick = () => select(index);
     return card;
   });
   $("fighterChoices").replaceChildren(...cards);
+
+  function select(index) {
+    draft = index;
+    cards.forEach((card, i) => {
+      card.setAttribute("aria-checked", String(i === draft));
+      card.tabIndex = i === draft ? 0 : -1;
+    });
+    cards[draft].focus();
+  }
 
   function open() {
     previousFocus = document.activeElement;
@@ -354,27 +365,35 @@ function bindFighterGuide() {
     $("fighterHint").textContent = linked
       ? "Выбери бойца и режим балансера. F2 переключает бойцов по очереди."
       : "Привязка отключена в настройках. Сменится только боец, режим останется прежним.";
-    cards.forEach((card, index) => card.setAttribute("aria-pressed", String(index === fighter)));
     dialog.classList.remove("hidden");
-    cards[fighter].focus();
+    select(fighter);
   }
 
-  function close(index) {
+  function close() {
     dialog.classList.add("hidden");
-    const changed = introSeen !== skip.checked;
-    introSeen = skip.checked;
-    if (Number.isInteger(index) && index !== fighter) chooseFighter(index);
-    else if (changed) saveArcade();
     (previousFocus && previousFocus !== document.body ? previousFocus : opener).focus();
   }
 
+  function apply() {
+    const changed = introSeen !== skip.checked;
+    introSeen = skip.checked;
+    if (draft !== fighter) chooseFighter(draft);
+    else if (changed) saveArcade();
+    close();
+  }
+
   dialog.onkeydown = event => {
-    if (event.key === "Escape") {
+    const onCard = cards.includes(document.activeElement);
+    const step = {ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1};
+    if (event.key === "F2" || (onCard && step[event.key])) {
+      event.preventDefault();
+      select((draft + (step[event.key] || 1) + cards.length) % cards.length);
+    } else if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       close();
     } else if (event.key === "Tab") {
-      const first = cards[0], last = $("introOkBtn");
+      const first = cards[draft], last = $("introOkBtn");
       if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
@@ -385,7 +404,8 @@ function bindFighterGuide() {
     }
   };
   opener.onclick = open;
-  $("introOkBtn").onclick = () => close();
+  $("introCancelBtn").onclick = close;
+  $("introOkBtn").onclick = apply;
   dialog.onclick = event => { if (event.target === dialog) close(); };
   if (!introSeen && !compactMode) open();
 }

@@ -223,7 +223,7 @@ test("queued fighter changes restore the last mode without connecting", async ()
 
 test("unlinked fighter does not change automation", () => {
   const {context, calls} = setup(() => ({}));
-  context.document.getElementById = () => ({style:{}});
+  context.document.getElementById = () => ({style:{}, classList:{toggle(){}}});
   vm.runInContext("linked=false; saveArcade=()=>{}; chooseFighter(3)", context);
   assert.deepEqual(calls, []);
 });

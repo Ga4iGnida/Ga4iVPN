@@ -84,7 +84,7 @@ def check_fighter_guide(page, screenshots):
     cards = dialog.locator(".intro-card")
     assert dialog.is_hidden()
     page.click("#fighterHelp")
-    assert cards.count() == 4 and cards.first.get_attribute("aria-pressed") == "true"
+    assert cards.count() == 4 and cards.first.get_attribute("aria-checked") == "true"
     assert page.evaluate("document.activeElement === document.querySelector('.intro-card')")
     if screenshots:
         page.evaluate("finishLine()")
@@ -95,10 +95,16 @@ def check_fighter_guide(page, screenshots):
     assert dialog.is_hidden() and page.evaluate("document.activeElement.id") == "fighterHelp"
     page.click("#fighterHelp")
     cards.first.click()
+    page.keyboard.press("F2")
+    assert cards.nth(1).get_attribute("aria-checked") == "true"
+    page.click("#introCancelBtn")
     assert page.evaluate("qa.modes.length + qa.saves.length") == 0
     page.click("#fighterHelp")
     page.uncheck("#introSkipCheck")
     cards.nth(1).locator("small").click()
+    assert dialog.is_visible() and cards.nth(1).get_attribute("aria-checked") == "true"
+    assert page.evaluate("qa.modes.length + qa.saves.length") == 0
+    page.click("#introOkBtn")
     assert dialog.is_hidden() and "VAN" in page.inner_text("#fighterName")
     assert page.evaluate("qa.modes") == [["services", None, False]]
     assert page.evaluate("qa.saves.map(s => [s[0], s[5]])") == [[1, False]]
@@ -107,10 +113,10 @@ def check_fighter_guide(page, screenshots):
     page.evaluate("document.getElementById('linkProfile').click()")
     page.click("#fighterHelp")
     assert "отключена" in page.inner_text("#fighterHint")
-    assert cards.nth(2).get_attribute("aria-pressed") == "true"
-    page.keyboard.press("Tab")
-    page.keyboard.press("Enter")
-    assert "MARK" in page.inner_text("#fighterName")
+    assert cards.nth(2).get_attribute("aria-checked") == "true"
+    page.keyboard.press("ArrowDown")
+    page.click("#introOkBtn")
+    assert "ДЯДЯ БОГДАН" in page.inner_text("#fighterName")
     assert page.evaluate("qa.modes.map(m => m[0])") == ["services", "rotate"]
     assert page.evaluate("qa.saves.at(-1)[0]") == 3
     page.evaluate("sessionStorage.showIntro = 'yes'")
@@ -118,7 +124,7 @@ def check_fighter_guide(page, screenshots):
     page.reload()
     assert page.evaluate("window.ready")
     # The linked mode from bootstrap takes precedence over the saved portrait.
-    assert dialog.is_visible() and cards.first.get_attribute("aria-pressed") == "true"
+    assert dialog.is_visible() and cards.first.get_attribute("aria-checked") == "true"
     assert not page.is_checked("#introSkipCheck")
     assert page.evaluate("document.getElementById('introOkBtn').getBoundingClientRect().bottom <= innerHeight")
     page.click("#introOkBtn")

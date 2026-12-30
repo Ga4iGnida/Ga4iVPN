@@ -15,5 +15,9 @@
   "five.wav": "https://www.myinstants.com/media/sounds/dungeon-master.mp3",
   "import.wav": "https://www.myinstants.com/media/sounds/welcome-to-the-club-buddy.mp3",
   "shift.wav": "https://www.myinstants.com/media/sounds/gachi-thank-you-sir.mp3",
-  "sorry.wav": "https://www.myinstants.com/media/sounds/oh-shit-iam-sorry.mp3"
+  "sorry.wav": "https://www.myinstants.com/media/sounds/oh-shit-iam-sorry.mp3",
+  "bogdan-select.wav": "https://www.myinstants.com/media/sounds/attention-gachi.mp3",
+  "bogdan-connect.wav": "https://www.myinstants.com/media/sounds/give-me-password-gachi_qOBSOYs.mp3",
+  "bogdan-disconnect.wav": "https://www.myinstants.com/media/sounds/give-me-password-gachi_qOBSOYs.mp3",
+  "bogdan-probe.wav": "https://www.myinstants.com/media/sounds/mmm-gachi.mp3"
 }
