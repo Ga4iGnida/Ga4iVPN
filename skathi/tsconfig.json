@@ -1,6 +1,8 @@
 {
   "extends": "@skathi-native/runtime/tsconfig.app.json",
+  "compilerOptions": { "allowJs": true },
   "include": [
+    "src/arcade/state.js",
     "src/**/*.ts",
     "src/**/*.vue"
   ]

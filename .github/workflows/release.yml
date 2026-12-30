@@ -233,4 +233,4 @@ jobs:
 
           **2.9.3 → $VERSION** · В настройках нажмите «Проверить обновления» и «Обновить и перезапустить». / Use the in-app updater in Settings.
 
-          **2.9.2 → $VERSION** · Закройте старый клиент через трей. Распакуйте новый ZIP в отдельную папку, запустите upgrade-2.9.2.bat и укажите папку старого клиента. / Exit from the tray, extract the new ZIP separately, run upgrade-2.9.2.bat and enter the old installation directory."
+          **2.9.2 → $VERSION** · Закройте старый клиент через трей. Распакуйте новый ZIP в отдельную папку, запустите packaging/upgrade-legacy.bat и укажите папку старого клиента. / Exit from the tray, extract the new ZIP separately, run packaging/upgrade-legacy.bat and enter the old installation directory."

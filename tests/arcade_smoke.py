@@ -1,6 +1,7 @@
 """Optional offline UI check. Uses the real Arcade template, CSS and controller with an in-page host."""
 
 import argparse
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,15 +12,33 @@ ARCADE = ROOT / "skathi" / "src" / "arcade"
 def build_page() -> str:
     vue = (ARCADE / "Arcade.vue").read_text(encoding="utf-8")
     markup = vue.split("<template>", 1)[1].split("</template>", 1)[0]
-    css = vue.split("<style>", 1)[1].split("</style>", 1)[0]
-    css = css.replace("../../web/", (ROOT / "web").as_uri() + "/")
+    def component(match):
+        source = (ARCADE / (match[1] + ".vue")).read_text(encoding="utf-8")
+        return source.split("<template>", 1)[1].split("</template>", 1)[0]
+
+    markup = re.sub(r"<([A-Z]\w+)\s*/>", component, markup)
+    css = (ARCADE / "arcade.css").read_text(encoding="utf-8")
+    css = css.replace("../../web/", "/web/")
     host_css = (ARCADE.parent / "App.vue").read_text(encoding="utf-8").split("<style>")[1].split("</style>")[0]
-    code = (ARCADE / "controller.js").read_text(encoding="utf-8").replace("export ", "")
+    code = """
+    import { mount, pollStatus } from "./controller.js";
+    import { STATE, setCompact } from "./state.js";
+    import { $ } from "./controls.js";
+    import { finishLine, applyCompact } from "./fighters.js";
+    import { switchPanel } from "./navigation.js";
+    import { renderNodes } from "./catalog.js";
+    import { renderHero } from "./status.js";
+    import { renderRoutingMode, mergeImportedRules } from "./routing.js";
+    import { setLogsView, refreshLogs, applyConnRule } from "./journal.js";
+    Object.assign(window, {pollStatus, setCompact, $, finishLine, applyCompact, switchPanel,
+       renderNodes, renderHero, renderRoutingMode, mergeImportedRules, setLogsView, refreshLogs, applyConnRule});
+    Object.defineProperty(window, "STATE", {get: () => STATE});
+    """
     fixture = Path(__file__).with_name("arcade_fixture.js").read_text(encoding="utf-8")
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline';
-      style-src 'unsafe-inline'; font-src file:; img-src file:; connect-src 'none'">
-      <style>{host_css}{css}</style><body>{markup}<script>{code}\n{fixture}</script></body></html>"""
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'self';
+      style-src 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'none'">
+      <style>{host_css}{css}</style><body>{markup}<script type="module">{code}\n{fixture}</script></body></html>"""
 
 
 def capture_guide(page, folder):
@@ -43,9 +62,68 @@ def capture_guide(page, folder):
     page.evaluate("switchPanel('split')")
     assert page.input_value("#relayNodeSelect") == "node3"
     page.screenshot(path=folder / "relay.png")
-    page.evaluate("switchPanel('nodes'); compactMode=true; applyCompact(); renderHero()")
+    page.evaluate("switchPanel('nodes'); setCompact(true); applyCompact(); renderHero()")
     assert page.locator("#toast").is_hidden()
     page.screenshot(path=folder / "compact.png")
+    page.reload()
+    assert page.evaluate("window.ready")
+
+
+def check_fighter_guide(page, screenshots):
+    page.set_viewport_size(dict(width=980, height=720))
+    page.evaluate("""() => {
+        qa.modes = [];
+        qa.saves = [];
+        qa.mockHost.arcade_save = async (...prefs) => qa.saves.push(prefs);
+        qa.mockHost.set_balancer_mode = async (...args) => {
+            qa.modes.push(args);
+            return {ok:true, settings:{mode:args[0]}};
+        };
+    }""")
+    dialog = page.locator("#introModal")
+    cards = dialog.locator(".intro-card")
+    assert dialog.is_hidden()
+    page.click("#fighterHelp")
+    assert cards.count() == 4 and cards.first.get_attribute("aria-pressed") == "true"
+    assert page.evaluate("document.activeElement === document.querySelector('.intro-card')")
+    if screenshots:
+        page.evaluate("finishLine()")
+        page.screenshot(path=screenshots / "fighters.png")
+    page.keyboard.press("Shift+Tab")
+    assert page.evaluate("document.activeElement.id") == "introOkBtn"
+    page.keyboard.press("Escape")
+    assert dialog.is_hidden() and page.evaluate("document.activeElement.id") == "fighterHelp"
+    page.click("#fighterHelp")
+    cards.first.click()
+    assert page.evaluate("qa.modes.length + qa.saves.length") == 0
+    page.click("#fighterHelp")
+    page.uncheck("#introSkipCheck")
+    cards.nth(1).locator("small").click()
+    assert dialog.is_hidden() and "VAN" in page.inner_text("#fighterName")
+    assert page.evaluate("qa.modes") == [["services", None, False]]
+    assert page.evaluate("qa.saves.map(s => [s[0], s[5]])") == [[1, False]]
+    page.keyboard.press("F2")
+    assert "RICARDO" in page.inner_text("#fighterName")
+    page.evaluate("document.getElementById('linkProfile').click()")
+    page.click("#fighterHelp")
+    assert "отключена" in page.inner_text("#fighterHint")
+    assert cards.nth(2).get_attribute("aria-pressed") == "true"
+    page.keyboard.press("Tab")
+    page.keyboard.press("Enter")
+    assert "MARK" in page.inner_text("#fighterName")
+    assert page.evaluate("qa.modes.map(m => m[0])") == ["services", "rotate"]
+    assert page.evaluate("qa.saves.at(-1)[0]") == 3
+    page.evaluate("sessionStorage.showIntro = 'yes'")
+    page.set_viewport_size(dict(width=760, height=560))
+    page.reload()
+    assert page.evaluate("window.ready")
+    # The linked mode from bootstrap takes precedence over the saved portrait.
+    assert dialog.is_visible() and cards.first.get_attribute("aria-pressed") == "true"
+    assert not page.is_checked("#introSkipCheck")
+    assert page.evaluate("document.getElementById('introOkBtn').getBoundingClientRect().bottom <= innerHeight")
+    page.click("#introOkBtn")
+    assert dialog.is_hidden()
+    page.evaluate("sessionStorage.removeItem('showIntro')")
     page.reload()
     assert page.evaluate("window.ready")
 
@@ -276,7 +354,7 @@ def check_update_flow(page, screenshots):
     page.click("#checkUpdateBtn")
     assert page.locator("#downloadUpdateBtn").is_hidden()
     page.click("#downloadOnlyBtn")
-    page.wait_for_function("() => !updating && qa.sample.guardian.ready_version")
+    page.wait_for_function("() => !document.querySelector('#downloadOnlyBtn').disabled && qa.sample.guardian.ready_version")
     assert page.evaluate("qa.calls") == [{"download":"2.14.0"}]
     assert "SHA-256" in page.inner_text("#packageStatus")
     assert page.locator("#downloadUpdateBtn").is_hidden()
@@ -365,12 +443,29 @@ def main():
             errors = []
             page.set_default_timeout(4000)
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("request", lambda r: None if r.url.startswith("file:") else errors.append(r.url))
-            page.goto(html.as_uri())
+            origin = "https://arcade.invalid/"
+            assets = {origin + path.name: path for path in ARCADE.glob("*.js")}
+            assets[origin] = html
+            for path in [ROOT / "web/fighters.png", *(ROOT / "web/fonts").glob("*.ttf")]:
+                assets[origin + path.relative_to(ROOT).as_posix()] = path
+
+            def serve(route):
+                path = assets.get(route.request.url)
+                if path is None:
+                    errors.append(route.request.url)
+                    route.abort()
+                elif path.suffix == ".js":
+                    route.fulfill(path=path, content_type="text/javascript")
+                else:
+                    route.fulfill(path=path)
+
+            page.route("**/*", serve)
+            page.goto(origin)
             assert page.evaluate("window.ready"), errors
             assert page.evaluate("document.fonts.check('16px Russo') && document.fonts.check('10px Arcade')")
             if args.screenshots:
                 capture_guide(page, args.screenshots)
+            check_fighter_guide(page, args.screenshots)
             check_layout(page, args.screenshots)
             check_journal(page, args.screenshots)
             check_settings(page, args.screenshots)

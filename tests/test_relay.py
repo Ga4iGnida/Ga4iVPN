@@ -220,7 +220,7 @@ class RelayTests(unittest.TestCase):
     def test_removed_relay_cancels_pending_recovery(self):
         self.online()
         self.sup.proc = None
-        self.daemon()["_reconcile_after_sub_sync"]([self.e])
+        self.daemon()["CATALOG"].reconcile([self.e])
         self.assertIsNone(self.settings["ru_relay"]["relay_node_id"])
         self.assertFalse(self.sup._should_be_connected)
         self.assertEqual(self.sup._relay_status, "error")

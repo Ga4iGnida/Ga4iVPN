@@ -24,7 +24,8 @@ class DaemonHarness(unittest.TestCase):
         self.enterContext(patch.object(supervisor, "LOGS_DIR", root))
         with patch("core.rpc.get_or_create_token", return_value="test"):
             load = runpy.run_path(str(store.ROOT_DIR / "daemon.py"))
-        self.env = load["_refresh_subscriptions"].__globals__
+        self.env = load["DaemonHandler"].do_POST.__globals__
+        self.catalog = load["CATALOG"]
         self.db = self.env["STORE"]
         self.sup = self.env["SUP"]
         self.sup.stop = Mock()
@@ -38,8 +39,8 @@ class DaemonHarness(unittest.TestCase):
         nodes[0].update(engine="xray", role="exit")
         self.initial = nodes[0]
         self.db.save_catalog(nodes, [self.sub])
-        self.env["fetch_subscription"] = Mock(side_effect=self.fetch)
-        self.env["_guardian_status"] = Mock(return_value={"reason":""})
+        self.catalog.fetch = Mock(side_effect=self.fetch)
+        self.catalog.guardian = Mock(return_value={"reason":""})
 
     def fetch(self, url, group):
         return group, parse_text_or_config(self.key, group)
@@ -57,16 +58,16 @@ class DaemonHarness(unittest.TestCase):
 
 class SubscriptionTests(DaemonHarness):
     def test_catalog_revision_tracks_successful_node_and_group_writes(self):
-        version = self.env["_CATALOG_REVISION"]
+        version = self.catalog.revision
         nid = self.initial["id"]
         for path, body in [("node/role", dict(node_id=nid, role="relay")),
                            ("group/rename", dict(old_name="North", new_name="West")),
                            ("group/delete", dict(name="West", expected_ids=[nid]))]:
             self.assertTrue(self.post(path, **body)["ok"])
             version += 1
-            self.assertEqual(self.env["_CATALOG_REVISION"], version)
+            self.assertEqual(self.catalog.revision, version)
         self.assertFalse(self.post("node/delete", node_id=nid)["ok"])
-        self.assertEqual(self.env["_CATALOG_REVISION"], version)
+        self.assertEqual(self.catalog.revision, version)
 
     def test_deletion_is_bound_to_the_confirmed_session_and_group(self):
         for path, body in [
@@ -105,15 +106,15 @@ class SubscriptionTests(DaemonHarness):
         self.key = self.key.replace("1@", "2@")
         self.assertTrue(self.post("import", text=self.url)["ok"])
         self.key = self.key.replace("2@", "3@")
-        self.assertFalse(self.env["_refresh_subscriptions"](snapshots)["ok"])
+        self.assertFalse(self.catalog.refresh_subscriptions(snapshots)["ok"])
         self.assertTrue(self.db.get_nodes()[0]["outbound_sb"]["uuid"].endswith("2"))
         self.assertTrue(self.post("group/delete", name="North")["ok"])
-        self.assertFalse(self.env["_refresh_subscriptions"](snapshots)["ok"])
+        self.assertFalse(self.catalog.refresh_subscriptions(snapshots)["ok"])
         self.assertEqual(self.db.get_nodes(), [])
 
     def test_failure_retains_servers_and_hides_provider_credentials(self):
         failure = requests.HTTPError("403 Forbidden " + self.url, response=Mock(status_code=403))
-        self.env["fetch_subscription"].side_effect = failure
+        self.catalog.fetch.side_effect = failure
         response = self.post("subs/refresh")
         self.assertFalse(response["ok"])
         self.assertIn("403", response["error"])
@@ -140,14 +141,14 @@ class SubscriptionTests(DaemonHarness):
                    count="2", last_diff={"added":"1", "extra":self.url}, last_error=self.url,
                    history=[None, "bad", {"ts":9, "error":self.url, "added":self.url}, {"ts":self.url}])
         self.db.save_subs([old])
-        public = self.env["_public_subs"]()[0]
+        public = self.catalog.subscriptions()[0]
         self.assertNotIn("secret-path", json.dumps(public))
         self.assertEqual(public["updated_at"], 0)
         self.assertEqual(public["count"], 2)
         self.assertEqual(public["last_diff"], dict(added=1, removed=0, updated=0))
         self.assertEqual(public["history"], [dict(ts=9, added=0, removed=0, updated=0, failed=True)])
         self.db.save_settings({"sub_refresh_hours":1})
-        self.env["_scheduled_sub_refresh"]()
+        self.catalog.scheduled_refresh()
         saved = self.db.get_subs()[0]
         self.assertEqual(saved["refresh_seq"], 8)
         self.assertEqual(saved["last_error"], "")
@@ -177,24 +178,24 @@ class SubscriptionTests(DaemonHarness):
         self.db.save_settings({"sub_refresh_hours":1})
         self.db.save_subs([dict(self.sub, updated_at=1)])
         self.sup.is_running = Mock(return_value=True)
-        check = self.env["_guardian_status"]
+        check = self.catalog.guardian
         check.side_effect = [{"reason":"PoE"}, {"reason":""}, {"reason":"PoE"}]
-        self.env["_scheduled_sub_refresh"]()
-        self.env["fetch_subscription"].assert_not_called()
+        self.catalog.scheduled_refresh()
+        self.catalog.fetch.assert_not_called()
         self.key = self.key.replace("#one", "#two")
-        self.env["_scheduled_sub_refresh"]()
-        self.env["fetch_subscription"].assert_called_once()
+        self.catalog.scheduled_refresh()
+        self.catalog.fetch.assert_called_once()
         self.assertEqual(self.db.get_nodes(), [self.initial])
         self.sup._stop_watchdog.set()
-        self.env["_scheduled_sub_refresh"]()
-        self.env["fetch_subscription"].assert_called_once()
+        self.catalog.scheduled_refresh()
+        self.catalog.fetch.assert_called_once()
 
     def test_slow_refresh_and_both_imports_cannot_delete_a_new_sessions_server_or_relay(self):
         self.sup.is_running = Mock(return_value=True)
         self.sup.trigger_balancer = Mock()
         self.sup._connected_since_wall = 10
         self.key = self.key.replace("example.org", "second.example")
-        self.env["extract_from_text"] = Mock(return_value={
+        self.catalog.extract_text = Mock(return_value={
             "subs":[self.url], "nodes":[], "rules":{"domain_suffix":["new.example"]}})
         old_split = self.db.get_split_tun()
         nid = self.initial["id"]
@@ -203,7 +204,7 @@ class SubscriptionTests(DaemonHarness):
             self.sup._session_id = "new"
             return self.fetch(url, group)
 
-        self.env["fetch_subscription"].side_effect = reconnect
+        self.catalog.fetch.side_effect = reconnect
         for relay in (False, True):
             self.sup.active_node_id = "exit" if relay else nid
             self.sup._active_relay_id = nid if relay else None
@@ -233,9 +234,9 @@ class SubscriptionTests(DaemonHarness):
             self.sup._session_id = "new"
             return self.fetch(url, group)
 
-        self.env["fetch_subscription"].side_effect = reconnect
-        self.env["_scheduled_sub_refresh"]()
-        self.env["fetch_subscription"].assert_called_once()
+        self.catalog.fetch.side_effect = reconnect
+        self.catalog.scheduled_refresh()
+        self.catalog.fetch.assert_called_once()
         self.assertEqual(self.db.get_nodes(), [self.initial])
         self.sup.stop.assert_not_called()
 
@@ -245,16 +246,16 @@ class SubscriptionTests(DaemonHarness):
         self.sup.active_node_id = self.initial["id"]
         expected = dict(connected=True, node_id=self.sup.active_node_id, session_id=self.sup._session_id,
                         connected_since=self.sup._connected_since_wall)
-        self.env["_guardian_status"].return_value = {"reason":"game started", "game":"PoE"}
+        self.catalog.guardian.return_value = {"reason":"game started", "game":"PoE"}
         self.assertTrue(self.post("subs/refresh", expected=expected)["ok"])
         self.key = self.key.replace("example.org", "second.example")
         for info in (expected, dict(expected, game="other")):
             self.assertTrue(self.post("subs/refresh", expected=info)["conflict"])
             self.assertEqual(self.db.get_nodes(), [self.initial])
-        self.env["_guardian_status"].return_value = {"reason":"cannot enumerate processes", "game":""}
+        self.catalog.guardian.return_value = {"reason":"cannot enumerate processes", "game":""}
         self.assertTrue(self.post("subs/refresh", expected=expected)["conflict"])
         self.sup.stop.assert_not_called()
-        self.env["_guardian_status"].return_value = {"reason":"game started", "game":"PoE"}
+        self.catalog.guardian.return_value = {"reason":"game started", "game":"PoE"}
         self.assertTrue(self.post("subs/refresh", expected=dict(expected, game="PoE"))["ok"])
         self.sup.stop.assert_called_once_with(unexpected=True)
 
@@ -291,7 +292,7 @@ class CachedSelectionTests(DaemonHarness):
         self.assertNotIn("services", sample)
         self.assertEqual(sample["stability"]["avg_ms_24h"], 110)
         self.assertEqual(sample["stability"]["samples_24h"], 1)
-        self.assertEqual(self.env["_sanitized_nodes"]()[1]["probe"]["http204_ms"], 110)
+        self.assertEqual(self.catalog.nodes()[1]["probe"]["http204_ms"], 110)
         self.assertEqual(self.post("settings", routing_profile="ru_direct")["nodes"][1]["probe"], {})
 
     def test_idle_probes_and_subscription_writes_preserve_saved_choice_until_removal(self):
@@ -299,17 +300,17 @@ class CachedSelectionTests(DaemonHarness):
         nodes = [dict(self.initial, id="first", source_id="manual"), self.initial]
         self.db.save_nodes(nodes)
         self.db.save_state({"selected_node_id":chosen, "extra":"keep"})
-        sup = self.env["SUP"] = supervisor.Supervisor(self.db)
+        sup = self.catalog.supervisor = self.env["SUP"] = supervisor.Supervisor(self.db)
         with patch.object(self.db, "get_state", side_effect=AssertionError("reloaded history")):
             for _ in range(3):
                 self.assertEqual(sup.get_status()["node_id"], chosen)
         self.env["_merge_probes"]({"first":{"http204_ok":True, "http204_ms":20}})
-        self.env["_reconcile_after_sub_sync"](nodes)
+        self.catalog.reconcile(nodes)
         self.assertEqual(self.db.get_state()["selected_node_id"], chosen)
         self.assertEqual(self.db.get_state()["extra"], "keep")
         self.assertEqual(supervisor.Supervisor(self.db).get_status()["node_id"], chosen)
         self.db.save_nodes(nodes[:1])
-        self.env["_reconcile_after_sub_sync"](nodes[:1])
+        self.catalog.reconcile(nodes[:1])
         self.assertIsNone(self.db.get_state()["selected_node_id"])
         self.assertEqual(sup.get_status()["node_id"], "first")
 
@@ -322,7 +323,7 @@ class CachedSelectionTests(DaemonHarness):
             "probe_stats": {nid:[None, {"h":hour+1, "ok":5}, {"h":hour, "fail":"broken"},
                                 {"h":hour, "ok":1, "ms_sum":20}]},
         })
-        sup = self.env["SUP"] = supervisor.Supervisor(self.db)
+        sup = self.catalog.supervisor = self.env["SUP"] = supervisor.Supervisor(self.db)
         self.assertEqual(sup.get_status()["active_probe"], {"http204_ms":22})
         merged = self.env["_merge_probes"]({nid:{"http204_ok":True, "http204_ms":30}})
         stability = merged[nid]["stability"]
@@ -473,7 +474,7 @@ class SessionTests(DaemonHarness):
     def test_imported_rules_are_deferred_until_an_explicit_apply(self):
         self.sup.is_running = Mock(return_value=True)
         self.sup.reload_active = Mock(return_value={"ok":True})
-        self.env["extract_from_text"] = Mock(return_value={
+        self.catalog.extract_text = Mock(return_value={
             "subs":[], "nodes":[], "rules":{"domain_suffix":["new.example"]}})
         result = self.post("import/client", text="fixture")
         self.assertTrue(result["ok"])
@@ -485,7 +486,7 @@ class SessionTests(DaemonHarness):
         self.sup.reload_active.assert_called_once()
 
     def test_client_import_rejects_bad_rules_before_saving_nodes(self):
-        self.env["extract_from_text"] = Mock(return_value={
+        self.catalog.extract_text = Mock(return_value={
             "subs":[], "nodes":[{"id":"new"}], "rules":{"ip_cidr":["invalid"]}})
         self.assertFalse(self.post("import/client", text="fixture")["ok"])
         self.assertEqual(self.db.get_nodes(), [self.initial])

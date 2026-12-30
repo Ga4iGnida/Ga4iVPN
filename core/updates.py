@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -11,6 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from urllib.parse import urljoin, urlsplit
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
@@ -19,7 +19,7 @@ import requests
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SK_CONFIG = ROOT_DIR / "skathi" / "sk.config.json"
-FALLBACK_VERSION = "2.14.0"
+FALLBACK_VERSION = "2.14.1"
 MAX_RELEASE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 
@@ -87,6 +87,27 @@ def parse_version(tag: str) -> tuple[int, ...]:
     return tuple(int(n) for n in nums) if nums else (0,)
 
 
+_RELEASE_HOSTS = frozenset({"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"})
+
+
+def _github_get(session, url, **kwargs):
+    allowed = {"api.github.com"} if url == RELEASE_API_URL else _RELEASE_HOSTS
+    for _ in range(5):
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.hostname not in allowed or parsed.port not in (None, 443)
+                or parsed.username is not None or parsed.password is not None or "\\" in url):
+            raise ValueError("Недопустимый адрес перенаправления GitHub")
+        response = session.get(url, allow_redirects=False, **kwargs)
+        if response.status_code not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("Location")
+        response.close()
+        if not location:
+            raise ValueError("GitHub не указал адрес перенаправления")
+        url = urljoin(url, location)
+    raise ValueError("Слишком много перенаправлений GitHub")
+
+
 def check_for_update(current: str | None = None, timeout: float = 8.0, *, force: bool = False) -> dict[str, Any]:
     global _cache
     cur = (current or get_current_version()).strip()
@@ -99,8 +120,8 @@ def check_for_update(current: str | None = None, timeout: float = 8.0, *, force:
     try:
         with requests.Session() as sess:
             sess.trust_env = False
-            with sess.get(
-                RELEASE_API_URL,
+            with _github_get(
+                sess, RELEASE_API_URL,
                 headers={
                     "Accept": "application/vnd.github+json",
                     "User-Agent": f"Ga4iVPN/{cur}",
@@ -272,7 +293,9 @@ def download_and_verify_update(
     if requested_version and latest != requested_version:
         err = "Версия релиза изменилась. Проверьте обновления ещё раз."
         return fail_download(err)
-    if not asset_name or not asset_url.startswith(DOWNLOAD_PREFIX) or not sha_url.startswith(DOWNLOAD_PREFIX):
+    expected_url = f"{DOWNLOAD_PREFIX}v{latest}/{asset_name}"
+    if (not re.fullmatch(r"\d+\.\d+\.\d+", latest) or asset_name != f"Ga4iVPN-{latest}-win-x64.zip"
+            or asset_url != expected_url or sha_url != expected_url + ".sha256"):
         err = "В релизе отсутствуют проверенные файлы архива или .sha256"
         return fail_download(err)
 
@@ -282,7 +305,7 @@ def download_and_verify_update(
         target_dir.mkdir(parents=True, exist_ok=True)
         with requests.Session() as sess:
             sess.trust_env = False
-            with sess.get(sha_url, timeout=timeout, stream=True) as sr:
+            with _github_get(sess, sha_url, timeout=timeout, stream=True) as sr:
                 sr.raise_for_status()
                 sha_chunks: list[bytes] = []
                 sha_total = 0
@@ -313,7 +336,7 @@ def download_and_verify_update(
                         "verified": True, "reused": True}
             _set_progress(state="downloading", downloaded=0, total=known_size, version=latest, error="")
             last_emit = 0.0
-            with sess.get(asset_url, timeout=timeout, stream=True) as resp:
+            with _github_get(sess, asset_url, timeout=timeout, stream=True) as resp:
                 resp.raise_for_status()
                 hdr_len = resp.headers.get("Content-Length")
                 if hdr_len and hdr_len.isdigit():

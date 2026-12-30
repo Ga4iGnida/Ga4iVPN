@@ -2,7 +2,32 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
-const code = fs.readFileSync(require.resolve("../skathi/src/arcade/controller.js"), "utf8").replace(/^export /gm, "");
+// Legacy units replace individual bindings in a VM. The offline browser suite
+// exercises the actual ES module graph and the native controller entry point.
+const path = require("node:path");
+const arcade = path.dirname(require.resolve("../skathi/src/arcade/controller.js"));
+function loadArcade(entry) {
+  const sources = new Map();
+  function visit(file, stack) {
+    if (sources.has(file)) return;
+    if (stack.includes(file)) throw new Error("Circular Arcade import " + [...stack, file].join(" -> "));
+    const source = fs.readFileSync(path.join(arcade, file), "utf8");
+    const body = source.replace(/^(?:import|export) \{[^}]*\}(?: from "\.\/([^"]+)")?;$/gm, (_, dependency) => {
+      if (dependency) visit(dependency, [...stack, file]);
+      return "";
+    });
+    sources.set(file, body);
+  }
+  visit(entry, []);
+  return [...sources.values()].join("\n");
+}
+const code = loadArcade("controller.js");
+
+test("native Arcade modules load without a DOM and retain the desktop API", async () => {
+  const controller = await import("../skathi/src/arcade/controller.js");
+  for (const fn of ["mount", "sessionSnapshot", "confirmAction"]) assert.equal(typeof controller[fn], "function");
+  assert.equal(controller.sessionSnapshot({session_id:"live"}).session_id, "live");
+});
 
 function setup(reply) {
   const calls = [], errors = [];
@@ -82,11 +107,8 @@ test("saving RU Relay refreshes the header and keeps both hop metrics", async ()
   context.document.getElementById = id => fields[id] ??= {classList:{toggle(){}}};
   for (const [id, value] of Object.entries({routingProfile:"ru_relay", relayNodeSelect:"r",
     relayChainMtu:"1400", relaySplitMode:"full_tunnel"})) fields[id] = {value};
-  const start = code.indexOf('if ($("saveRoutingBtn"))');
-  const end = code.indexOf('if ($("saveDpiBtn"))', start);
-  assert.ok(start > 0 && end > start);
-  vm.runInContext("renderRoutingMode = renderServicesStrip = () => {}; withBusy = (_, fn) => fn();" +
-    code.slice(start, end), context);
+  vm.runInContext("renderRoutingMode = renderServicesStrip = () => {}; withBusy = (_, fn) => fn();", context);
+  context.bindPreferences();
   await fields.saveRoutingBtn.onclick({});
   assert.equal(calls[0][1].ru_relay.relay_node_id, "r");
   assert.match(fields.currentPing.title, /Relay: 12.*Exit: 70.*jitter 3/);
@@ -97,9 +119,7 @@ test("Kill Switch does not show success when an older service ignores it", async
   const {context, calls, errors} = setup(() => ({ok:true, settings:{}}));
   const input = {checked:true};
   context.document.getElementById = id => id === "killSwitch" ? input : null;
-  const start = code.indexOf('if ($("killSwitch")) $("killSwitch").onchange');
-  const end = code.indexOf('if ($("asRecovery")) $("asRecovery").onchange', start);
-  vm.runInContext(code.slice(start, end), context);
+  context.bindPreferences();
   await input.onchange({target:input});
   assert.equal(calls[0][1].kill_switch, true);
   assert.equal(input.checked, false);
@@ -266,7 +286,7 @@ test("game preferences save names without triggering a network scan", async () =
 function automationUI(reply, enabled = false) {
   const ui = setup(reply);
   const fields = {reqSvcChips:{replaceChildren(){}, querySelectorAll:()=>[]}};
-  const view = fs.readFileSync(require.resolve("../skathi/src/arcade/Arcade.vue"),"utf8");
+  const view = fs.readFileSync(require.resolve("../skathi/src/arcade/SettingsPanel.vue"),"utf8");
   ui.context.document.getElementById = id => {
     if (id === "hero") return null;
     if (!fields[id]) {

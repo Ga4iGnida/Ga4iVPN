@@ -78,7 +78,7 @@ class LifecycleTests(unittest.TestCase):
                                          CORE_PID_FILE=root / "core.pid", is_admin=lambda: True,
                                          detect_physical_interface=lambda **kw: {}, stop_process_cleanly=Mock()))
         self.enterContext(patch.object(builders, "RUNTIME_DIR", root))
-        self.enterContext(patch.object(wfp, "interface_luid", side_effect=[0, 555]))
+        self.enterContext(patch.object(wfp, "interface_luid", side_effect=lambda _: 555 if self.sup.is_running() else 0))
         self.db = Mock()
         self.db.get_state.return_value = {}
         self.settings = store.default_settings()

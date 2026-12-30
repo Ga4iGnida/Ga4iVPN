@@ -42,7 +42,7 @@ const sample = {
 };
 const calls = [];
 const mockHost = {
-  arcade_preferences:async () => ({intro_seen:true,sound:false,linked:true}),
+  arcade_preferences:async () => ({intro_seen:!sessionStorage.showIntro,sound:false,linked:true, fighter:2}),
   arcade_save:async () => true,
   arcade_voice:async (_, cue) => cue === "stop",
   arcade_volume:() => {},

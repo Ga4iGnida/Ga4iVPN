@@ -63,7 +63,7 @@ If installation fails, see `data/logs/update.log`. The installer backs up change
 <details>
 <summary><strong>Upgrading from 2.9.2</strong></summary>
 
-If the old updater closes without installing, exit from the tray and extract the verified new ZIP into a **separate directory**. Run **upgrade-2.9.2.bat** there (as administrator for Program Files), enter the old folder containing **start.bat** and press Enter. Approve the service prompt and wait for your server list. The old folder name may still include the previous version number.
+If the old updater closes without installing, exit from the tray and extract the verified new ZIP into a **separate directory**. Run **packaging/upgrade-legacy.bat** there (as administrator for Program Files), enter the old folder containing **start.bat** and press Enter. Approve the service prompt and wait for your server list. The old folder name may still include the previous version number.
 
 </details>
 
@@ -155,6 +155,8 @@ Open **Настройки → Балансер** (Settings → Balancer). The **
 For intervals, thresholds and the game list, click **Сохранить** (save) or press <kbd>Ctrl</kbd> + <kbd>S</kbd>. A dot on the balancer tab means you have unsaved edits. **Отменить** (discard) restores the saved values.
 
 ![Balancer timers, game list and a pending interval change](docs/images/balancer.png)
+
+Click **ⓘ** next to the fighter switcher and select a card. You can reopen this guide even if you hide it at startup.
 
 <kbd>F2</kbd> cycles fighters. <kbd>F3</kbd> toggles voice clips. With fighter linking on, Mark selects manual mode and the other fighters select automatic modes. Changing fighters alone never connects the VPN.
 

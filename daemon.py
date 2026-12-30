@@ -3,37 +3,41 @@ Headless controller managing sing-box.exe / xray.exe single-TUN lifecycle,
 nodes, subscriptions, split-tun, auto-switch, and auto-probing via probe_service.py.
 Hiding the window to tray keeps VPN active; quitting or killing Ga4iVPN.exe stops all services.
 """
+
 from __future__ import annotations
 
 import ctypes
-import json
 import os
-import platform
-import secrets
 import signal
-import statistics
 import subprocess
 import sys
 import threading
 import time
 import traceback
-import zipfile
-
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import requests
-
 if __name__ == "__main__" and Path(__file__).resolve().with_name(".git").exists():
     os.environ.setdefault("GA4I_DEV", "1")
 
-from core.diagnostics import diagnostic_settings, log_tail, redact as _redact
-from core.migrate import detect_clients, extract_from_client, extract_from_text, merge_split_tun
+
+from core import profiles
+from core.catalog_actions import CatalogActions
+from core.diagnostics import log_tail
+from core.diagnostics import redact as _redact
+from core.migrate import detect_clients
 from core.netprobe import compute_perf_score
-from core.parsers import fetch_subscription, parse_text_or_config
-from core.platform import get_autostart, harden_data_dir, is_admin, open_in_explorer, running_game, set_autostart
+from core.platform import (
+    get_autostart,
+    harden_data_dir,
+    is_admin,
+    open_in_explorer,
+    running_game,
+    set_autostart,
+)
+from core.probe_history import merge_probes
 from core.rpc import (
     DAEMON_HOST,
     DAEMON_PORT,
@@ -45,29 +49,35 @@ from core.rpc import (
     host_ok,
     is_service_up,
     read_json_body,
-    sanitize_node,
     send_json,
 )
-from core.store import DEV_MODE, DATA_DIR, LOGS_DIR, ROOT_DIR, COUNTRY_PRESETS, SPLIT_PRESETS, Store, POE_PROCESSES, rotate_log
-from core.subscriptions import parse_group, public_subscription, record_error, refresh_due, sync_nodes
+from core.store import (
+    COUNTRY_PRESETS,
+    DATA_DIR,
+    DEV_MODE,
+    LOGS_DIR,
+    POE_PROCESSES,
+    ROOT_DIR,
+    SPLIT_PRESETS,
+    Store,
+    rotate_log,
+)
 from core.supervisor import SESSION_CHANGED, Supervisor
 from core.updates import (
     begin_download,
     check_for_update,
     download_and_verify_update,
+    fail_download,
     get_current_version,
     get_update_progress,
     install_update_and_restart,
     refresh_cached_update,
-    fail_download,
 )
 
 TOKEN = get_or_create_token()
 STORE = Store()
 SUP = Supervisor(STORE)
 _AUTO_PROBE_LOCK = threading.Lock()
-_SUB_REFRESH_LOCK = threading.Lock()
-_CATALOG_REVISION = 0
 _SHUTDOWN_LOCK = threading.Lock()
 _SHUTDOWN_STARTED = False
 _WATCH_LOCK = threading.Lock()
@@ -129,399 +139,20 @@ def _watch_client_pid(pid: int, server: ExclusiveThreadingHTTPServer) -> bool:
     return True
 
 
-def _update_hourly_stats(buckets: list[dict[str, int]], *, ok: bool, ms: int | None, ts: int) -> tuple[list[dict[str, int]], dict[str, Any]]:
-    hour = ts // 3600
-    out = [dict(b) for b in buckets if isinstance(b, dict) and type(b.get("h")) is int
-           and 0 <= hour - b["h"] < 168
-           and all(type(b.get(k, 0)) is int and b.get(k, 0) >= 0 for k in ("ok", "fail", "ms_sum"))]
-    if out and out[-1]["h"] == hour:
-        cur = out[-1]
-    else:
-        cur = {"h": hour, "ok": 0, "fail": 0, "ms_sum": 0}
-        out.append(cur)
-    if ok:
-        cur["ok"] = int(cur.get("ok", 0)) + 1
-        if isinstance(ms, int) and ms >= 0:
-            cur["ms_sum"] = int(cur.get("ms_sum", 0)) + ms
-    else:
-        cur["fail"] = int(cur.get("fail", 0)) + 1
-    out = out[-168:]
-
-    def _window(hours: int) -> tuple[float | None, int | None, int]:
-        sel = [b for b in out if hour - b["h"] < hours]
-        ok_n = sum(int(b.get("ok", 0)) for b in sel)
-        fail_n = sum(int(b.get("fail", 0)) for b in sel)
-        total = ok_n + fail_n
-        if not total:
-            return None, None, 0
-        avg_ms = int(round(sum(int(b.get("ms_sum", 0)) for b in sel) / ok_n)) if ok_n else None
-        return round((ok_n / total) * 100.0, 1), avg_ms, total
-
-    u24, m24, n24 = _window(24)
-    u7, m7, n7 = _window(168)
-    return out, {
-        "success_rate_24h": u24,
-        "avg_ms_24h": m24,
-        "samples_24h": n24,
-        "success_rate_7d": u7,
-        "avg_ms_7d": m7,
-        "samples_7d": n7,
-    }
+def _merge_probes(results, *, keep_services_on_quick=True):
+    return merge_probes(SUP, results, keep_services_on_quick=keep_services_on_quick)
 
 
-def _merge_probes(results: dict[str, dict[str, Any]], *, keep_services_on_quick: bool = True) -> dict[str, dict[str, Any]]:
-    merged_out: dict[str, dict[str, Any]] = {}
-    with SUP.lock:
-        updated = dict(SUP.last_probe_map)
-        hist = dict(SUP.probe_history)
-        stats = dict(SUP.probe_stats)
-        now = int(time.time())
-        for nid, res in results.items():
-            prev = updated.get(nid, {})
-            if prev.get("via_relay_id") != res.get("via_relay_id"):
-                prev = {}
-                hist.pop(nid, None)
-                stats.pop(nid, None)
-            merged = dict(res)
-            if keep_services_on_quick and not res.get("services") and prev.get("services"):
-                merged["services"] = prev["services"]
-                merged["service_avg_ms"] = prev.get("service_avg_ms")
-            if res.get("perf_ok") is None:
-                for key in ("speed_mbps", "ttfb_ms", "perf_ok", "perf_reason"):
-                    if key in prev:
-                        merged[key] = prev[key]
-            # Don't penalize node 24h/7d stats when the local PC is offline or probe process failed to start.
-            local_fault = bool(res.get("phys_missing")) or res.get("http204_reason") == "probe error"
-            if local_fault:
-                if "stability" in prev:
-                    merged["stability"] = prev["stability"]
-            else:
-                # Sliding stability history (last 10 samples) + 24h/7d hourly rollup
-                ts = int(res.get("checked_at") or now)
-                samples = list(hist.get(nid) or [])
-                ok = bool(res.get("http204_ok"))
-                ms = res.get("http204_ms") if isinstance(res.get("http204_ms"), int) else None
-                samples.append({"ok": ok, "ms": ms, "ts": ts})
-                samples = samples[-10:]
-                hist[nid] = samples
-                ok_ms = [s["ms"] for s in samples if s.get("ok") and isinstance(s.get("ms"), int)]
-                rate = sum(1 for s in samples if s.get("ok")) / len(samples)
-                new_buckets, rollup = _update_hourly_stats(stats.get(nid) or [], ok=ok, ms=ms, ts=ts)
-                stats[nid] = new_buckets
-                merged["stability"] = {
-                    "success_rate": round(rate, 2),
-                    "median_ms": int(statistics.median(ok_ms)) if ok_ms else None,
-                    "samples": len(samples),
-                    **rollup,
-                }
-            stab = merged.get("stability") or {}
-            stab_rate = (
-                float(stab["success_rate"])
-                if stab.get("samples", 0) >= 3 and isinstance(stab.get("success_rate"), (int, float))
-                else None
-            )
-            if not local_fault or merged.get("http204_ok"):
-                merged["perf_score"] = compute_perf_score(
-                    http204_ok=bool(merged.get("http204_ok")),
-                    http204_ms=merged.get("http204_ms"),
-                    jitter_ms=merged.get("jitter_ms"),
-                    speed_mbps=merged.get("speed_mbps"),
-                    services=merged.get("services") or [],
-                    ttfb_ms=merged.get("ttfb_ms"),
-                    stability_rate=stab_rate,
-                )
-            updated[nid] = merged
-            merged_out[nid] = merged
-        SUP.last_probe_map = updated
-        SUP.probe_history = hist
-        SUP.probe_stats = stats
-        SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
-    return merged_out
+def _export_profile():
+    return profiles.export_profile(STORE, DATA_DIR)
 
 
-def _save_catalog(nodes, subs=None, *, split_tun=None):
-    """Advance the UI revision only after a successful write under SUP.lock."""
-    global _CATALOG_REVISION
-    if subs is None:
-        STORE.save_nodes(nodes)
-    else:
-        STORE.save_catalog(nodes, subs, split_tun=split_tun)
-    _CATALOG_REVISION += 1
+def _validate_and_import_profile(body):
+    return profiles.import_profile(STORE, SUP, _public_settings, body)
 
 
-def _reconcile_after_sub_sync(nodes: list[dict[str, Any]]) -> None:
-    """Prune orphaned probe history/stats and handle active node/relay removal after subscription refresh.
-    Caller must hold SUP.lock.
-    """
-    SUP._cancel_scan()
-    valid_ids = {n["id"] for n in nodes}
-    if SUP._selected_node_id not in valid_ids:
-        SUP._selected_node_id = None
-    SUP.last_probe_map = {k: v for k, v in SUP.last_probe_map.items() if k in valid_ids}
-    SUP.probe_history = {k: v for k, v in SUP.probe_history.items() if k in valid_ids}
-    SUP.probe_stats = {k: v for k, v in SUP.probe_stats.items() if k in valid_ids}
-
-    settings = STORE.get_settings()
-    rr = dict(settings.get("ru_relay") or {})
-    relay_id = rr.get("relay_node_id")
-    relay_removed = bool(relay_id and relay_id not in valid_ids)
-    if relay_removed:
-        rr["relay_node_id"] = None
-        STORE.save_settings({"ru_relay": rr})
-        if settings.get("routing_profile") == "ru_relay":
-            SUP._log("Selected RU Relay was removed by subscription refresh; stopping tunnel (fail-closed).")
-            SUP.stop(unexpected=True)
-            if SUP.active_node_id not in valid_ids:
-                SUP.active_node_id = None
-            SUP._chain_error = "Выбранный RU Relay удалён обновлением подписки"
-            SUP._relay_status = "error"
-            SUP._save_state(connected=False, node_id=SUP.active_node_id, engine=None)
-            SUP._emit_status()
-            return
-
-    if SUP.active_node_id and SUP.active_node_id not in valid_ids:
-        was_running = SUP.is_running()
-        if was_running or SUP._should_be_connected:
-            SUP._log("Active node was removed by subscription refresh; stopping tunnel.")
-            SUP.stop(unexpected=True)
-        SUP.active_node_id = None
-        SUP._save_state(connected=False, node_id=None, engine=None)
-        if was_running and (STORE.get_settings().get("auto_switch") or {}).get("enabled") and nodes:
-            SUP.trigger_balancer(connect_if_idle=True, source="recovery")
-    else:
-        SUP._save_state(connected=SUP.is_running(), node_id=SUP.active_node_id, engine=SUP.active_engine)
-
-
-def _public_subs(subs=None):
-    return [public_subscription(sub) for sub in (STORE.get_subs() if subs is None else subs)]
-
-
-def _subscription_error(exc):
-    # requests exceptions frequently contain the complete private subscription URL.
-    if isinstance(exc, requests.Timeout):
-        return "Сервер подписки не ответил вовремя"
-    if isinstance(exc, requests.HTTPError) and exc.response is not None:
-        return f"Ошибка сервера подписки HTTP {exc.response.status_code}"
-    if isinstance(exc, requests.RequestException):
-        return "Не удалось связаться с сервером подписки"
-    if isinstance(exc, ValueError):
-        return _redact(str(exc))[:200] or "Неверные данные подписки"
-    return "Не удалось обновить подписку"
-
-
-def _scheduled_hold():
-    # A provider removing the active server or relay forces a disconnect.
-    return SUP._stop_watchdog.is_set() or (SUP.is_running() and bool(_guardian_status()["reason"]))
-
-
-def _catalog_conflict(nodes, expected):
-    """Recheck a potentially disruptive provider response under SUP.lock."""
-    if not SUP.is_running():
-        return None
-    kept = {n["id"] for n in nodes}
-    if all(not key or key in kept for key in (SUP.active_node_id, SUP._active_relay_id)):
-        return None
-    if SUP.session_changed(expected):
-        return SESSION_CHANGED
-    guardian = _guardian_status()
-    if guardian.get("reason") and not guardian.get("game"):
-        return {"ok": False, "conflict": True, "error":
-                "Не удалось проверить запущенные игры. Прежний список серверов сохранён, повторите позже."}
-    if guardian.get("game") and guardian["game"] != (expected or {}).get("game"):
-        return {"ok": False, "conflict": True, "error": (
-            "Провайдер удалил активный сервер или RU Relay. Чтобы сохранить соединение, "
-            "оставили прежний список. Повторите после выхода из игры или подтвердите обновление вручную.")}
-    return None
-
-
-def _refresh_subscriptions(targets, *, scheduled=False, expected=None):
-    if not _SUB_REFRESH_LOCK.acquire(blocking=False):
-        return {"ok": False, "error": "Подписки уже обновляются"}
-    try:
-        session_id = SUP._session_id
-        if scheduled and _scheduled_hold():
-            return None
-        fetched = []
-        for sub in targets:
-            if SUP._stop_watchdog.is_set() or (scheduled and session_id != SUP._session_id):
-                return None
-            try:
-                _, parsed = fetch_subscription(sub["url"], group=parse_group(sub))
-                fetched.append((sub, parsed, ""))
-            except Exception as exc:
-                fetched.append((sub, [], _subscription_error(exc)))
-        with SUP.lock:
-            if SUP._stop_watchdog.is_set() or (scheduled and (session_id != SUP._session_id or _scheduled_hold())):
-                return None
-            subs = STORE.get_subs()
-            by_url = {s["url"]: s for s in subs}
-            nodes = STORE.get_nodes()
-            totals = {"added": 0, "removed": 0, "updated": 0}
-            successes, errors = 0, []
-            for snapshot, parsed, error in fetched:
-                target = by_url.get(snapshot["url"])
-                # Discard stale responses after a rename, deletion, or newer reimport.
-                if target != snapshot:
-                    continue
-                if scheduled:
-                    hours = int(STORE.get_settings().get("sub_refresh_hours") or 0)
-                    if not refresh_due(target, hours, time.time()):
-                        continue
-                if not error:
-                    try:
-                        sync_nodes(nodes, target, parsed)
-                    except ValueError as exc:
-                        error = _subscription_error(exc)
-                if error:
-                    record_error(target, error)
-                    errors.append(f"{target.get('name') or 'Imported'} · {error}")
-                    continue
-                successes += 1
-                for key in totals:
-                    totals[key] += target["last_diff"][key]
-            if not successes and not errors:
-                return {"ok": False, "error": "Список подписок изменился во время проверки"}
-            if totals["removed"] and not scheduled and (conflict := _catalog_conflict(nodes, expected)):
-                return dict(conflict)
-            _save_catalog(nodes, subs)
-            if any(totals.values()):
-                SUP.sb_tag_map = {}
-                _reconcile_after_sub_sync(nodes)
-            result = {"ok": bool(successes), **totals, "errors": errors, "catalog_revision": _CATALOG_REVISION}
-            if not successes:
-                result["error"] = "; ".join(errors[:3])
-            if scheduled:
-                SUP._log(f"Подписки · обновлено {successes}, ошибок {len(errors)} · "
-                         f"+{totals['added']} −{totals['removed']} ~{totals['updated']}")
-            return result
-    finally:
-        _SUB_REFRESH_LOCK.release()
-
-
-def _scheduled_sub_refresh() -> None:
-    hours = int(STORE.get_settings().get("sub_refresh_hours") or 0)
-    if hours <= 0:
-        return
-    now = time.time()
-    due = [s for s in STORE.get_subs() if refresh_due(s, hours, now)]
-    if due:
-        _refresh_subscriptions(due, scheduled=True)
-
-
-_PROFILE_SCHEMA = "ga4ivpn-profile-v1"
-_PROFILE_TOP_KEYS = {"schema", "version", "settings", "split_tun"}
-_EXPORT_SETTINGS_KEYS = ("auto_switch", "auto_recovery", "auto_connect", "sub_refresh_hours", "dpi", "ping_timeout_sec", "tun_mtu", "ipv6_mode")
-
-
-def _export_profile() -> dict[str, Any]:
-    s = STORE.get_settings()
-    profile = {
-        "schema": _PROFILE_SCHEMA,
-        "version": get_current_version(),
-        "settings": {k: s[k] for k in _EXPORT_SETTINGS_KEYS if k in s},
-        "split_tun": STORE.get_split_tun(),
-    }
-    out_dir = DATA_DIR / "exports"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"ga4ivpn-profile-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}.json"
-    with path.open("x", encoding="utf-8") as file:
-        json.dump(profile, file, ensure_ascii=False, indent=2, allow_nan=False)
-    return {"ok": True, "path": str(path), "profile": profile}
-
-
-def _validate_and_import_profile(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    if body.get("schema") != _PROFILE_SCHEMA:
-        return 400, {"ok": False, "error": f"Неверная схема профиля (ожидалась {_PROFILE_SCHEMA})"}
-    unknown_top = set(body.keys()) - _PROFILE_TOP_KEYS
-    if unknown_top:
-        return 400, {"ok": False, "error": f"Неизвестные поля профиля: {', '.join(sorted(unknown_top))}"}
-    if "version" in body and (not isinstance(body["version"], str) or not body["version"].strip()):
-        return 400, {"ok": False, "error": "Поле version должно быть непустой строкой"}
-    has_settings = "settings" in body
-    has_split = "split_tun" in body
-    if not has_settings and not has_split:
-        return 400, {"ok": False, "error": "Профиль пуст: нужен раздел settings или split_tun"}
-    raw_settings = body.get("settings")
-    raw_split = body.get("split_tun")
-    if has_settings:
-        if not isinstance(raw_settings, dict):
-            return 400, {"ok": False, "error": "settings должен быть объектом"}
-        unknown_settings = set(raw_settings.keys()) - set(_EXPORT_SETTINGS_KEYS)
-        if unknown_settings:
-            return 400, {"ok": False, "error": f"Недопустимые ключи в settings: {', '.join(sorted(unknown_settings))}"}
-    if has_split and not isinstance(raw_split, dict):
-        return 400, {"ok": False, "error": "split_tun должен быть объектом"}
-    with SUP.lock:
-        prev_split = STORE.get_split_tun()
-        prev_settings = STORE.get_settings()
-        if has_split:
-            try:
-                raw_split = STORE.normalize_split_tun(raw_split)
-            except ValueError as exc:
-                return 400, {"ok": False, "error": str(exc)}
-        split_changed = has_split and raw_split != prev_split
-        try:
-            if has_settings:
-                SUP.save_settings(raw_settings)
-            if split_changed:
-                STORE.save_split_tun(raw_split)
-        except (ValueError, OSError) as exc:
-            if has_settings and STORE.get_settings() != prev_settings:
-                SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
-            return 400, {"ok": False, "error": str(exc)}
-        reloaded = False
-        requested = STORE.get_settings()
-        changed_core = any(requested.get(k) != prev_settings.get(k) for k in ("dpi", "tun_mtu", "ipv6_mode"))
-        apply_split = has_split and (SUP.split_pending or SUP.split_affects_active(prev_split, raw_split))
-        if SUP.is_running() and (changed_core or apply_split):
-            res = SUP.reload_active()
-            reloaded = bool(res.get("ok"))
-            if not reloaded:
-                if split_changed:
-                    STORE.save_split_tun(prev_split)
-                SUP.save_settings({k: prev_settings[k] for k in _EXPORT_SETTINGS_KEYS if k in prev_settings})
-                if not SUP.is_running() and SUP.active_node_id:
-                    SUP.start(SUP.active_node_id, force_cold=True, source="reload")
-                return 400, {"ok": False, "error": res.get("error") or "Не удалось применить профиль"}
-        if int(requested.get("sub_refresh_hours") or 0) > 0:
-            SUP.start_background_balancer()
-    return 200, {"ok": True, "settings": _public_settings(), "split_tun": STORE.get_split_tun(), "reloaded": reloaded}
-
-
-def _export_diagnostics() -> dict[str, Any]:
-    out_dir = DATA_DIR / "diagnostics"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    zip_path = out_dir / f"ga4ivpn-diag-{ts}-{secrets.token_hex(4)}.zip"
-    settings = STORE.get_settings()
-    private = (TOKEN, settings.get("clash_api_secret") or "")
-    summary = {
-        "version": get_current_version(),
-        "os": platform.platform(),
-        "python": sys.version,
-        "is_admin": is_admin(),
-        "connected": SUP.is_running(),
-        "engine": SUP.active_engine,
-        "probe_service_up": is_service_up(PROBE_URL, 0.8),
-        "nodes_count": len(STORE.get_nodes()),
-        "subs_count": len(STORE.get_subs()),
-        "settings": diagnostic_settings(settings),
-    }
-    logs = ("ga4ivpn.log", "core.log", "core.log.1", "launcher.log", "update.log",
-            "daemon-startup.log", "probe_service-startup.log")
-    with zip_path.open("xb") as archive:
-        try:
-            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("summary.json", json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
-                for name in logs:
-                    lines = log_tail(LOGS_DIR / name, 400)
-                    if lines:
-                        zf.writestr(f"logs/{name}", _redact("\n".join(lines), private, hide_hosts=True))
-        except Exception:
-            archive.close()
-            zip_path.unlink(missing_ok=True)
-            raise
-    return {"ok": True, "path": str(zip_path)}
+def _export_diagnostics():
+    return profiles.export_diagnostics(STORE, SUP, TOKEN, DATA_DIR, LOGS_DIR)
 
 
 def _pythonw_executable() -> str:
@@ -660,17 +291,9 @@ def _trigger_auto_probe(node_id: str) -> None:
 
 # Wire supervisor hook so EVERY connect/switch (UI, tray, CLI, auto-switch) triggers auto-probe
 SUP.on_connected_hook = _trigger_auto_probe
-SUP.on_sub_refresh_hook = _scheduled_sub_refresh
 SUP.external_probe_fn = lambda node_ids, full_services, perf_check=False: run_probe_via_service(
     node_ids, full_services=full_services, perf_check=perf_check, fresh_only=True
 )
-
-
-def _sanitized_nodes() -> list[dict[str, Any]]:
-    settings = STORE.get_settings()
-    profile = settings.get("routing_profile")
-    relay = (settings.get("ru_relay") or {}).get("relay_node_id")
-    return [sanitize_node(n, SUP.probe_for_route(n["id"], profile, relay)) for n in STORE.get_nodes()]
 
 
 def _public_settings() -> dict[str, Any]:
@@ -711,8 +334,31 @@ def _is_allowed_open_path(raw_path: str) -> Path | None:
     return None
 
 
-def _ps_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+def _notify_windows(title: str, message: str) -> None:
+    if sys.platform != "win32" or DEV_MODE:
+        return
+    # Keep user text out of PowerShell syntax, including Unicode quotation marks.
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+        "$n=New-Object System.Windows.Forms.NotifyIcon;"
+        "$n.Icon=[System.Drawing.SystemIcons]::Information;"
+        "$n.Visible=$true;"
+        "$n.ShowBalloonTip(4000,$env:GA4I_TITLE,$env:GA4I_MESSAGE,[System.Windows.Forms.ToolTipIcon]::Info);"
+        "Start-Sleep -Seconds 5;$n.Dispose()"
+    )
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+        env={**os.environ, "GA4I_TITLE": title, "GA4I_MESSAGE": message},
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _notify_failure(message: str) -> None:
+    _notify_windows("Ga4iVPN · VPN не подключён", message)
+
+
+SUP.on_connection_failure = _notify_failure
 
 
 def _guardian_status() -> dict[str, str]:
@@ -726,6 +372,10 @@ def _guardian_status() -> dict[str, str]:
     except OSError:
         return {"game": "", "reason": "Не удалось проверить запущенные игры. Повторите установку позже."}
     return {"game": game, "reason": f"Установка отложена до выхода из игры · {game}" if game else ""}
+
+
+CATALOG = CatalogActions(STORE, SUP, _guardian_status)
+SUP.on_sub_refresh_hook = CATALOG.scheduled_refresh
 
 
 def _update_hold_reason(expected: dict[str, Any] | None = None) -> str:
@@ -816,9 +466,9 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "version": get_current_version(),
                     "status": SUP.get_status(),
                     "guardian": _update_state(),
-                    "catalog_revision": _CATALOG_REVISION,
-                    "nodes": _sanitized_nodes(),
-                    "subs": _public_subs(),
+                    "catalog_revision": CATALOG.revision,
+                    "nodes": CATALOG.nodes(),
+                    "subs": CATALOG.subscriptions(),
                     "split_tun": STORE.get_split_tun(),
                     "country_presets": COUNTRY_PRESETS,
                     "split_presets": SPLIT_PRESETS,
@@ -837,14 +487,14 @@ class DaemonHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "status": SUP.poll_status(),
                     "guardian": _update_state(),
-                    "catalog_revision": _CATALOG_REVISION,
+                    "catalog_revision": CATALOG.revision,
                     "probe_service_up": is_service_up(PROBE_URL, 0.8),
                 },
             )
         if path == "/api/nodes":
             with SUP.lock:
-                snapshot = {"ok": True, "nodes": _sanitized_nodes(), "subs": _public_subs(),
-                            "catalog_revision": _CATALOG_REVISION}
+                snapshot = {"ok": True, "nodes": CATALOG.nodes(), "subs": CATALOG.subscriptions(),
+                            "catalog_revision": CATALOG.revision}
             return send_json(self, 200, snapshot)
         if path == "/api/logs":
             view = parse_qs(urlparse(self.path).query).get("view", ["events"])[0]
@@ -910,7 +560,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 if SUP.session_changed(body.get("expected")):
                     return send_json(self, 409, SESSION_CHANGED)
                 res = SUP.start(nid if isinstance(nid, str) else None, source=source)
-            return send_json(self, 200, {**res, "nodes": _sanitized_nodes()})
+            return send_json(self, 200, {**res, "nodes": CATALOG.nodes()})
 
         if path == "/api/restore-internet":
             with SUP.lock:
@@ -938,118 +588,22 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 200, res)
 
         if path == "/api/node/engine":
-            nid = str(body.get("node_id") or "")
-            eng = str(body.get("engine") or "")
-            if eng not in ("sing-box", "xray"):
-                return send_json(self, 400, {"ok": False, "error": "Неверный движок"})
-            with SUP.lock:
-                nodes = STORE.get_nodes()
-                target = next((n for n in nodes if n["id"] == nid), None)
-                if not target:
-                    return send_json(self, 404, {"ok": False, "error": "Нода не найдена"})
-                if eng == "xray" and not target.get("outbound_xr"):
-                    return send_json(self, 400, {"ok": False, "error": f"{(target.get('protocol') or 'протокол').upper()} не поддерживается Xray — только sing-box"})
-                if eng == "sing-box" and not target.get("supports_singbox", True):
-                    return send_json(self, 400, {"ok": False, "error": "Эта нода требует Xray (постквантовый REALITY)"})
-                SUP._cancel_scan()
-                target["engine"] = eng
-                _save_catalog(nodes)
-                SUP.sb_tag_map = {}
-                return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
+            return send_json(self, *CATALOG.set_engine(body))
 
         if path == "/api/node/role":
-            nid = str(body.get("node_id") or "")
-            role = str(body.get("role") or "auto")
-            if role not in ("auto", "relay", "exit"):
-                return send_json(self, 400, {"ok": False, "error": "Неверная роль (auto, relay, exit)"})
-            with SUP.lock:
-                nodes = STORE.get_nodes()
-                target = next((n for n in nodes if n["id"] == nid), None)
-                if not target:
-                    return send_json(self, 404, {"ok": False, "error": "Нода не найдена"})
-                SUP._cancel_scan()
-                target["role"] = role
-                _save_catalog(nodes)
-                return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes()})
+            return send_json(self, *CATALOG.set_role(body))
 
         if path == "/api/node/delete":
-            nid = str(body.get("node_id") or "")
-            with SUP.lock:
-                if SUP.session_changed(body.get("expected")):
-                    return send_json(self, 409, SESSION_CHANGED)
-                current = STORE.get_nodes()
-                nodes = [n for n in current if n["id"] != nid]
-                if len(nodes) == len(current):
-                    return send_json(self, 404, {"ok": False, "error": "Сервер уже удалён"})
-                _save_catalog(nodes)
-                _reconcile_after_sub_sync(nodes)
-                SUP.sb_tag_map = {}
-                return send_json(self, 200, {"ok": True, "nodes": _sanitized_nodes(), "status": SUP.get_status()})
+            return send_json(self, *CATALOG.delete_node(body))
 
         if path == "/api/group/rename":
-            old_name = str(body.get("old_name") or "").strip()
-            new_name = str(body.get("new_name") or "").strip()
-            if not old_name or not new_name:
-                return send_json(self, 400, {"ok": False, "error": "Укажи старое и новое название группы"})
-            with SUP.lock:
-                nodes = STORE.get_nodes()
-                subs = STORE.get_subs()
-                if old_name != new_name and (
-                    any((n.get("group") or "Imported") == new_name for n in nodes)
-                    or any(s.get("name") == new_name for s in subs)
-                ):
-                    return send_json(self, 400, {"ok": False, "error": f"Группа «{new_name}» уже существует"})
-                changed = 0
-                for n in nodes:
-                    if (n.get("group") or "Imported") == old_name:
-                        n["group"] = new_name
-                        changed += 1
-                if not changed:
-                    return send_json(self, 404, {"ok": False, "error": "Группа не найдена"})
-                for s in subs:
-                    if s.get("name") == old_name:
-                        s.setdefault("id_group", old_name)
-                        s["name"] = new_name
-                _save_catalog(nodes, subs)
-                return send_json(self, 200, {"ok": True, "changed": changed, "nodes": _sanitized_nodes(), "subs": _public_subs(subs)})
+            return send_json(self, *CATALOG.rename_group(body))
 
         if path == "/api/group/delete":
-            gname = str(body.get("name") or "").strip()
-            if not gname:
-                return send_json(self, 400, {"ok": False, "error": "Укажи название группы"})
-            with SUP.lock:
-                nodes = STORE.get_nodes()
-                if SUP.session_changed(body.get("expected")):
-                    return send_json(self, 409, SESSION_CHANGED)
-                removed_ids = {n["id"] for n in nodes if (n.get("group") or "Imported") == gname}
-                expected = body.get("expected_ids")
-                if expected is not None and (not isinstance(expected, list) or
-                        not all(isinstance(item, str) for item in expected) or set(expected) != removed_ids):
-                    return send_json(self, 409, {"ok": False, "conflict": True,
-                                                 "error": "Состав группы изменился. Проверьте список серверов."})
-                kept = [n for n in nodes if n["id"] not in removed_ids]
-                removed = len(removed_ids)
-                if not removed:
-                    return send_json(self, 404, {"ok": False, "error": "Группа не найдена"})
-                subs = [s for s in STORE.get_subs() if s.get("name") != gname]
-                _save_catalog(kept, subs)
-                SUP.sb_tag_map = {}
-                _reconcile_after_sub_sync(kept)
-                return send_json(self, 200, {"ok": True, "removed": removed, "nodes": _sanitized_nodes(), "subs": _public_subs(subs), "status": SUP.get_status()})
+            return send_json(self, *CATALOG.delete_group(body))
 
         if path in ("/api/group/refresh", "/api/subs/refresh"):
-            targets = STORE.get_subs()
-            if path == "/api/group/refresh":
-                gname = str(body.get("name") or "").strip()
-                targets = [s for s in targets if s.get("name") == gname]
-            if not targets:
-                return send_json(self, 400, {"ok": False, "error": "Нет подписок для обновления"})
-            result = _refresh_subscriptions(targets, expected=body.get("expected"))
-            if result is None:
-                return send_json(self, 503, {"ok": False, "error": "Служба завершает работу"})
-            with SUP.lock:
-                result.update(nodes=_sanitized_nodes(), subs=_public_subs(), status=SUP.get_status())
-            return send_json(self, 409 if result.get("conflict") else 200 if result["ok"] else 400, result)
+            return send_json(self, *CATALOG.refresh(body, path))
 
         if path == "/api/probe":
             node_ids = body.get("node_ids")
@@ -1061,7 +615,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
             perf_check = bool(body.get("perf_check", False))
             res = run_probe_via_service(node_ids, full_services=full_services, perf_check=perf_check)
             code = 200 if res.get("ok") else 503
-            return send_json(self, code, {**res, "nodes": _sanitized_nodes(), "status": SUP.get_status()})
+            return send_json(self, code, {**res, "nodes": CATALOG.nodes(), "status": SUP.get_status()})
 
         if path == "/api/balancer/mode":
             mode = str(body.get("mode") or "fastest")
@@ -1086,78 +640,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
             return send_json(self, 409 if res.get("conflict") else 200, res)
 
         if path == "/api/import":
-            raw_text = str(body.get("text") or "").strip()
-            group_name = str(body.get("group") or "").strip()
-            if not raw_text:
-                return send_json(self, 400, {"ok": False, "error": "Вставь ссылку, подписку или JSON"})
-            try:
-                if raw_text.lower().startswith(("http://", "https://")) and "\n" not in raw_text:
-                    cur_subs = STORE.get_subs()
-                    existing_sub = next((s for s in cur_subs if s["url"] == raw_text), None)
-                    group_label, parsed = fetch_subscription(
-                        raw_text,
-                        group=parse_group(existing_sub) if existing_sub else group_name or None,
-                    )
-                    with SUP.lock:
-                        subs = STORE.get_subs()
-                        target = next((s for s in subs if s["url"] == raw_text), None)
-                        if target != existing_sub:
-                            return send_json(self, 409, {"ok": False, "error": "Подписка уже изменилась. Повторите импорт."})
-                        if target is None:
-                            target = {"url": raw_text, "name": group_label}
-                            subs.append(target)
-                        nodes = STORE.get_nodes()
-                        added = sync_nodes(nodes, target, parsed)
-                        if target["last_diff"]["removed"] and (conflict := _catalog_conflict(nodes, body.get("expected"))):
-                            return send_json(self, 409, conflict)
-                        _save_catalog(nodes, subs)
-                        if any(target["last_diff"].values()):
-                            SUP.sb_tag_map = {}
-                            _reconcile_after_sub_sync(nodes)
-                        return send_json(
-                            self,
-                            200,
-                            {
-                                "ok": True,
-                                "added": added,
-                                "total_parsed": len(parsed),
-                                "group": target["name"],
-                                "nodes": _sanitized_nodes(),
-                                "subs": _public_subs(subs),
-                                "status": SUP.get_status(),
-                            },
-                        )
-                group_label = group_name or "Свои ссылки"
-                parsed = parse_text_or_config(raw_text, group=group_label)
-                if not parsed:
-                    return send_json(self, 400, {"ok": False, "error": "Формат не распознан (vless/vmess/trojan/tuic/hy2/ss, base64, Clash YAML, sing-box/Xray JSON)"})
-            except Exception as exc:
-                reason = _subscription_error(exc) if raw_text.lower().startswith(("http://", "https://")) else _redact(str(exc))
-                return send_json(self, 400, {"ok": False, "error": f"Ошибка импорта: {reason}"})
-
-            with SUP.lock:
-                nodes = STORE.get_nodes()
-                existing = {n["id"] for n in nodes}
-                added = 0
-                for n in parsed:
-                    if n["id"] not in existing:
-                        existing.add(n["id"])
-                        nodes.append(dict(n, source_id="manual"))
-                        added += 1
-                if added:
-                    _save_catalog(nodes)
-                return send_json(
-                    self,
-                    200,
-                    {
-                        "ok": True,
-                        "added": added,
-                        "total_parsed": len(parsed),
-                        "group": group_label,
-                        "nodes": _sanitized_nodes(),
-                        "subs": _public_subs(),
-                    },
-                )
+            return send_json(self, *CATALOG.import_nodes(body))
 
         if path == "/api/route-check":
             try:
@@ -1220,7 +703,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                             SUP._relay_status = "error"
                             SUP._emit_status()
                             return send_json(self, 400, {"ok": False, "error": SUP._chain_error,
-                                "settings": _public_settings(), "status": SUP.get_status(), "nodes": _sanitized_nodes()})
+                                "settings": _public_settings(), "status": SUP.get_status(), "nodes": CATALOG.nodes()})
                         else:
                             SUP.save_settings({k: prev_settings[k] for k in core_keys if k in prev_settings})
                         return send_json(self, 400, {"ok": False, "error": res.get("error") or "Не удалось применить настройки ядра"})
@@ -1228,7 +711,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 SUP.start_background_balancer()
             result = {"ok": True, "settings": _public_settings(), "reloaded": reloaded, "status": SUP.get_status()}
             if changed.intersection(("routing_profile", "ru_relay")):
-                result["nodes"] = _sanitized_nodes()
+                result["nodes"] = CATALOG.nodes()
             return send_json(self, 200, result)
 
         if path == "/api/autostart":
@@ -1245,21 +728,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
             message = str(body.get("message") or "").strip()[:240]
             if not message:
                 return send_json(self, 400, {"ok": False, "error": "Пустое уведомление"})
-            ps = (
-                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
-                "$n=New-Object System.Windows.Forms.NotifyIcon;"
-                "$n.Icon=[System.Drawing.SystemIcons]::Information;"
-                "$n.Visible=$true;"
-                f"$n.ShowBalloonTip(4000,{_ps_quote(title)},{_ps_quote(message)},[System.Windows.Forms.ToolTipIcon]::Info);"
-                "Start-Sleep -Seconds 5;$n.Dispose()"
-            )
-            subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            _notify_windows(title, message)
             return send_json(self, 200, {"ok": True})
 
         if path == "/api/open-path":
@@ -1276,94 +745,7 @@ class DaemonHandler(BaseHTTPRequestHandler):
                 return send_json(self, 500, {"ok": False, "error": f"Ошибка экспорта диагностики: {exc}"})
 
         if path == "/api/import/client":
-            client_id = str(body.get("client") or "").strip().lower()
-            raw_text = str(body.get("text") or "")
-            label = str(body.get("group") or "").strip()
-            try:
-                if client_id:
-                    extracted = extract_from_client(client_id)
-                elif raw_text.strip():
-                    extracted = extract_from_text(raw_text, group=label or "Импорт")
-                    extracted["group"] = label or "Импорт"
-                else:
-                    return send_json(self, 400, {"ok": False, "error": "Укажи клиент или выбери файл конфигурации"})
-            except Exception as exc:
-                return send_json(self, 400, {"ok": False, "error": str(exc)})
-
-            group_label = extracted["group"]
-            subs_added = 0
-            nodes_added = 0
-            rules_added = 0
-            errors: list[str] = []
-            existing_subs = {s["url"]: s for s in STORE.get_subs()}
-            fetched = []
-            for surl in dict.fromkeys(extracted["subs"]):
-                try:
-                    current = existing_subs.get(surl)
-                    _, parsed = fetch_subscription(surl, group=parse_group(current) if current else group_label)
-                    fetched.append((surl, parsed))
-                except Exception as exc:
-                    errors.append(_subscription_error(exc))
-
-            with SUP.lock:
-                # Check all imported rules before persisting a partial server catalog.
-                old_split = STORE.get_split_tun()
-                split_merged, rules_added = merge_split_tun(old_split, extracted["rules"])
-                if rules_added:
-                    try:
-                        split_merged = STORE.normalize_split_tun(split_merged)
-                    except ValueError as exc:
-                        return send_json(self, 400, {"ok": False, "error": str(exc)})
-                    rules_added = sum(len(split_merged[key]) - len(old_split[key]) for key in old_split
-                                      if isinstance(old_split[key], list))
-                subs = STORE.get_subs()
-                nodes = STORE.get_nodes()
-                previous_nodes = list(nodes)
-                for surl, parsed in fetched:
-                    target = next((s for s in subs if s.get("url") == surl), None)
-                    if target != existing_subs.get(surl):
-                        errors.append("Подписка изменилась во время импорта")
-                        continue
-                    candidate = target or {"url": surl, "name": group_label}
-                    try:
-                        nodes_added += sync_nodes(nodes, candidate, parsed)
-                    except ValueError as exc:
-                        errors.append(_subscription_error(exc))
-                        continue
-                    if not target:
-                        subs.append(candidate)
-                        subs_added += 1
-                existing_ids = {n["id"] for n in nodes}
-                for n in extracted["nodes"]:
-                    if n["id"] not in existing_ids:
-                        existing_ids.add(n["id"])
-                        nodes.append(dict(n, source_id="manual"))
-                        nodes_added += 1
-                if fetched and (conflict := _catalog_conflict(nodes, body.get("expected"))):
-                    return send_json(self, 409, conflict)
-                _save_catalog(nodes, subs, split_tun=split_merged if rules_added else None)
-                if rules_added and SUP.is_running() and SUP.split_affects_active(old_split, split_merged):
-                    # Import never bounces the active connection just to apply new rules.
-                    SUP.split_pending = True
-                if nodes != previous_nodes:
-                    SUP.sb_tag_map = {}
-                    _reconcile_after_sub_sync(nodes)
-                return send_json(
-                    self,
-                    200,
-                    {
-                        "ok": True,
-                        "group": group_label,
-                        "subs_added": subs_added,
-                        "nodes_added": nodes_added,
-                        "rules_added": rules_added,
-                        "errors": errors[:3],
-                        "nodes": _sanitized_nodes(),
-                        "subs": _public_subs(subs),
-                        "split_tun": split_merged,
-                        "status": SUP.get_status(),
-                    },
-                )
+            return send_json(self, *CATALOG.import_client(body))
 
         if path == "/api/update/download":
             if not begin_download():

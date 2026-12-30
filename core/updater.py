@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
@@ -16,12 +15,18 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 CONFIG = "skathi/sk.config.json"
 GUI = "skathi/dist/release/Ga4iVPN.exe"
 REQUIRED = {CONFIG, GUI, "skathi/dist/release/icu.skpk", "runtime/pythonw.exe",
             "runtime/python.exe", "launcher.py", "daemon.py", "core/updater.py",
             "core/updates.py", "core/store.py", "core/rpc.py", "core/supervisor.py",
+            "core/balancing.py", "core/engine_runtime.py", "core/session_status.py", "core/watchdog.py",
+            "core/catalog_actions.py", "core/profiles.py", "core/probe_history.py",
+            "core/uri_fields.py", "core/uri_vless_vmess.py", "core/uri_trojan_ss.py", "core/uri_quic.py",
+            "core/outbound_import.py", "core/session_switch.py", "core/profile_defaults.py",
+            "core/profile_validation.py", "core/profile_migration.py",
             "probe_service.py", "deps/sing-box.exe", "deps/xray.exe", "start.bat"}
 PROFILE_FILES = ("settings.json", "nodes.json", "subscriptions.json", "split-tun.json",
                  "arcade.json", "state.json", ".catalog-rollback.json")

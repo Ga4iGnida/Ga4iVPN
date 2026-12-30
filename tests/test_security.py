@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from core import diagnostics, store
+from core import diagnostics, probe_history, store
 
 # Avoid reading the user's data while importing the handler.
 with patch("core.rpc.get_or_create_token", return_value="test"), patch("core.store.Store"):
@@ -67,8 +67,8 @@ class RedactionTests(unittest.TestCase):
             (root/"core.log").write_text(
                 "\n".join([str(i) for i in range(500)]) +
                 "\nsecret-loose-value plain-internal-key edge.example.com:443\n", encoding="utf-8")
-            with patch.multiple(daemon, DATA_DIR=root, LOGS_DIR=root, TOKEN="secret-loose-value",
-                                is_admin=lambda: False, is_service_up=lambda *args: False), \
+            with patch.multiple(daemon, DATA_DIR=root, LOGS_DIR=root, TOKEN="secret-loose-value"), \
+                 patch.multiple(daemon.profiles, is_admin=lambda: False, is_service_up=lambda *args: False), \
                  patch.object(daemon.STORE, "get_settings", return_value=settings):
                 paths = [Path(daemon._export_diagnostics()["path"]) for _ in range(2)]
             self.assertNotEqual(*paths)
@@ -130,7 +130,7 @@ class HourlyStatsTests(unittest.TestCase):
         buckets = []
         stats = {}
         for i in range(180):
-            buckets, stats = daemon._update_hourly_stats(
+            buckets, stats = probe_history._update_hourly_stats(
                 buckets,
                 ok=(i % 4 != 0),
                 ms=120 if i % 4 != 0 else None,

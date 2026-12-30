@@ -66,8 +66,13 @@ def copy_application(root, release_dir):
                  "docs/images/arcade.png", "docs/images/compact.png", "docs/images/relay.png", "docs/images/balancer.png",
                  "docs/images/dungeon.svg", "docs/images/route.svg",
                  "core/__init__.py", "core/builders.py", "core/diagnostics.py", "core/migrate.py", "core/netprobe.py", "core/parsers.py",
-                 "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py", "core/subscriptions.py",
-                 "core/updates.py", "core/updater.py", "upgrade-2.9.2.bat", "core/wfp.py", "restore-internet.bat", "skathi/sk.config.json",
+                 "core/platform.py", "core/rpc.py", "core/store.py", "core/supervisor.py",
+                 "core/balancing.py", "core/engine_runtime.py", "core/session_status.py", "core/watchdog.py",
+                 "core/catalog_actions.py", "core/profiles.py", "core/probe_history.py",
+                 "core/uri_fields.py", "core/uri_vless_vmess.py", "core/uri_trojan_ss.py", "core/uri_quic.py",
+                 "core/outbound_import.py", "core/session_switch.py", "core/profile_defaults.py",
+                 "core/profile_validation.py", "core/profile_migration.py", "core/subscriptions.py",
+                 "core/updates.py", "core/updater.py", "packaging/upgrade-legacy.bat", "core/wfp.py", "restore-internet.bat", "skathi/sk.config.json",
                  "packaging/portable.lock.json", "packaging/install.ps1", "packaging/uninstall.ps1", "web/voices/sources.json",
                  "web/fonts/pressstart2p-OFL.txt", "web/fonts/russoone-OFL.txt"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
